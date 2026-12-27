@@ -1,0 +1,183 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::time::Duration;
+
+use agent_client::{ClientNotification, ConnectionState, DaemonClient};
+use agent_protocol::{DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct CoalescedDelta {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub item_id: ItemId,
+    pub field: DeltaField,
+    pub delta: String,
+    pub is_final: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct UiBatch {
+    pub connection_state: Option<ConnectionState>,
+    pub resync_required: bool,
+    pub updated_sessions: Vec<Session>,
+    pub updated_turns: Vec<Turn>,
+    pub added_items: Vec<TimelineItem>,
+    pub updated_items: Vec<TimelineItem>,
+    pub deltas: Vec<CoalescedDelta>,
+}
+
+impl UiBatch {
+    fn is_empty(&self) -> bool {
+        self.connection_state.is_none()
+            && !self.resync_required
+            && self.updated_sessions.is_empty()
+            && self.updated_turns.is_empty()
+            && self.added_items.is_empty()
+            && self.updated_items.is_empty()
+            && self.deltas.is_empty()
+    }
+}
+
+/// 在 Tokio Runtime 上执行异步 Future，并通过纯 oneshot 将结果桥接回 GPUI 主线程
+pub async fn run_on_tokio<F, T>(rt: &tokio::runtime::Runtime, fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    rt.spawn(async move {
+        let out = fut.await;
+        let _ = tx.send(out);
+    });
+    rx.await.expect("tokio bridge task dropped")
+}
+
+/// 启动 16ms 合批 Stream Pump，避免每个 Token 都触发一次 GPUI 布局重绘
+pub fn spawn_stream_pump(
+    rt: &tokio::runtime::Runtime,
+    client: DaemonClient,
+) -> mpsc::UnboundedReceiver<UiBatch> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut sub = client.subscribe();
+
+    rt.spawn(async move {
+        let mut batch = UiBatch::default();
+        let mut delta_index: HashMap<(String, u8), usize> = HashMap::new();
+        let flush_interval = Duration::from_millis(16);
+
+        loop {
+            let sleep = tokio::time::sleep(flush_interval);
+            tokio::pin!(sleep);
+
+            loop {
+                tokio::select! {
+                    notif_res = sub.recv() => {
+                        match notif_res {
+                            Ok(notif) => {
+                                let urgent = push_notification(&mut batch, &mut delta_index, notif);
+                                if urgent {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                batch.resync_required = true;
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                if !batch.is_empty() {
+                                    let _ = tx.send(batch);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    _ = &mut sleep, if !batch.is_empty() => {
+                        break;
+                    }
+                }
+            }
+
+            if !batch.is_empty() {
+                let to_send = std::mem::take(&mut batch);
+                delta_index.clear();
+                if tx.send(to_send).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    rx
+}
+
+fn field_key(field: DeltaField) -> u8 {
+    match field {
+        DeltaField::ThinkingText => 0,
+        DeltaField::AssistantText => 1,
+        DeltaField::ToolOutput => 2,
+    }
+}
+
+fn push_notification(
+    batch: &mut UiBatch,
+    delta_index: &mut HashMap<(String, u8), usize>,
+    notif: ClientNotification,
+) -> bool {
+    match notif {
+        ClientNotification::ConnectionChanged(st) => {
+            batch.connection_state = Some(st);
+            true
+        }
+        ClientNotification::ResyncRequired { .. } => {
+            batch.resync_required = true;
+            true
+        }
+        ClientNotification::Event(env) => match env.event {
+            ServerEvent::SessionUpdated { session } => {
+                batch.updated_sessions.push(session);
+                true
+            }
+            ServerEvent::TurnUpdated { turn } => {
+                batch.updated_turns.push(turn);
+                true
+            }
+            ServerEvent::TimelineItemAdded { item } => {
+                batch.added_items.push(item);
+                false
+            }
+            ServerEvent::TimelineItemUpdated { item } => {
+                batch.updated_items.push(item);
+                false
+            }
+            ServerEvent::TimelineItemDelta {
+                session_id,
+                turn_id,
+                item_id,
+                field,
+                delta,
+                is_final,
+            } => {
+                let key = (item_id.0.clone(), field_key(field));
+                if let Some(&idx) = delta_index.get(&key) {
+                    let entry = &mut batch.deltas[idx];
+                    entry.delta.push_str(&delta);
+                    entry.is_final |= is_final;
+                } else {
+                    let idx = batch.deltas.len();
+                    delta_index.insert(key, idx);
+                    batch.deltas.push(CoalescedDelta {
+                        session_id,
+                        turn_id,
+                        item_id,
+                        field,
+                        delta,
+                        is_final,
+                    });
+                }
+                is_final
+            }
+            ServerEvent::ApprovalRequested { .. } => true,
+        },
+    }
+}

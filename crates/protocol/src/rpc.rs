@@ -1,0 +1,202 @@
+use serde::{Deserialize, Serialize};
+
+use crate::events::EventEnvelope;
+use crate::models::{
+    ApprovalDecision, ApprovalId, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    ProviderInfo, Session, SessionId, TimelineItem, Turn, TurnId,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Hello {
+        protocol_version: u32,
+        token: String,
+        client_name: String,
+        last_seq: Option<u64>,
+    },
+    Request {
+        id: String,
+        #[serde(flatten)]
+        method: RpcMethod,
+    },
+    Ping,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    HelloAck {
+        protocol_version: u32,
+        daemon_id: String,
+        current_seq: u64,
+        /// daemon 可执行文件的指纹（见 `binary_fingerprint`）；旧版本不带这个字段
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
+        /// daemon 的进程号，供客户端在需要替换旧版本时结束它
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    Response {
+        id: String,
+        result: RpcResult,
+    },
+    Event(EventEnvelope),
+    Pong,
+    FatalError {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitMode {
+    #[default]
+    NormalOrQueue,
+    SteerInterrupt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum RpcMethod {
+    DiscoverProviders,
+    CreateProject {
+        name: String,
+        root_path: String,
+    },
+    ListProjects,
+    DeleteProject {
+        project_id: ProjectId,
+    },
+    CreateSession {
+        project_id: ProjectId,
+        title: Option<String>,
+        provider_id: ProviderId,
+        model: String,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        access_mode: String,
+        use_worktree: bool,
+    },
+    UpdateSessionConfig {
+        session_id: SessionId,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        access_mode: Option<String>,
+    },
+    /// 给任务改名；`title` 为空表示恢复成以第一个问题作为标题
+    RenameSession {
+        session_id: SessionId,
+        title: String,
+    },
+    /// 移除任务及其对话记录（不动项目里的文件）
+    DeleteSession {
+        session_id: SessionId,
+    },
+    ListSessions {
+        project_id: Option<ProjectId>,
+    },
+    GetSessionTimeline {
+        session_id: SessionId,
+    },
+    GetSessionDiff {
+        session_id: SessionId,
+        #[serde(default)]
+        scope: DiffScope,
+    },
+    SubmitTurn {
+        session_id: SessionId,
+        prompt: String,
+        attachments: Vec<String>,
+        mode: SubmitMode,
+    },
+    CancelTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    ResolveApproval {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    RewindToTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "ok", rename_all = "snake_case")]
+pub enum RpcResult {
+    Ok { data: RpcResponseData },
+    Err { error: RpcError },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RpcResponseData {
+    Empty,
+    Providers {
+        providers: Vec<ProviderInfo>,
+    },
+    Project {
+        project: Project,
+    },
+    Projects {
+        projects: Vec<Project>,
+    },
+    Session {
+        session: Session,
+    },
+    Sessions {
+        sessions: Vec<Session>,
+    },
+    Timeline {
+        turns: Vec<Turn>,
+        items: Vec<TimelineItem>,
+        /// 仅回退时有：回退前的工作区被存成了这个 Git 引用，回退错了可以从它找回
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_ref: Option<String>,
+    },
+    SessionDiff {
+        files: Vec<DiffFile>,
+        summary: String,
+    },
+    TurnAccepted {
+        turn: Turn,
+    },
+    /// 任务或项目已移除
+    Removed {
+        /// 独立 Worktree 里没提交的改动在删除前被存成了这些 Git 引用
+        backup_refs: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[error("[{code}] {message}")]
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            code: "not_found".into(),
+            message: msg.into(),
+        }
+    }
+
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_params".into(),
+            message: msg.into(),
+        }
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            code: "internal_error".into(),
+            message: msg.into(),
+        }
+    }
+}

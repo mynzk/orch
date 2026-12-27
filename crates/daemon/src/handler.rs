@@ -1,0 +1,664 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agent_protocol::{
+    DiffScope, ItemId, Project, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT, ProjectId, RpcError, RpcMethod, RpcResponseData, RpcResult, ServerEvent,
+    Session, SessionId, SessionStatus, SubmitMode, TimelineItem, TimelineItemPayload, Turn,
+    TurnId, TurnStatus,
+};
+
+use crate::bus::EventBus;
+use crate::db::{now_ms, Database};
+use crate::git;
+use crate::runner::TurnRunner;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub daemon_id: String,
+    /// 本进程可执行文件在启动时的指纹，握手时告诉客户端自己是哪一版
+    pub build: Option<String>,
+    pub auth_token: String,
+    pub data_dir: PathBuf,
+    pub db: Database,
+    pub bus: EventBus,
+    pub runner: TurnRunner,
+}
+
+pub async fn dispatch(state: Arc<AppState>, method: RpcMethod) -> RpcResult {
+    match dispatch_inner(state, method).await {
+        Ok(data) => RpcResult::Ok { data },
+        Err(error) => RpcResult::Err { error },
+    }
+}
+
+/// 把这些任务的独立 Worktree 里还没提交的改动存成快照，返回快照的引用。
+/// 有一个存不下来就报错，这时还什么都没删，调用方应当放弃移除。
+async fn backup_worktrees(sessions: &[Session]) -> std::result::Result<Vec<String>, RpcError> {
+    let mut backup_refs = Vec::new();
+    for worktree in sessions.iter().filter_map(|s| s.worktree_path.as_deref()) {
+        let backup = git::backup_worktree(Path::new(worktree))
+            .await
+            .map_err(|e| RpcError::internal(format!("没提交的改动备份失败：{e:#}")))?;
+        backup_refs.extend(backup);
+    }
+    Ok(backup_refs)
+}
+
+/// 仅清理工具在 data_dir/worktrees 下创建的隔离目录，绝不碰用户的 project.root_path。
+/// 清理不掉（比如原仓库已经不在了）只是留下一个目录，不妨碍移除任务。
+async fn remove_worktrees(project: &Project, sessions: &[Session]) {
+    for worktree in sessions.iter().filter_map(|s| s.worktree_path.as_deref()) {
+        let root = Path::new(&project.root_path);
+        if let Err(e) = git::remove_worktree(root, Path::new(worktree)).await {
+            tracing::warn!("failed to remove worktree {worktree}: {e:#}");
+        }
+    }
+}
+
+async fn dispatch_inner(
+    state: Arc<AppState>,
+    method: RpcMethod,
+) -> std::result::Result<RpcResponseData, RpcError> {
+    match method {
+        RpcMethod::DiscoverProviders => {
+            let providers = state.runner.discover_providers().await;
+            Ok(RpcResponseData::Providers { providers })
+        }
+
+        RpcMethod::CreateProject { name, root_path } => {
+            let project = Project {
+                id: ProjectId::new(),
+                name,
+                root_path,
+                created_at_ms: now_ms(),
+            };
+            let saved = state
+                .db
+                .insert_project(project)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Project { project: saved })
+        }
+
+        RpcMethod::DeleteProject { project_id } => {
+            let Some(project) = state
+                .db
+                .get_project(project_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("project not found"));
+            };
+
+            let sessions = state
+                .db
+                .list_sessions(Some(project_id.clone()))
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+
+            for s in &sessions {
+                if state.runner.is_session_busy(&s.id).await {
+                    return Err(RpcError::invalid_params(
+                        "该项目中有正在运行的会话，请先停止任务后再移除",
+                    ));
+                }
+            }
+
+            // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
+            let backup_refs = backup_worktrees(&sessions).await?;
+            remove_worktrees(&project, &sessions).await;
+
+            state
+                .db
+                .delete_project(project_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Removed { backup_refs })
+        }
+
+        RpcMethod::ListProjects => {
+            let projects = state
+                .db
+                .list_projects()
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Projects { projects })
+        }
+
+        RpcMethod::CreateSession {
+            project_id,
+            title,
+            provider_id,
+            model,
+            reasoning_effort,
+            access_mode,
+            use_worktree,
+        } => {
+            let Some(project) = state
+                .db
+                .get_project(project_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("project not found"));
+            };
+
+            let session_id = SessionId::new();
+            let worktree_path = if use_worktree {
+                let wt = git::create_worktree(
+                    Path::new(&project.root_path),
+                    &state.data_dir,
+                    session_id.as_str(),
+                )
+                .await
+                .map_err(|e| RpcError::internal(format!("worktree creation failed: {e}")))?;
+                Some(wt.to_string_lossy().to_string())
+            } else {
+                None
+            };
+
+            let now = now_ms();
+            let session = Session {
+                id: session_id,
+                project_id,
+                // 留空表示没有显式标题，读取时以第一个问题作为标题
+                title: title.map(|t| t.trim().to_string()).unwrap_or_default(),
+                provider_id,
+                model,
+                // 空串表示不指定，交给 Agent 用它自己的默认强度
+                reasoning_effort: reasoning_effort.unwrap_or_default(),
+                access_mode,
+                worktree_path,
+                provider_session_id: None,
+                status: SessionStatus::Idle,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let saved = state
+                .db
+                .insert_session(session)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let _ = state
+                .bus
+                .emit(ServerEvent::SessionUpdated {
+                    session: saved.clone(),
+                })
+                .await;
+            Ok(RpcResponseData::Session { session: saved })
+        }
+
+        RpcMethod::UpdateSessionConfig {
+            session_id,
+            model,
+            reasoning_effort,
+            access_mode,
+        } => {
+            let Some(updated) = state
+                .db
+                .update_session_config(session_id, model, reasoning_effort, access_mode)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+            let _ = state
+                .bus
+                .emit(ServerEvent::SessionUpdated {
+                    session: updated.clone(),
+                })
+                .await;
+            Ok(RpcResponseData::Session { session: updated })
+        }
+
+        RpcMethod::RenameSession { session_id, title } => {
+            let Some(renamed) = state
+                .db
+                .rename_session(session_id, title.trim().to_string())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+            let _ = state
+                .bus
+                .emit(ServerEvent::SessionUpdated {
+                    session: renamed.clone(),
+                })
+                .await;
+            Ok(RpcResponseData::Session { session: renamed })
+        }
+
+        RpcMethod::DeleteSession { session_id } => {
+            let Some(session) = state
+                .db
+                .get_session(session_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+            if state.runner.is_session_busy(&session_id).await {
+                return Err(RpcError::invalid_params(
+                    "任务正在运行，请先停止后再移除",
+                ));
+            }
+
+            let sessions = std::slice::from_ref(&session);
+            let backup_refs = backup_worktrees(sessions).await?;
+            if let Ok(Some(project)) = state.db.get_project(session.project_id.clone()).await {
+                remove_worktrees(&project, sessions).await;
+            }
+
+            state
+                .db
+                .delete_session(session_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Removed { backup_refs })
+        }
+
+        RpcMethod::ListSessions { project_id } => {
+            let sessions = state
+                .db
+                .list_sessions(project_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Sessions { sessions })
+        }
+
+        RpcMethod::GetSessionTimeline { session_id } => {
+            let (turns, items) = state
+                .db
+                .get_session_timeline(session_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Timeline {
+                turns,
+                items,
+                backup_ref: None,
+            })
+        }
+
+        RpcMethod::GetSessionDiff { session_id, scope } => {
+            let Some(session) = state
+                .db
+                .get_session(session_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+            let Some(project) = state
+                .db
+                .get_project(session.project_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("project not found"));
+            };
+
+            let workdir = session
+                .worktree_path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&project.root_path));
+
+            let diff = match scope {
+                DiffScope::Uncommitted => git::get_working_diff(&workdir).await,
+                // 找不到主分支（比如还没有任何提交）时，分支改动就是未提交的改动
+                DiffScope::Branch => match git::branch_base(&workdir).await {
+                    Some(base) => git::get_diff_since(&workdir, &base).await,
+                    None => git::get_working_diff(&workdir).await,
+                },
+                DiffScope::LastTurn => {
+                    let (turns, _) = state
+                        .db
+                        .get_session_timeline(session_id)
+                        .await
+                        .map_err(|e| RpcError::internal(e.to_string()))?;
+                    match turns.iter().rev().find_map(|t| t.checkpoint_ref.as_deref()) {
+                        Some(checkpoint) => git::get_diff_since(&workdir, checkpoint)
+                            .await
+                            // 检查点引用被清掉了，和没有检查点一样处理
+                            .or_else(|_| Ok((Vec::new(), DIFF_NO_CHECKPOINT.into()))),
+                        None if git::is_git_repo(&workdir).await => {
+                            Ok((Vec::new(), DIFF_NO_CHECKPOINT.into()))
+                        }
+                        None => Ok((Vec::new(), DIFF_NOT_A_REPO.into())),
+                    }
+                }
+            };
+            let (files, summary) = diff.map_err(|e: anyhow::Error| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::SessionDiff { files, summary })
+        }
+
+        RpcMethod::SubmitTurn {
+            session_id,
+            prompt,
+            attachments,
+            mode,
+        } => {
+            let Some(session) = state
+                .db
+                .get_session(session_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+
+            if mode == SubmitMode::SteerInterrupt {
+                state.runner.cancel_active_turn(&session_id, None).await;
+            }
+
+            let now = now_ms();
+            let turn = Turn {
+                id: TurnId::new(),
+                session_id: session_id.clone(),
+                user_prompt: prompt.clone(),
+                attachments: attachments.clone(),
+                checkpoint_ref: None,
+                provider_session_id: session.provider_session_id.clone(),
+                status: TurnStatus::Queued,
+                created_at_ms: now,
+                finished_at_ms: None,
+            };
+            let saved_turn = state
+                .db
+                .insert_turn(turn)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+
+            let user_item = TimelineItem {
+                id: ItemId::new(),
+                session_id: session_id.clone(),
+                turn_id: saved_turn.id.clone(),
+                payload: TimelineItemPayload::UserMessage {
+                    text: prompt,
+                    attachments,
+                },
+                created_at_ms: now,
+            };
+            let _ = state.db.insert_timeline_item(user_item.clone()).await;
+            let _ = state
+                .bus
+                .emit(ServerEvent::TimelineItemAdded { item: user_item })
+                .await;
+            let _ = state
+                .bus
+                .emit(ServerEvent::TurnUpdated {
+                    turn: saved_turn.clone(),
+                })
+                .await;
+
+            // 任务的第一个问题就是它的标题：标题此前为空时，把带新标题的会话推给客户端
+            if session.title.is_empty() {
+                if let Ok(Some(titled)) = state.db.get_session(session_id.clone()).await {
+                    if !titled.title.is_empty() {
+                        let _ = state
+                            .bus
+                            .emit(ServerEvent::SessionUpdated { session: titled })
+                            .await;
+                    }
+                }
+            }
+
+            state.runner.ensure_scheduled(session_id).await;
+
+            Ok(RpcResponseData::TurnAccepted { turn: saved_turn })
+        }
+
+        RpcMethod::CancelTurn {
+            session_id,
+            turn_id,
+        } => {
+            let cancelled = state
+                .runner
+                .cancel_active_turn(&session_id, Some(&turn_id))
+                .await;
+            if !cancelled {
+                if let Ok(Some(t)) = state
+                    .db
+                    .update_turn_status(turn_id, TurnStatus::Cancelled, Some(now_ms()))
+                    .await
+                {
+                    let _ = state.bus.emit(ServerEvent::TurnUpdated { turn: t }).await;
+                }
+            }
+            Ok(RpcResponseData::Empty)
+        }
+
+        RpcMethod::ResolveApproval {
+            approval_id,
+            decision,
+        } => {
+            state
+                .runner
+                .resolve_approval(approval_id, decision)
+                .await
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(RpcResponseData::Empty)
+        }
+
+        RpcMethod::RewindToTurn {
+            session_id,
+            turn_id,
+        } => {
+            if state.runner.is_session_busy(&session_id).await {
+                return Err(RpcError::invalid_params(
+                    "cannot rewind while session has an active turn; cancel it first",
+                ));
+            }
+            let Some(session) = state
+                .db
+                .get_session(session_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("session not found"));
+            };
+            let Some(project) = state
+                .db
+                .get_project(session.project_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("project not found"));
+            };
+            let Some(target_turn) = state
+                .db
+                .get_turn(turn_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            else {
+                return Err(RpcError::not_found("turn not found"));
+            };
+            if target_turn.session_id != session_id {
+                return Err(RpcError::invalid_params("turn does not belong to session"));
+            }
+
+            let mut backup_ref = None;
+            if let Some(ref cp_ref) = target_turn.checkpoint_ref {
+                let workdir = session
+                    .worktree_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&project.root_path));
+                backup_ref = Some(
+                    git::restore_checkpoint(&workdir, cp_ref)
+                        .await
+                        .map_err(|e| {
+                            RpcError::internal(format!("checkpoint restore failed: {e:#}"))
+                        })?,
+                );
+            }
+
+            if let Some(updated_sess) = state
+                .db
+                .rewind_session_to_turn(session_id.clone(), target_turn)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+            {
+                let _ = state
+                    .bus
+                    .emit(ServerEvent::SessionUpdated {
+                        session: updated_sess,
+                    })
+                    .await;
+            }
+
+            let (turns, items) = state
+                .db
+                .get_session_timeline(session_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(RpcResponseData::Timeline {
+                turns,
+                items,
+                backup_ref,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_protocol::ProviderId;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 一个 daemon 状态、一个只有一次提交的仓库，以及在它上面登记的项目
+    async fn setup() -> (PathBuf, Arc<AppState>, PathBuf, ProjectId) {
+        let base = std::env::temp_dir().join(format!("orch-handler-{}", TurnId::new().as_str()));
+        let (repo, data_dir) = (base.join("repo"), base.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let db = Database::open(&data_dir.join("state.db")).unwrap();
+        let bus = EventBus::new(db.clone());
+        let state = Arc::new(AppState {
+            daemon_id: "test".into(),
+            build: None,
+            auth_token: "test".into(),
+            data_dir,
+            runner: TurnRunner::new(db.clone(), bus.clone()),
+            db,
+            bus,
+        });
+        let created = dispatch_inner(
+            state.clone(),
+            RpcMethod::CreateProject {
+                name: "repo".into(),
+                root_path: repo.to_string_lossy().into(),
+            },
+        )
+        .await
+        .unwrap();
+        let RpcResponseData::Project { project } = created else {
+            panic!("unexpected response: {created:?}")
+        };
+        (base, state, repo, project.id)
+    }
+
+    async fn worktree_task(state: &Arc<AppState>, project_id: &ProjectId) -> (SessionId, PathBuf) {
+        let created = dispatch_inner(
+            state.clone(),
+            RpcMethod::CreateSession {
+                project_id: project_id.clone(),
+                title: None,
+                provider_id: ProviderId::Mock,
+                model: "mock-fast".into(),
+                reasoning_effort: None,
+                access_mode: "auto".into(),
+                use_worktree: true,
+            },
+        )
+        .await
+        .unwrap();
+        let RpcResponseData::Session { session } = created else {
+            panic!("unexpected response: {created:?}")
+        };
+        (session.id, session.worktree_path.unwrap().into())
+    }
+
+    async fn task_count(state: &AppState) -> usize {
+        state.db.list_sessions(None).await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn removing_a_task_snapshots_its_uncommitted_worktree_changes() {
+        let (base, state, repo, project_id) = setup().await;
+        let (clean, clean_wt) = worktree_task(&state, &project_id).await;
+        let (dirty, dirty_wt) = worktree_task(&state, &project_id).await;
+        std::fs::write(dirty_wt.join("new.txt"), "agent work\n").unwrap();
+
+        let mut removed = Vec::new();
+        for session_id in [clean, dirty] {
+            let result =
+                dispatch_inner(state.clone(), RpcMethod::DeleteSession { session_id }).await;
+            let Ok(RpcResponseData::Removed { backup_refs }) = result else {
+                panic!("unexpected response: {result:?}")
+            };
+            removed.push(backup_refs);
+        }
+        assert!(removed[0].is_empty());
+        let [backup] = removed[1].as_slice() else {
+            panic!("expected one backup: {removed:?}")
+        };
+        assert!(!clean_wt.exists() && !dirty_wt.exists());
+        assert_eq!(task_count(&state).await, 0);
+        assert_eq!(git(&repo, &["show", &format!("{backup}:new.txt")]), "agent work");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_deletes_nothing_when_one_worktree_cannot_be_saved() {
+        let (base, state, repo, project_id) = setup().await;
+        let (_, first) = worktree_task(&state, &project_id).await;
+        let (_, second) = worktree_task(&state, &project_id).await;
+        for wt in [&first, &second] {
+            std::fs::write(wt.join("new.txt"), "agent work\n").unwrap();
+        }
+        // 其中一个里面嵌着另一个仓库，快照存不下它
+        let inner = first.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]);
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "inner"]);
+
+        let delete = RpcMethod::DeleteProject { project_id };
+        let err = dispatch_inner(state.clone(), delete.clone()).await.unwrap_err();
+        assert!(err.message.contains("inner/"), "{}", err.message);
+        assert!(first.join("new.txt").exists() && second.join("new.txt").exists());
+        assert_eq!(task_count(&state).await, 2);
+
+        // 处理掉嵌套的仓库之后就能移除了，两个任务的改动都有备份
+        std::fs::remove_dir_all(&inner).unwrap();
+        let result = dispatch_inner(state.clone(), delete).await;
+        let Ok(RpcResponseData::Removed { backup_refs }) = result else {
+            panic!("unexpected response: {result:?}")
+        };
+        assert_eq!(backup_refs.len(), 2);
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(task_count(&state).await, 0);
+        for backup in &backup_refs {
+            assert_eq!(git(&repo, &["show", &format!("{backup}:new.txt")]), "agent work");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

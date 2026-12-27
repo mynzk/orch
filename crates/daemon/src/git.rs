@@ -1,0 +1,795 @@
+use std::path::{Path, PathBuf};
+
+use agent_protocol::{DiffFile, DiffLine, DiffLineKind, DIFF_NOT_A_REPO};
+use anyhow::{bail, Context, Result};
+use tokio::process::Command;
+use uuid::Uuid;
+
+async fn run_git(workdir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(workdir).args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .await
+        .with_context(|| format!("failed to spawn git {:?}", args))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {:?} failed: {}", args, stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub async fn is_git_repo(path: &Path) -> bool {
+    run_git(path, &["rev-parse", "--is-inside-work-tree"], &[])
+        .await
+        .map(|s| s == "true")
+        .unwrap_or(false)
+}
+
+pub async fn create_worktree(
+    repo_root: &Path,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<PathBuf> {
+    if !is_git_repo(repo_root).await {
+        bail!("project root {} is not a git repository", repo_root.display());
+    }
+
+    let worktrees_dir = data_dir.join("worktrees");
+    tokio::fs::create_dir_all(&worktrees_dir).await?;
+
+    let wt_path = worktrees_dir.join(session_id);
+    let short_id = &session_id[..session_id.len().min(8)];
+    let branch_name = format!("agent-orch/{short_id}");
+
+    let wt_str = wt_path.to_string_lossy().to_string();
+    run_git(
+        repo_root,
+        &["worktree", "add", "-b", &branch_name, &wt_str],
+        &[],
+    )
+    .await?;
+
+    Ok(wt_path)
+}
+
+/// 一个只属于本次操作的临时索引，用完即删。
+///
+/// 从仓库现有的索引复制而来，这样没变过的文件不用重新读一遍；
+/// 之后对它做什么都不会动到用户自己的暂存区。
+struct TempIndex {
+    path: String,
+}
+
+impl TempIndex {
+    async fn new(workdir: &Path) -> Self {
+        let path = std::env::temp_dir().join(format!("agent-orch-idx-{}", Uuid::new_v4()));
+        if let Ok(real) = run_git(workdir, &["rev-parse", "--git-path", "index"], &[]).await {
+            // 新仓库可能还没有索引文件，复制失败就从空索引开始
+            let _ = tokio::fs::copy(workdir.join(real), &path).await;
+        }
+        Self {
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn env(&self) -> [(&str, &str); 1] {
+        [("GIT_INDEX_FILE", self.path.as_str())]
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(format!("{}.lock", self.path));
+    }
+}
+
+/// 把工作区当前的全部文件（不含被忽略的）存成一个提交，挂在 `ref_name` 下。
+/// 之后 `index` 里就是这份快照。
+async fn snapshot_worktree(
+    workdir: &Path,
+    index: &TempIndex,
+    ref_name: &str,
+    message: &str,
+) -> Result<()> {
+    let env = index.env();
+    run_git(workdir, &["add", "-A"], &env).await?;
+    let tree_oid = run_git(workdir, &["write-tree"], &env).await?;
+
+    let head_oid = run_git(workdir, &["rev-parse", "--verify", "HEAD"], &[])
+        .await
+        .ok();
+    // 快照提交不依赖用户有没有配置 git 身份
+    let identity = [
+        "-c",
+        "user.name=agent-orch",
+        "-c",
+        "user.email=agent-orch@localhost",
+    ];
+    let mut args = identity.to_vec();
+    args.extend(["commit-tree", &tree_oid, "-m", message]);
+    if let Some(parent) = head_oid.as_deref() {
+        args.extend(["-p", parent]);
+    }
+    let commit_oid = run_git(workdir, &args, &[]).await?;
+    run_git(workdir, &["update-ref", ref_name, &commit_oid], &[]).await?;
+    Ok(())
+}
+
+pub async fn create_checkpoint(workdir: &Path, turn_id: &str) -> Result<Option<String>> {
+    if !is_git_repo(workdir).await {
+        return Ok(None);
+    }
+    let index = TempIndex::new(workdir).await;
+    let ref_name = format!("refs/agent-orch/checkpoints/{turn_id}");
+    let message = format!("agent-orch checkpoint {turn_id}");
+    snapshot_worktree(workdir, &index, &ref_name, &message).await?;
+    Ok(Some(ref_name))
+}
+
+/// 回退前、移除 Worktree 前的备份都挂在这个前缀下
+pub const BACKUP_REF_PREFIX: &str = "refs/agent-orch/backups/";
+
+/// 把工作区恢复成检查点时的样子，返回回退前那份工作区的备份引用。
+///
+/// 回退会丢掉检查点之后的所有改动（不管是谁改的），所以先把当前文件存成一个快照；
+/// 备份存不下来就不回退。用户自己的暂存区不动，只改工作区里和检查点不一样的文件。
+pub async fn restore_checkpoint(workdir: &Path, checkpoint_ref: &str) -> Result<String> {
+    if !is_git_repo(workdir).await {
+        bail!("workdir {} is not a git repository", workdir.display());
+    }
+    run_git(workdir, &["rev-parse", "--verify", checkpoint_ref], &[]).await?;
+
+    let index = TempIndex::new(workdir).await;
+    let backup_ref = format!("{BACKUP_REF_PREFIX}{}", unix_millis());
+    snapshot_worktree(
+        workdir,
+        &index,
+        &backup_ref,
+        &format!("agent-orch backup before rewinding to {checkpoint_ref}"),
+    )
+    .await
+    .context("could not back up the current files before rewinding")?;
+
+    // 临时索引此刻等于当前工作区，换成检查点后只有内容不同的文件会被重写。
+    // 先写回检查点里的文件（包括当时的 .gitignore），再清掉检查点里没有的：
+    // 这样被忽略的文件（构建产物、.env 之类）即使 .gitignore 后来被改过也不会被删。
+    let env = index.env();
+    run_git(workdir, &["read-tree", "--reset", checkpoint_ref], &env).await?;
+    run_git(workdir, &["checkout-index", "--all", "--force"], &env).await?;
+    run_git(workdir, &["clean", "-fd"], &env).await?;
+    Ok(backup_ref)
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default()
+}
+
+/// 移除 Worktree 之前调用：里面有没提交的改动就存成快照，返回快照的引用。
+///
+/// 没有要保存的东西（目录已经不在、没有改动）时返回 `None`；存不下来时报错，调用方不能再删目录。
+/// 被 .gitignore 忽略的文件不在快照里。
+pub async fn backup_worktree(worktree: &Path) -> Result<Option<String>> {
+    // 不是能用的 Git 目录（比如原仓库被挪走了）时存不了，但 remove_worktree 也不会去删它
+    if !is_git_repo(worktree).await {
+        return Ok(None);
+    }
+    // 两个选项都要显式给出：用户的 Git 配置可能让 status 不报告新文件或子模块里的改动
+    let status = run_git(
+        worktree,
+        &["status", "--porcelain=v2", "-z", "-uall", "--ignore-submodules=none"],
+        &[],
+    )
+    .await?;
+    if status.is_empty() {
+        return Ok(None);
+    }
+    // 对嵌套的仓库，快照只会记下一个提交号，里面的文件并没有存进来
+    let nested = changed_nested_repos(&status);
+    if !nested.is_empty() {
+        bail!(
+            "{} 里有独立的 Git 仓库（{}），其中的改动无法存进快照，请先自行处理",
+            worktree.display(),
+            nested.join("、")
+        );
+    }
+
+    let index = TempIndex::new(worktree).await;
+    // 目录名就是任务 id，带上开头一段（和分支名一致）方便辨认，也避免同时移除多个任务时重名
+    let name = worktree.file_name().unwrap_or_default().to_string_lossy();
+    let short_id: String = name.chars().take(8).collect();
+    let backup_ref = format!("{BACKUP_REF_PREFIX}{}-{short_id}", unix_millis());
+    snapshot_worktree(
+        worktree,
+        &index,
+        &backup_ref,
+        &format!("agent-orch backup before removing worktree {name}"),
+    )
+    .await?;
+    Ok(Some(backup_ref))
+}
+
+/// 从 `git status --porcelain=v2 -z -uall` 的输出里找出有改动的嵌套仓库：
+/// 有改动的子模块，以及直接放在工作区里的另一个仓库。
+fn changed_nested_repos(status: &str) -> Vec<&str> {
+    let mut nested = Vec::new();
+    let mut entries = status.split('\0');
+    while let Some(entry) = entries.next() {
+        // -uall 会把普通目录展开成文件，仍以 / 结尾的只有嵌套仓库
+        if let Some(path) = entry.strip_prefix("? ") {
+            if path.ends_with('/') {
+                nested.push(path);
+            }
+            continue;
+        }
+        // 路径之前的字段数是固定的，路径本身可能带空格
+        let fields_before_path = match entry.split(' ').next() {
+            Some("1") => 8,
+            Some("2") => {
+                // 重命名的条目后面还跟着一项原路径
+                entries.next();
+                9
+            }
+            Some("u") => 10,
+            _ => continue,
+        };
+        let mut fields = entry.splitn(fields_before_path + 1, ' ');
+        // 第三个字段是子模块状态：N... 不是子模块，S 后面三位依次是新提交、改动、新文件
+        let submodule = fields.nth(2).unwrap_or_default();
+        if submodule.starts_with('S') && submodule != "S..." {
+            nested.extend(fields.last());
+        }
+    }
+    nested
+}
+
+/// 删掉 Worktree 目录和它在仓库里的登记，不管里面有没有改动；要先 [`backup_worktree`]。
+/// 分支和上面的提交会保留。
+pub async fn remove_worktree(repo_root: &Path, worktree: &Path) -> Result<()> {
+    let path = worktree.to_string_lossy();
+    run_git(repo_root, &["worktree", "remove", "--force", &path], &[]).await?;
+    Ok(())
+}
+
+/// 每个文件最多带回多少行内容；更长的只带开头，行数统计不受影响
+const MAX_FILE_LINES: usize = 2000;
+/// 一次返回的内容总行数上限，超出后的文件只列出、不带内容
+const MAX_TOTAL_LINES: usize = 30_000;
+/// 未跟踪文件超过这个大小就不读内容了
+const MAX_UNTRACKED_BYTES: u64 = 4 * 1024 * 1024;
+/// 最多列出多少个未跟踪文件（防止没被忽略的依赖目录把界面撑爆）
+const MAX_UNTRACKED_FILES: usize = 2000;
+
+/// 工作区相对最近一次提交的全部改动：已跟踪文件的 diff，加上未跟踪的新文件。
+pub async fn get_working_diff(workdir: &Path) -> Result<(Vec<DiffFile>, String)> {
+    if !is_git_repo(workdir).await {
+        return Ok((Vec::new(), DIFF_NOT_A_REPO.into()));
+    }
+
+    let has_head = run_git(workdir, &["rev-parse", "--verify", "HEAD"], &[])
+        .await
+        .is_ok();
+
+    let raw_diff = if has_head {
+        run_git(workdir, &["diff", "HEAD", "--unified=3", "--no-color"], &[])
+            .await
+            .unwrap_or_default()
+    } else {
+        run_git(workdir, &["diff", "--unified=3", "--no-color"], &[])
+            .await
+            .unwrap_or_default()
+    };
+    // -uall：未跟踪的目录要展开成里面的每个文件；-z：路径原样输出，不加引号转义
+    let status = run_git(workdir, &["status", "--porcelain", "-z", "-uall"], &[])
+        .await
+        .unwrap_or_default();
+
+    Ok(finish_diff(workdir, &raw_diff, &status).await)
+}
+
+/// 工作区相对某个提交（或检查点）的全部改动。
+///
+/// 和 [`get_working_diff`] 不同，这里不看用户的暂存区：检查点里包含当时还没 `git add`
+/// 的文件，拿真实索引去比会把它们误报成「已删除」。所以用一份填成 `base` 的临时索引来比。
+pub async fn get_diff_since(workdir: &Path, base: &str) -> Result<(Vec<DiffFile>, String)> {
+    if !is_git_repo(workdir).await {
+        return Ok((Vec::new(), DIFF_NOT_A_REPO.into()));
+    }
+    run_git(workdir, &["rev-parse", "--verify", base], &[]).await?;
+
+    let index = TempIndex::new(workdir).await;
+    let env = index.env();
+    // 不带 -u：只改临时索引，不碰工作区
+    run_git(workdir, &["read-tree", "--reset", base], &env).await?;
+    let raw_diff = run_git(workdir, &["diff", "--unified=3", "--no-color"], &env)
+        .await
+        .unwrap_or_default();
+    let status = run_git(workdir, &["status", "--porcelain", "-z", "-uall"], &env)
+        .await
+        .unwrap_or_default();
+
+    Ok(finish_diff(workdir, &raw_diff, &status).await)
+}
+
+/// 当前分支是从哪个提交分出来的：和主分支的共同祖先。找不到主分支时返回 `None`。
+pub async fn branch_base(workdir: &Path) -> Option<String> {
+    run_git(workdir, &["rev-parse", "--verify", "HEAD"], &[])
+        .await
+        .ok()?;
+    let mut candidates = Vec::new();
+    // 远端声明的默认分支最可靠
+    if let Ok(remote_head) = run_git(
+        workdir,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        &[],
+    )
+    .await
+    {
+        candidates.push(remote_head);
+    }
+    candidates.extend(["origin/main", "origin/master", "main", "master"].map(String::from));
+    for candidate in candidates {
+        if let Ok(base) = run_git(workdir, &["merge-base", "HEAD", &candidate], &[]).await {
+            if !base.is_empty() {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+/// 把 `git diff` 和 `git status` 的输出整理成文件列表：补上未跟踪的新文件、排序、按上限截断。
+async fn finish_diff(workdir: &Path, raw_diff: &str, status: &str) -> (Vec<DiffFile>, String) {
+    let mut files = parse_unified_diff(raw_diff);
+
+    for rel_path in untracked_paths(status)
+        .into_iter()
+        .take(MAX_UNTRACKED_FILES)
+    {
+        if files.iter().any(|f| f.path == rel_path) {
+            continue;
+        }
+        if let Some(file) = read_untracked_file(workdir, rel_path).await {
+            files.push(file);
+        }
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // 行数统计保持完整，带回的内容按单文件和总量两道上限截断
+    let mut budget = MAX_TOTAL_LINES;
+    for file in &mut files {
+        let keep = file.lines.len().min(MAX_FILE_LINES).min(budget);
+        if keep < file.lines.len() {
+            file.lines.truncate(keep);
+            file.truncated = true;
+        }
+        budget -= keep;
+    }
+
+    let total_add: usize = files.iter().map(|f| f.additions).sum();
+    let total_del: usize = files.iter().map(|f| f.deletions).sum();
+    let summary = format!("{} files (+{total_add} / -{total_del})", files.len());
+    (files, summary)
+}
+
+/// 从 `git status --porcelain -z` 的输出里取出未跟踪文件的路径
+fn untracked_paths(status: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut entries = status.split('\0');
+    while let Some(entry) = entries.next() {
+        if let Some(path) = entry.strip_prefix("?? ") {
+            paths.push(path.to_string());
+        } else if entry.starts_with('R') || entry.starts_with('C') {
+            // 重命名/复制的条目后面还跟着一项原路径，不是独立的状态行
+            entries.next();
+        }
+    }
+    paths
+}
+
+/// 把一个未跟踪文件当作「整份都是新增」读出来。目录、符号链接等不是普通文件的忽略。
+async fn read_untracked_file(workdir: &Path, rel_path: String) -> Option<DiffFile> {
+    let full_path = workdir.join(&rel_path);
+    let meta = tokio::fs::symlink_metadata(&full_path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = DiffFile {
+        path: rel_path,
+        status: "untracked".into(),
+        additions: 0,
+        deletions: 0,
+        lines: Vec::new(),
+        binary: false,
+        truncated: false,
+    };
+    if meta.len() > MAX_UNTRACKED_BYTES {
+        file.truncated = true;
+        return Some(file);
+    }
+    let bytes = tokio::fs::read(&full_path).await.ok()?;
+    // 与 git 的判断一致：开头一段里有 NUL 字节就当二进制
+    let probe = &bytes[..bytes.len().min(8000)];
+    let text = match String::from_utf8(bytes.clone()) {
+        Ok(text) if !probe.contains(&0) => text,
+        _ => {
+            file.binary = true;
+            return Some(file);
+        }
+    };
+    file.additions = text.lines().count();
+    file.lines = text
+        .lines()
+        // 多留一行，让调用方看得出内容被截断了
+        .take(MAX_FILE_LINES + 1)
+        .map(|l| DiffLine {
+            kind: DiffLineKind::Added,
+            content: format!("+{l}"),
+        })
+        .collect();
+    Some(file)
+}
+
+fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
+    let mut files = Vec::new();
+    let mut current: Option<DiffFile> = None;
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(done) = current.take() {
+                files.push(done);
+            }
+            let path = rest.split(" b/").nth(1).unwrap_or(rest).to_string();
+            current = Some(DiffFile {
+                path,
+                status: "modified".into(),
+                additions: 0,
+                deletions: 0,
+                lines: Vec::new(),
+                binary: false,
+                truncated: false,
+            });
+            continue;
+        }
+
+        let Some(ref mut file) = current else {
+            continue;
+        };
+
+        if line.starts_with("new file mode") {
+            file.status = "added".into();
+        } else if line.starts_with("deleted file mode") {
+            file.status = "deleted".into();
+        } else if line.starts_with("rename to ") {
+            file.status = "renamed".into();
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            file.binary = true;
+        } else if line.starts_with("index ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("rename from ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("\\ No newline")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            continue;
+        } else if line.starts_with("@@") {
+            file.lines.push(DiffLine {
+                kind: DiffLineKind::Header,
+                content: line.to_string(),
+            });
+        } else if line.starts_with('+') {
+            file.additions += 1;
+            file.lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                content: line.to_string(),
+            });
+        } else if line.starts_with('-') {
+            file.deletions += 1;
+            file.lines.push(DiffLine {
+                kind: DiffLineKind::Deleted,
+                content: line.to_string(),
+            });
+        } else {
+            file.lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                content: line.to_string(),
+            });
+        }
+    }
+
+    if let Some(done) = current {
+        files.push(done);
+    }
+    files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn git(dir: &Path, args: &[&str]) {
+        let mut full = vec!["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
+        full.extend_from_slice(args);
+        run_git(dir, &full, &[]).await.unwrap();
+    }
+
+    #[test]
+    fn untracked_paths_are_read_from_nul_separated_status() {
+        let status = " M changed.rs\0?? new dir/a b.txt\0R  renamed.rs\0?? not-a-status-line\0?? 中文.md\0";
+        assert_eq!(untracked_paths(status), ["new dir/a b.txt", "中文.md"]);
+    }
+
+    #[tokio::test]
+    async fn working_diff_lists_every_change_including_untracked_dirs_and_binaries() {
+        let dir = std::env::temp_dir().join(format!("orch-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        std::fs::write(dir.join("src/keep.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        git(&dir, &["add", "."]).await;
+        git(&dir, &["commit", "-q", "-m", "init"]).await;
+
+        // 改一个、删一个、加一个新目录（含带空格的名字）、一个二进制、一个超长文件
+        std::fs::write(dir.join("src/keep.rs"), "fn a() {}\nfn c() {}\n").unwrap();
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("new dir/deep")).unwrap();
+        std::fs::write(dir.join("new dir/deep/a b.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("blob.bin"), [0u8, 159, 146, 150]).unwrap();
+        let long: String = (0..MAX_FILE_LINES + 500).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.join("long.txt"), long).unwrap();
+
+        let (files, summary) = get_working_diff(&dir).await.unwrap();
+        let by_path = |path: &str| files.iter().find(|f| f.path == path).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["blob.bin", "gone.txt", "long.txt", "new dir/deep/a b.txt", "src/keep.rs"]
+        );
+
+        let changed = by_path("src/keep.rs");
+        assert_eq!((changed.status.as_str(), changed.additions, changed.deletions), ("modified", 1, 1));
+        assert!(changed.lines.iter().any(|l| l.kind == DiffLineKind::Header));
+
+        let gone = by_path("gone.txt");
+        assert_eq!((gone.status.as_str(), gone.additions, gone.deletions), ("deleted", 0, 1));
+
+        let nested = by_path("new dir/deep/a b.txt");
+        assert_eq!((nested.status.as_str(), nested.additions), ("untracked", 2));
+        assert_eq!(nested.lines[1].content, "+two");
+
+        let blob = by_path("blob.bin");
+        assert!(blob.binary && blob.lines.is_empty() && blob.additions == 0);
+
+        // 超长文件：行数是完整的，内容只带开头
+        let long = by_path("long.txt");
+        assert_eq!(long.additions, MAX_FILE_LINES + 500);
+        assert_eq!(long.lines.len(), MAX_FILE_LINES);
+        assert!(long.truncated && !changed.truncated);
+
+        assert_eq!(summary, format!("5 files (+{} / -2)", MAX_FILE_LINES + 500 + 2 + 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 一个有一次提交的仓库：`tracked.txt` 已提交，`loose.txt` 从没 `git add` 过
+    async fn repo_with_a_loose_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orch-git-{name}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]).await;
+        std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+        git(&dir, &["add", "."]).await;
+        git(&dir, &["commit", "-q", "-m", "init"]).await;
+        std::fs::write(dir.join("loose.txt"), "loose\n").unwrap();
+        dir
+    }
+
+    fn summary_of(files: &[DiffFile]) -> Vec<(&str, &str, usize, usize)> {
+        files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.additions, f.deletions))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn diff_since_a_checkpoint_only_shows_what_changed_afterwards() {
+        let dir = repo_with_a_loose_file("since").await;
+        std::fs::write(dir.join("doomed.txt"), "bye\n").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+
+        // 检查点之后什么都没动：没提交的 loose.txt 不算这一轮的改动
+        let (files, _) = get_diff_since(&dir, &checkpoint).await.unwrap();
+        assert!(files.is_empty(), "{:?}", summary_of(&files));
+        // 而相对最近一次提交，它们是未提交的新文件
+        let (files, _) = get_working_diff(&dir).await.unwrap();
+        assert_eq!(files.len(), 2);
+
+        std::fs::write(dir.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("loose.txt"), "tight\n").unwrap();
+        std::fs::write(dir.join("fresh.txt"), "new\n").unwrap();
+        std::fs::remove_file(dir.join("doomed.txt")).unwrap();
+        let (files, summary) = get_diff_since(&dir, &checkpoint).await.unwrap();
+        assert_eq!(
+            summary_of(&files),
+            [
+                ("doomed.txt", "deleted", 0, 1),
+                ("fresh.txt", "untracked", 1, 0),
+                ("loose.txt", "modified", 1, 1),
+                ("tracked.txt", "modified", 1, 0),
+            ]
+        );
+        assert_eq!(summary, "4 files (+3 / -2)");
+
+        // 只是看一眼改动，用户的暂存区没被动过
+        assert_eq!(run_git(&dir, &["diff", "--cached", "--name-only"], &[]).await.unwrap(), "");
+        assert!(get_diff_since(&dir, "refs/agent-orch/checkpoints/missing").await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_changes_cover_commits_and_uncommitted_edits_since_main() {
+        let dir = repo_with_a_loose_file("branch").await;
+        // 还在主分支上：没有分出去，分支改动就是未提交的改动
+        let base = branch_base(&dir).await.unwrap();
+        assert_eq!(base, run_git(&dir, &["rev-parse", "HEAD"], &[]).await.unwrap());
+
+        git(&dir, &["checkout", "-q", "-b", "feature"]).await;
+        std::fs::write(dir.join("committed.txt"), "on the branch\n").unwrap();
+        git(&dir, &["add", "committed.txt"]).await;
+        git(&dir, &["commit", "-q", "-m", "branch work"]).await;
+        std::fs::write(dir.join("tracked.txt"), "one\nedited\n").unwrap();
+
+        assert_eq!(branch_base(&dir).await.unwrap(), base);
+        let (files, _) = get_diff_since(&dir, &base).await.unwrap();
+        assert_eq!(
+            summary_of(&files),
+            [
+                ("committed.txt", "untracked", 1, 0),
+                ("loose.txt", "untracked", 1, 0),
+                ("tracked.txt", "modified", 1, 0),
+            ]
+        );
+        // 未提交的改动里没有已经提交到分支上的那个文件
+        let (files, _) = get_working_diff(&dir).await.unwrap();
+        assert_eq!(files.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_backs_up_the_current_files_and_leaves_the_staging_area_alone() {
+        let dir = repo_with_a_loose_file("rewind").await;
+        std::fs::write(dir.join("staged.txt"), "staged by the user\n").unwrap();
+        git(&dir, &["add", "staged.txt"]).await;
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out.bin"), "artifact").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        let untouched_mtime = std::fs::metadata(dir.join("staged.txt")).unwrap().modified().unwrap();
+
+        // 检查点之后：改了两个文件、删了一个、又新建了一个
+        std::fs::write(dir.join("tracked.txt"), "one\nlater work\n").unwrap();
+        std::fs::write(dir.join("loose.txt"), "rewritten\n").unwrap();
+        std::fs::remove_file(dir.join(".gitignore")).unwrap();
+        std::fs::create_dir_all(dir.join("later")).unwrap();
+        std::fs::write(dir.join("later/new.txt"), "made after the checkpoint\n").unwrap();
+
+        let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert!(backup.starts_with(BACKUP_REF_PREFIX));
+
+        // 工作区回到检查点时的样子，之后新建的文件没了，被忽略的构建产物不受影响
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("tracked.txt"), "one\n");
+        assert_eq!(read("loose.txt"), "loose\n");
+        assert_eq!(read(".gitignore"), "build/\n");
+        assert!(!dir.join("later").exists());
+        assert_eq!(read("build/out.bin"), "artifact");
+        // 没变过的文件不重写（否则整个项目都要重新编译）
+        assert_eq!(
+            std::fs::metadata(dir.join("staged.txt")).unwrap().modified().unwrap(),
+            untouched_mtime
+        );
+
+        // 回退丢掉的东西都能从备份里找回来
+        let show = |path: &'static str| {
+            let spec = format!("{backup}:{path}");
+            let dir = dir.clone();
+            async move { run_git(&dir, &["show", &spec], &[]).await.unwrap() }
+        };
+        assert_eq!(show("tracked.txt").await, "one\nlater work");
+        assert_eq!(show("loose.txt").await, "rewritten");
+        assert_eq!(show("later/new.txt").await, "made after the checkpoint");
+
+        // 用户暂存的内容还在暂存区，没有多也没有少
+        assert_eq!(
+            run_git(&dir, &["diff", "--cached", "--name-only"], &[]).await.unwrap(),
+            "staged.txt"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 在 `repo` 上开一个 Worktree，返回 (数据目录, Worktree 目录)
+    async fn worktree_of(repo: &Path) -> (PathBuf, PathBuf) {
+        let data_dir = std::env::temp_dir().join(format!("orch-data-{}", Uuid::new_v4()));
+        let worktree = create_worktree(repo, &data_dir, "abcd1234-task").await.unwrap();
+        (data_dir, worktree)
+    }
+
+    #[tokio::test]
+    async fn uncommitted_work_in_a_worktree_survives_its_removal() {
+        let repo = repo_with_a_loose_file("wt").await;
+        let (data_dir, wt) = worktree_of(&repo).await;
+        // 刚建好、什么都没改：没有要备份的
+        assert_eq!(backup_worktree(&wt).await.unwrap(), None);
+
+        // 用户让 status 不显示新文件，也不能因此漏掉它们
+        git(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
+        std::fs::create_dir_all(wt.join("new dir")).unwrap();
+        std::fs::write(wt.join("new dir/a b.txt"), "brand new\n").unwrap();
+        let only_new = backup_worktree(&wt).await.unwrap().unwrap();
+        assert!(only_new.starts_with(BACKUP_REF_PREFIX) && only_new.ends_with("-abcd1234"));
+
+        std::fs::write(wt.join("tracked.txt"), "one\nedited\n").unwrap();
+        let backup = backup_worktree(&wt).await.unwrap().unwrap();
+        remove_worktree(&repo, &wt).await.unwrap();
+        assert!(!wt.exists());
+
+        // 目录没了，内容能从原仓库里取回来，分支也还在
+        let show = |path: &str| {
+            let spec = format!("{backup}:{path}");
+            let repo = repo.clone();
+            async move { run_git(&repo, &["show", &spec], &[]).await.unwrap() }
+        };
+        assert_eq!(show("new dir/a b.txt").await, "brand new");
+        assert_eq!(show("tracked.txt").await, "one\nedited");
+        run_git(&repo, &["rev-parse", "--verify", "agent-orch/abcd1234"], &[]).await.unwrap();
+        // 主工作区不受影响
+        assert_eq!(std::fs::read_to_string(repo.join("loose.txt")).unwrap(), "loose\n");
+
+        // 目录已经不在了：没有可备份的，也不算出错
+        assert_eq!(backup_worktree(&wt).await.unwrap(), None);
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::remove_dir_all(&data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_repo_nested_in_a_worktree_is_reported_instead_of_half_saved() {
+        let repo = repo_with_a_loose_file("nested").await;
+        let (data_dir, wt) = worktree_of(&repo).await;
+        let inner = wt.join("inner repo");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]).await;
+        std::fs::write(inner.join("work.txt"), "work\n").unwrap();
+        git(&inner, &["add", "."]).await;
+        git(&inner, &["commit", "-q", "-m", "inner"]).await;
+
+        let err = backup_worktree(&wt).await.unwrap_err().to_string();
+        assert!(err.contains("inner repo/"), "{err}");
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::remove_dir_all(&data_dir).unwrap();
+    }
+
+    #[test]
+    fn nested_repos_are_told_apart_from_ordinary_changes() {
+        let oid = "1794def1a89a2ba3fc7f35bb8c7f2a83d0b7684f";
+        let status = [
+            format!("1 .M N... 100644 100644 100644 {oid} {oid} plain file.txt"),
+            format!("1 .M S.M. 160000 160000 160000 {oid} {oid} my sub"),
+            format!("1 A. S... 000000 160000 160000 {oid} {oid} clean-sub"),
+            format!("2 R. N... 100644 100644 100644 {oid} {oid} R100 new name"),
+            "? original/".into(),
+            "? loose file".into(),
+            "? cloned repo/".into(),
+        ]
+        .join("\0");
+        assert_eq!(changed_nested_repos(&status), ["my sub", "cloned repo/"]);
+        assert!(changed_nested_repos("").is_empty());
+    }
+}
