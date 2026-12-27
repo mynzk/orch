@@ -95,6 +95,12 @@ impl Database {
         ensure_column(&conn, "sessions", "reasoning_effort", "TEXT DEFAULT ''")?;
         // 旧版给没起名的任务存了占位标题；清空后读取时会改用第一个问题
         conn.execute("UPDATE sessions SET title = '' WHERE title = 'New Agent Task'", [])?;
+        // 旧版内置的模拟 Agent 已移除。用它建的任务改记为自定义 Agent，仍然可以查看和移除；
+        // 不改的话这个取值解析不了，整个任务列表都会读取失败
+        conn.execute(
+            r#"UPDATE sessions SET provider_json = '{"custom":"mock"}' WHERE provider_json = '"mock"'"#,
+            [],
+        )?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -707,10 +713,10 @@ mod tests {
             id: SessionId::new(),
             project_id: project_id.clone(),
             title: title.into(),
-            provider_id: ProviderId::Mock,
-            model: "mock-fast".into(),
+            provider_id: ProviderId::ClaudeCode,
+            model: "opus".into(),
             reasoning_effort: String::new(),
-            access_mode: "ask".into(),
+            access_mode: "manual".into(),
             worktree_path: None,
             provider_session_id: None,
             status: SessionStatus::Idle,
@@ -896,6 +902,58 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let reopened = db.get_session(old.id.clone()).await.unwrap().unwrap();
         assert_eq!(reopened.title, "修一下登录页的样式");
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn tasks_of_the_removed_mock_agent_stay_listed_and_removable() {
+        let (db, path) = temp_db();
+        let project = db
+            .insert_project(Project {
+                id: ProjectId::new(),
+                name: "p".into(),
+                root_path: "/tmp/p".into(),
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        let old = db.insert_session(session(&project.id, "旧任务")).await.unwrap();
+        db.insert_session(session(&project.id, "正常任务")).await.unwrap();
+        db.run_blocking({
+            let id = old.id.clone();
+            move |conn| {
+                conn.execute(
+                    r#"UPDATE sessions SET provider_json = '"mock"' WHERE id = ?1"#,
+                    params![id.as_str()],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        // 不迁移的话，这一条会让整个列表都读不出来
+        assert!(db.list_sessions(None).await.is_err());
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let mut listed: Vec<_> = db
+            .list_sessions(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.title, s.provider_id))
+            .collect();
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            listed,
+            [
+                ("旧任务".to_string(), ProviderId::Custom("mock".into())),
+                ("正常任务".to_string(), ProviderId::ClaudeCode),
+            ]
+        );
+        assert!(db.delete_session(old.id).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(path);

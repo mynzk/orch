@@ -154,6 +154,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            panes::model_picker::init(cx);
             cx.set_global(desktop_settings.clone());
 
             cx.bind_keys([

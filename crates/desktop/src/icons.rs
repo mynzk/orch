@@ -1,8 +1,11 @@
-//! 组件库默认只内嵌了一部分 Lucide 图标，这里补上界面额外用到的几个。
+//! 组件库默认只内嵌了一部分 Lucide 图标，这里补上界面额外用到的几个，
+//! 以及文件类型和各个 Agent 的标志。
 use std::borrow::Cow;
 
+use agent_protocol::ProviderId;
 use gpui_kit::assets::{icon_assets, Assets};
-use gpui_kit::{AssetSource, Result, SharedString};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::{rgb, App, AssetSource, Result, SharedString, Styled as _};
 
 icon_assets!(
     ExtraIcons,
@@ -83,6 +86,36 @@ file_icons!(
     "zig",
 );
 
+/// 各个 Agent 的标志（来源和许可见 `assets/provider-icons/README.md`）
+const PROVIDER_ICONS: &[(&str, &[u8])] = &[
+    (
+        "provider-icons/claude.svg",
+        include_bytes!("../assets/provider-icons/claude.svg"),
+    ),
+    (
+        "provider-icons/openai.svg",
+        include_bytes!("../assets/provider-icons/openai.svg"),
+    ),
+];
+
+/// 某个 Agent 的标志，已经上好色；没有专门标志的用通用的机器人图标。大小由调用方决定
+pub fn provider_icon(provider: &ProviderId, cx: &App) -> Icon {
+    match provider {
+        ProviderId::ClaudeCode => Icon::empty()
+            .path("provider-icons/claude.svg")
+            .text_color(rgb(0xD97757)),
+        ProviderId::Codex => Icon::empty()
+            .path("provider-icons/openai.svg")
+            .text_color(cx.theme().foreground),
+        _ => Icon::new(IconName::Bot).text_color(cx.theme().muted_foreground),
+    }
+}
+
+/// 随程序内嵌的全部标志图标
+fn brand_icons() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
+    FILE_ICONS.iter().chain(PROVIDER_ICONS)
+}
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -90,7 +123,7 @@ impl AssetSource for AppAssets {
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
-        if let Some((_, bytes)) = FILE_ICONS.iter().find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = brand_icons().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         Assets.load(path)
@@ -100,8 +133,7 @@ impl AssetSource for AppAssets {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
         paths.extend(
-            FILE_ICONS
-                .iter()
+            brand_icons()
                 .filter(|(name, _)| name.starts_with(path))
                 .map(|(name, _)| SharedString::from(*name)),
         );

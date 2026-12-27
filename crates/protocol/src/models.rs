@@ -44,7 +44,6 @@ pub enum ProviderId {
     Codex,
     OpenCode,
     Cursor,
-    Mock,
     Custom(String),
 }
 

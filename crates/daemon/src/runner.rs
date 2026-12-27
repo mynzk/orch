@@ -12,7 +12,6 @@ use tracing::warn;
 
 use crate::adapters::claude::ClaudeCodeAdapter;
 use crate::adapters::codex::CodexAdapter;
-use crate::adapters::mock::MockAdapter;
 use crate::adapters::{AdapterContext, AgentAdapter, TurnEmitter};
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
@@ -85,7 +84,6 @@ impl TurnRunner {
     pub fn new(db: Database, bus: EventBus) -> Self {
         let mut adapters: HashMap<ProviderId, Arc<dyn AgentAdapter>> = HashMap::new();
         let list: Vec<Arc<dyn AgentAdapter>> = vec![
-            Arc::new(MockAdapter),
             Arc::new(ClaudeCodeAdapter::default()),
             Arc::new(CodexAdapter::default()),
         ];
@@ -104,13 +102,12 @@ impl TurnRunner {
     }
 
     pub async fn discover_providers(&self) -> Vec<ProviderInfo> {
-        // 各 Provider 的探测互不依赖，并发执行；结果按固定顺序返回，真实 Agent 在前
+        // 各 Provider 的探测互不依赖，并发执行；结果按固定顺序返回
         let mut out =
             futures_util::future::join_all(self.adapters.values().map(|a| a.discover())).await;
         out.sort_by_key(|p| match p.id {
             ProviderId::ClaudeCode => 0,
             ProviderId::Codex => 1,
-            ProviderId::Mock => 3,
             _ => 2,
         });
         out
@@ -316,10 +313,7 @@ impl TurnRunner {
             };
             adapter.run_turn(ctx, emitter.clone(), cancel_rx.clone()).await
         } else {
-            Err(anyhow::anyhow!(
-                "unsupported provider {:?}",
-                session.provider_id
-            ))
+            Err(anyhow::anyhow!("这个任务使用的 Agent 已不受支持，请新建一个任务"))
         };
 
         self.active_turns.lock().await.remove(&session_id);

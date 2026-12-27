@@ -1,7 +1,9 @@
+//! 连上本机 daemon，用第一个可用的 Agent 跑一轮简单对话。会真的调用一次模型。
 use std::time::Duration;
 
 use agent_client::{ClientConfig, ClientNotification, DaemonClient};
-use agent_protocol::{ProviderId, ServerEvent, SubmitMode, TurnStatus};
+use agent_protocol::{ServerEvent, SubmitMode, TurnStatus};
+use anyhow::Context as _;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -14,6 +16,17 @@ async fn main() -> anyhow::Result<()> {
         println!("  - {:?}: available={} ({:?})", p.id, p.available, p.binary_path);
     }
 
+    let provider = providers
+        .iter()
+        .find(|p| p.available)
+        .context("没有检测到可用的 Agent，请先安装并登录 Claude Code 或 Codex")?;
+    let model = provider
+        .models
+        .iter()
+        .find(|m| m.is_default)
+        .or(provider.models.first())
+        .context("这个 Agent 没有报告任何模型")?;
+
     let project = client
         .create_project("client-smoke", "/tmp/agent-demo")
         .await?;
@@ -21,10 +34,10 @@ async fn main() -> anyhow::Result<()> {
         .create_session(
             project.id.clone(),
             Some("Client 冒烟测试".into()),
-            ProviderId::Mock,
-            "mock-fast",
+            provider.id.clone(),
+            model.id.clone(),
             None,
-            "ask",
+            provider.default_access_mode.clone(),
             false,
         )
         .await?;
@@ -32,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
     let turn = client
         .submit_turn(
             session.id.clone(),
-            "检查客户端与断线重放是否就绪",
+            "只回复一句「连接正常」，不要使用任何工具",
             vec![],
             SubmitMode::NormalOrQueue,
         )
@@ -48,8 +61,13 @@ async fn main() -> anyhow::Result<()> {
                         println!();
                     }
                 }
-                ServerEvent::TurnUpdated { turn } if turn.status == TurnStatus::Completed => {
-                    println!("Turn 完成! 当前客户端游标 last_seq={}", client.last_seq());
+                ServerEvent::TurnUpdated { turn }
+                    if matches!(
+                        turn.status,
+                        TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Cancelled
+                    ) =>
+                {
+                    println!("Turn 结束：{:?}，当前客户端游标 last_seq={}", turn.status, client.last_seq());
                     break;
                 }
                 _ => {}

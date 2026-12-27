@@ -1,3 +1,5 @@
+mod question_rail;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -22,17 +24,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::bridge::CoalescedDelta;
+use crate::panes::model_picker::{ModelEntry, ModelKey, ModelPicker, ModelPickerEvent, NO_AGENT};
 
 /// 对话内容与输入框所在居中栏的最大宽度
 const COLUMN_WIDTH: Pixels = px(720.);
-
-/// 模型下拉里一项的身份。新建任务页会把所有可用 Agent 的模型列在一起，
-/// 所以光有模型 id 不够，还要带上它属于哪个 Agent。
-#[derive(Debug, Clone, PartialEq)]
-struct ModelKey {
-    provider: ProviderId,
-    model: String,
-}
+/// 居中栏左右的内边距
+const COLUMN_PADDING: Pixels = px(24.);
 
 /// 下拉菜单里的一行：主标题 + 可选的「默认」之类的标记 + 一行说明
 #[derive(Debug, Clone)]
@@ -87,15 +84,8 @@ impl<V: Clone + PartialEq + 'static> SearchableListItem for Choice<V> {
     fn value(&self) -> &V {
         &self.value
     }
-
-    /// 标题和说明都参与搜索，这样输入 Agent 名字也能筛出它的全部模型
-    fn matches(&self, query: &str) -> bool {
-        let query = query.to_lowercase();
-        self.title.to_lowercase().contains(&query) || self.subtitle.to_lowercase().contains(&query)
-    }
 }
 
-type ModelSelect = SelectState<SearchableVec<Choice<ModelKey>>>;
 type EffortSelect = SelectState<SearchableVec<SearchableGroup<Choice<String>>>>;
 type AccessSelect = SelectState<Vec<Choice<String>>>;
 
@@ -171,26 +161,21 @@ fn effort_choices(model: Option<&ModelInfo>) -> Vec<Choice<String>> {
     choices
 }
 
-fn model_choice(provider: &ProviderInfo, model: &ModelInfo) -> Choice<ModelKey> {
-    let subtitle = if model.description.is_empty() {
-        provider.display_name.clone()
-    } else {
-        format!("{} · {}", provider.display_name, model.description)
-    };
-    Choice {
-        value: ModelKey {
+fn model_entry(provider: &ProviderInfo, model: &ModelInfo) -> ModelEntry {
+    ModelEntry {
+        key: ModelKey {
             provider: provider.id.clone(),
             model: model.id.clone(),
         },
-        title: model.display_name.clone().into(),
-        subtitle: subtitle.into(),
-        badge: None,
+        name: model.display_name.clone().into(),
+        provider_name: provider.display_name.clone().into(),
+        description: model.description.clone().into(),
     }
 }
 
 /// 居中的内容栏：对话消息和输入框共用，保证左右对齐
 fn column() -> Div {
-    v_flex().w_full().max_w(COLUMN_WIDTH).mx_auto().px_6()
+    v_flex().w_full().max_w(COLUMN_WIDTH).mx_auto().px(COLUMN_PADDING)
 }
 
 fn format_duration(ms: i64) -> String {
@@ -347,7 +332,12 @@ pub struct TimelinePane {
     turns: Vec<Turn>,
     items: Vec<TimelineItem>,
     item_index: HashMap<ItemId, usize>,
+    /// 它的第 n 个子元素就是 `items` 里的第 n 项
     scroll_handle: ScrollHandle,
+    /// 有新内容时是否跟着滚到底。往上翻或跳到某个问题后停止，回到底部时恢复
+    follow_bottom: bool,
+    /// 鼠标停在左侧第几个问题的横条上
+    hovered_question: Option<usize>,
     composer: Entity<TextareaState>,
     /// 已粘贴、尚未随指令发出的图片
     attachments: Vec<PathBuf>,
@@ -366,7 +356,7 @@ pub struct TimelinePane {
     draft_effort: String,
     draft_access: String,
     draft_worktree: bool,
-    model_select: Entity<ModelSelect>,
+    model_picker: Entity<ModelPicker>,
     effort_select: Entity<EffortSelect>,
     access_select: Entity<AccessSelect>,
     /// 当前模型支持调节推理强度时才显示强度下拉
@@ -386,10 +376,8 @@ impl TimelinePane {
                 .submit_on_enter(true)
         });
 
-        // 三个下拉的内容都来自 daemon 报告的 Agent 能力，加载出来之前是空的
-        let model_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
-        });
+        // 模型、强度和访问模式的内容都来自 daemon 报告的 Agent 能力，加载出来之前是空的
+        let model_picker = cx.new(|cx| ModelPicker::new(window, cx));
         let effort_select =
             cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
         let access_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
@@ -412,12 +400,12 @@ impl TimelinePane {
         });
 
         let sub_model = cx.subscribe_in(
-            &model_select,
+            &model_picker,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<Choice<ModelKey>>>, _, cx| {
-                if let SelectEvent::Confirm(Some(key)) = ev {
-                    this.choose_model(key.clone(), cx);
-                }
+            |this, _, ModelPickerEvent::Pick(key), window, cx| {
+                this.choose_model(key.clone(), cx);
+                // 选完接着写指令
+                this.focus_composer(window, cx);
             },
         );
 
@@ -448,6 +436,8 @@ impl TimelinePane {
             items: Vec::new(),
             item_index: HashMap::new(),
             scroll_handle: ScrollHandle::new(),
+            follow_bottom: true,
+            hovered_question: None,
             composer,
             attachments: Vec::new(),
             composer_error: None,
@@ -460,7 +450,7 @@ impl TimelinePane {
             draft_effort: String::new(),
             draft_access: String::new(),
             draft_worktree: false,
-            model_select,
+            model_picker,
             effort_select,
             access_select,
             show_effort: false,
@@ -477,18 +467,14 @@ impl TimelinePane {
     pub fn set_providers(&mut self, providers: Vec<ProviderInfo>, cx: &mut Context<Self>) {
         self.providers = providers;
 
-        // 新建任务页的预选：优先第一个真实可用的 Agent 的默认模型。
+        // 新建任务页的预选：第一个可用的 Agent 的默认模型。
         // 用户手动选过、且选的模型还在，就不动它。
         let still_listed = self.draft_model.as_ref().is_some_and(|key| {
             self.provider(&key.provider)
                 .is_some_and(|p| p.available && p.models.iter().any(|m| m.id == key.model))
         });
         if !self.draft_model_touched || !still_listed {
-            let available = || self.providers.iter().filter(|p| p.available);
-            let preferred = available()
-                .find(|p| p.id != ProviderId::Mock)
-                .or_else(|| available().next());
-            self.draft_model = preferred.and_then(|p| {
+            self.draft_model = self.providers.iter().find(|p| p.available).and_then(|p| {
                 resolve_model(p, "").map(|m| ModelKey {
                     provider: p.id.clone(),
                     model: m.id.clone(),
@@ -641,7 +627,8 @@ impl TimelinePane {
         self.items = items;
         self.rebuild_index();
         self.needs_select_sync = true;
-        self.scroll_handle.scroll_to_bottom();
+        self.hovered_question = None;
+        self.follow_bottom = true;
         cx.notify();
     }
 
@@ -689,6 +676,10 @@ impl TimelinePane {
         for item in added {
             if item.session_id != active_id || self.item_index.contains_key(&item.id) {
                 continue;
+            }
+            // 刚发出一个问题：不管之前翻到了哪里，都回到底部看它
+            if matches!(item.payload, TimelineItemPayload::UserMessage { .. }) {
+                self.follow_bottom = true;
             }
             let idx = self.items.len();
             self.item_index.insert(item.id.clone(), idx);
@@ -744,12 +735,11 @@ impl TimelinePane {
         }
 
         if dirty {
-            self.scroll_handle.scroll_to_bottom();
             cx.notify();
         }
     }
 
-    /// 用当前配置和 Agent 报告的能力重建三个下拉的内容与选中项
+    /// 用当前配置和 Agent 报告的能力重建模型、强度、访问模式的可选项与选中项
     fn sync_select_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.needs_select_sync = false;
         let config = self.config();
@@ -760,14 +750,14 @@ impl TimelinePane {
         };
 
         // 模型：已有任务不能换 Agent，只列它自己的；新建任务页列出所有可用 Agent 的
-        let mut models: Vec<Choice<ModelKey>> = self
+        let mut models: Vec<ModelEntry> = self
             .providers
             .iter()
             .filter(|p| match &self.session {
                 Some(sess) => p.id == sess.provider_id,
                 None => p.available,
             })
-            .flat_map(|p| p.models.iter().map(move |m| model_choice(p, m)))
+            .flat_map(|p| p.models.iter().map(move |m| model_entry(p, m)))
             .collect();
         let selected_model = config.as_ref().map(|(key, ..)| ModelKey {
             provider: key.provider.clone(),
@@ -775,18 +765,18 @@ impl TimelinePane {
         });
         // 任务用的模型已不在 Agent 的列表里（或列表还没加载出来）：原样列出，不偷偷换掉
         if let Some(key) = &selected_model {
-            if !models.iter().any(|c| &c.value == key) {
+            if !models.iter().any(|e| &e.key == key) {
                 let title = if key.model.is_empty() { "default" } else { key.model.as_str() };
                 models.insert(
                     0,
-                    Choice {
-                        value: key.clone(),
-                        title: title.to_string().into(),
-                        subtitle: provider
+                    ModelEntry {
+                        key: key.clone(),
+                        name: title.to_string().into(),
+                        provider_name: provider
                             .map(|p| p.display_name.clone())
                             .unwrap_or_default()
                             .into(),
-                        badge: None,
+                        description: SharedString::default(),
                     },
                 );
             }
@@ -826,13 +816,9 @@ impl TimelinePane {
         }
 
         self.show_effort = !efforts.is_empty();
-        self.model_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(models), window, cx);
-            match &selected_model {
-                Some(key) => s.set_selected_value(key, window, cx),
-                None => s.set_selected_index(None, window, cx),
-            }
-        });
+        let loading = self.providers.is_empty();
+        self.model_picker
+            .update(cx, |p, cx| p.set_models(models, selected_model, loading, cx));
         self.effort_select.update(cx, |s, cx| {
             let group = SearchableGroup::new("推理强度").items(efforts);
             s.set_items(SearchableVec::new(vec![group]), window, cx);
@@ -876,7 +862,11 @@ impl TimelinePane {
                     return false;
                 };
                 let Some(model) = self.draft_model.clone() else {
-                    self.composer_error = Some("模型列表还在加载，请稍候再试".into());
+                    self.composer_error = Some(if self.providers.is_empty() {
+                        "模型列表还在加载，请稍候再试".into()
+                    } else {
+                        NO_AGENT.into()
+                    });
                     cx.notify();
                     return false;
                 };
@@ -972,13 +962,13 @@ impl TimelinePane {
         }
     }
 
-    /// 用户消息之后的分隔线：显示这一轮的状态或耗时
-    fn render_turn_status(&self, turn_id: &TurnId, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 一轮的状态或耗时
+    fn turn_label(&self, turn_id: &TurnId) -> Option<String> {
         let turn = self.turns.iter().find(|t| &t.id == turn_id)?;
         let elapsed = turn
             .finished_at_ms
             .map(|end| format_duration(end - turn.created_at_ms));
-        let label = match (turn.status, elapsed) {
+        Some(match (turn.status, elapsed) {
             (TurnStatus::Queued, _) => "排队中".to_string(),
             (TurnStatus::Running, _) => "运行中…".to_string(),
             (TurnStatus::WaitingApproval, _) => "等待审批…".to_string(),
@@ -987,7 +977,12 @@ impl TimelinePane {
             (TurnStatus::Failed, Some(t)) => format!("失败 · 用时 {t}"),
             (TurnStatus::Failed, None) => "失败".to_string(),
             (TurnStatus::Cancelled, _) => "已取消".to_string(),
-        };
+        })
+    }
+
+    /// 用户消息之后的分隔线：显示这一轮的状态或耗时
+    fn render_turn_status(&self, turn_id: &TurnId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let label = self.turn_label(turn_id)?;
         let line = || div().flex_1().h(px(1.)).bg(cx.theme().border);
         Some(
             h_flex()
@@ -1280,20 +1275,10 @@ impl TimelinePane {
     /// 输入卡片底部左侧：模型 / 推理强度 / 访问模式。
     /// 已有任务里改的是任务配置，新建任务页改的是即将创建的任务的配置。
     fn render_controls(&self, _: &mut Context<Self>) -> Div {
-        let loading = self.providers.is_empty();
         h_flex()
             .min_w_0()
             .items_center()
-            .child(
-                div().max_w(px(220.)).child(
-                    Select::new(&self.model_select)
-                        .appearance(false)
-                        .xsmall()
-                        .menu_width(px(300.))
-                        .search_placeholder("搜索模型…")
-                        .placeholder(if loading { "正在加载模型…" } else { "选择模型" }),
-                ),
-            )
+            .child(self.model_picker.clone())
             .when(self.show_effort, |el| {
                 el.child(
                     Select::new(&self.effort_select)
@@ -1596,24 +1581,53 @@ impl Render for TimelinePane {
             .child(composer);
         }
 
-        let mut messages = column().py_4().gap_4();
-        for item in &self.items {
-            messages = messages.child(self.render_item(item, cx));
-            if matches!(item.payload, TimelineItemPayload::UserMessage { .. }) {
-                if let Some(status) = self.render_turn_status(&item.turn_id, cx) {
-                    messages = messages.child(status);
-                }
-            }
+        let at_bottom = -self.scroll_handle.offset().y >= self.scroll_handle.max_offset().y - px(1.);
+        if at_bottom {
+            self.follow_bottom = true;
         }
+        // 每次渲染都贴住底部，而不是只在收到新内容时滚一次：
+        // Markdown 是异步解析的，内容要晚一帧才会撑高
+        if self.follow_bottom {
+            self.scroll_handle.scroll_to_bottom();
+        }
+
+        let messages: Vec<_> = self
+            .items
+            .iter()
+            .map(|item| {
+                let status = matches!(item.payload, TimelineItemPayload::UserMessage { .. })
+                    .then(|| self.render_turn_status(&item.turn_id, cx))
+                    .flatten();
+                column()
+                    .flex_shrink_0()
+                    .gap_4()
+                    .child(self.render_item(item, cx))
+                    .children(status)
+            })
+            .collect();
 
         root.child(
             div()
-                .id("timeline-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll_handle)
-                .child(messages),
+                .child(
+                    v_flex()
+                        .id("timeline-scroll")
+                        .test_support()
+                        .size_full()
+                        .py_4()
+                        .gap_4()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, _| {
+                            if ev.delta.pixel_delta(window.line_height()).y > px(0.) {
+                                this.follow_bottom = false;
+                            }
+                        }))
+                        .children(messages),
+                )
+                .children(self.render_question_rail(cx)),
         )
         .child(composer)
     }
@@ -1647,10 +1661,10 @@ mod tests {
             id: SessionId::new(),
             project_id: ProjectId::new(),
             title: "t".into(),
-            provider_id: ProviderId::Mock,
-            model: "mock-fast".into(),
+            provider_id: ProviderId::ClaudeCode,
+            model: "smart".into(),
             reasoning_effort: String::new(),
-            access_mode: "auto".into(),
+            access_mode: "manual".into(),
             worktree_path: None,
             provider_session_id: None,
             status: SessionStatus::Idle,
@@ -1770,7 +1784,7 @@ mod tests {
         }
     }
 
-    /// 一个真实 Agent（两个模型，其中一个不支持调节强度）加上 Mock
+    /// 两个 Agent：Claude 有两个模型，其中一个不支持调节强度；Codex 只有一个
     fn providers() -> Vec<ProviderInfo> {
         vec![
             provider(
@@ -1784,11 +1798,11 @@ mod tests {
                 "acceptEdits",
             ),
             provider(
-                ProviderId::Mock,
-                "Mock",
-                vec![model("mock-fast", &["low", "medium"], Some("medium"), true)],
-                &["ask", "auto"],
-                "ask",
+                ProviderId::Codex,
+                "Codex",
+                vec![model("gpt", &["low", "medium"], Some("medium"), true)],
+                &["read-only", "workspace-write"],
+                "workspace-write",
             ),
         ]
     }
@@ -1841,7 +1855,14 @@ mod tests {
         assert!(events.borrow().is_empty());
         assert!(error(cx).unwrap().contains("模型"));
 
-        // 加载完成：预选真实 Agent 标为默认的模型和它的默认访问模式
+        // 加载完了但一个 Agent 都没装：说清楚缺什么，而不是让人继续等
+        let missing = providers().into_iter().map(|p| ProviderInfo { available: false, ..p }).collect();
+        pane.update(cx, |pane, cx| pane.set_providers(missing, cx));
+        submit(cx, "");
+        assert!(events.borrow().is_empty());
+        assert_eq!(error(cx).as_deref(), Some(NO_AGENT));
+
+        // 加载完成：预选第一个 Agent 标为默认的模型和它的默认访问模式
         pane.update(cx, |pane, cx| pane.set_providers(providers(), cx));
         submit(cx, "");
         match events.borrow().as_slice() {
@@ -1887,7 +1908,7 @@ mod tests {
                     pane.draft_effort.clone(),
                     pane.draft_access.clone(),
                     pane.show_effort,
-                    pane.model_select.read(cx).selected_value().cloned(),
+                    pane.model_picker.read(cx).selected().cloned(),
                     pane.access_select.read(cx).selected_value().cloned(),
                 )
             })
@@ -1911,15 +1932,15 @@ mod tests {
         assert!(!show_effort);
 
         // 换到另一个 Agent：原来的访问模式对它没有意义，回到它自己的默认
-        pane.update(cx, |pane, cx| pane.choose_model(key(ProviderId::Mock, "mock-fast"), cx));
+        pane.update(cx, |pane, cx| pane.choose_model(key(ProviderId::Codex, "gpt"), cx));
         let (model, effort, access, show_effort, _, selected_access) = draft(cx);
-        assert_eq!((model.as_str(), effort.as_str(), access.as_str()), ("mock-fast", "", "ask"));
+        assert_eq!((model.as_str(), effort.as_str(), access.as_str()), ("gpt", "", "workspace-write"));
         assert!(show_effort);
-        assert_eq!(selected_access.as_deref(), Some("ask"));
+        assert_eq!(selected_access.as_deref(), Some("workspace-write"));
 
         // 重新加载 Agent 列表不会覆盖用户手动选的模型
         pane.update(cx, |pane, cx| pane.set_providers(providers(), cx));
-        assert_eq!(draft(cx).0, "mock-fast");
+        assert_eq!(draft(cx).0, "gpt");
     }
 
     #[gpui_kit::test]
@@ -1951,7 +1972,7 @@ mod tests {
             .unwrap();
         pane.read_with(cx, |pane, cx| {
             // 只列这个任务所属 Agent 的模型，选中项是它实际会用的那个
-            let selected = pane.model_select.read(cx).selected_value().cloned().unwrap();
+            let selected = pane.model_picker.read(cx).selected().cloned().unwrap();
             assert_eq!(selected.model, "smart");
             assert_eq!(pane.effort_select.read(cx).selected_value().map(String::as_str), Some("xhigh"));
             assert_eq!(pane.access_select.read(cx).selected_value().map(String::as_str), Some("manual"));
@@ -1981,6 +2002,184 @@ mod tests {
             }
             other => panic!("unexpected events: {other:?}"),
         }
+    }
+
+    fn message(turn: &Turn, payload: TimelineItemPayload) -> TimelineItem {
+        TimelineItem {
+            id: ItemId::new(),
+            session_id: turn.session_id.clone(),
+            turn_id: turn.id.clone(),
+            payload,
+            created_at_ms: 0,
+        }
+    }
+
+    fn question(turn: &Turn) -> TimelineItem {
+        let text = turn.user_prompt.clone();
+        message(turn, TimelineItemPayload::UserMessage { text, attachments: vec![] })
+    }
+
+    fn answer(turn: &Turn, text: impl Into<String>) -> TimelineItem {
+        message(turn, TimelineItemPayload::AssistantText { text: text.into(), is_streaming: false })
+    }
+
+    fn turn(task: &Session, prompt: &str, status: TurnStatus) -> Turn {
+        Turn {
+            id: TurnId::new(),
+            session_id: task.id.clone(),
+            user_prompt: prompt.into(),
+            attachments: vec![],
+            checkpoint_ref: None,
+            provider_session_id: None,
+            status,
+            created_at_ms: 0,
+            finished_at_ms: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn question_ticks_show_and_jump_to_what_was_asked(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| TimelinePane::new(scratch_dir(), window, cx));
+        let pane = window.root(cx).unwrap();
+        let run = |cx: &mut TestAppContext, f: &mut dyn FnMut(&mut Window, &mut App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+        };
+        // 第 ix 项的顶部离可视区顶部多远
+        let top_of = |cx: &mut TestAppContext, ix: usize| {
+            pane.read_with(cx, |pane, _| {
+                let scroll = &pane.scroll_handle;
+                let item = scroll.bounds_for_item(ix).unwrap().top();
+                f32::from(item + scroll.offset().y - scroll.bounds().top()).round()
+            })
+        };
+        let below = |cx: &mut TestAppContext| {
+            pane.read_with(cx, |pane, _| {
+                let scroll = &pane.scroll_handle;
+                f32::from(scroll.max_offset().y + scroll.offset().y).round()
+            })
+        };
+        let current = |cx: &mut TestAppContext| {
+            pane.read_with(cx, |pane, _| pane.current_question(&pane.questions()))
+        };
+
+        let task = session();
+        let long = |name: &str| {
+            (1..=60).map(|i| format!("{name}第 {i} 段")).collect::<Vec<_>>().join("\n\n")
+        };
+        let turns: Vec<Turn> = ["第一个\n问题", "第二个问题", "第三个问题"]
+            .iter()
+            .map(|prompt| turn(&task, prompt, TurnStatus::Completed))
+            .collect();
+        let items: Vec<_> = turns
+            .iter()
+            .flat_map(|t| [question(t), answer(t, long(&t.user_prompt))])
+            .collect();
+        let last_answer = items[5].clone();
+        let stream = |cx: &mut TestAppContext| {
+            let delta = CoalescedDelta {
+                session_id: last_answer.session_id.clone(),
+                turn_id: last_answer.turn_id.clone(),
+                item_id: last_answer.id.clone(),
+                field: DeltaField::AssistantText,
+                delta: format!("\n\n{}", long("新输出")),
+                is_final: false,
+            };
+            pane.update(cx, |pane, cx| pane.apply_stream_updates(vec![], vec![], vec![delta], cx));
+            run(cx, &mut |_, _| {});
+        };
+        pane.update(cx, |pane, cx| {
+            pane.set_session_snapshot(Some(task.clone()), turns.clone(), items, cx)
+        });
+        run(cx, &mut |_, _| {});
+        assert_eq!(current(cx), 2);
+
+        // 鼠标停上去显示那个问题，移开就收起
+        run(cx, &mut |window, cx| {
+            assert!(window.try_find("question-card").is_none());
+            window.hover(("question-tick", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("question-card").label(), Some("第一个 问题"));
+            window.hover(("question-tick", 1usize), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("question-card").label(), Some("第二个问题"));
+            window.hover("timeline-scroll", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("question-card").is_none());
+        });
+
+        // 点一下，那个问题就到可视区顶部
+        for (nth, item) in [(1usize, 2), (0, 0)] {
+            run(cx, &mut |window, cx| window.click(("question-tick", nth), cx));
+            assert_eq!(top_of(cx, item), 16.);
+            assert_eq!(current(cx), nth);
+        }
+
+        // 任务继续输出时留在原处，不被拉回底部
+        run(cx, &mut |window, cx| window.click(("question-tick", 1usize), cx));
+        stream(cx);
+        assert_eq!(top_of(cx, 2), 16.);
+
+        // 自己滚回底部后恢复跟随
+        let wheel = |cx: &mut TestAppContext, y: f32| {
+            run(cx, &mut |window, cx| {
+                window.scroll("timeline-scroll", ScrollDelta::Pixels(point(px(0.), px(y))), cx)
+            });
+        };
+        wheel(cx, -100_000.);
+        assert_eq!((below(cx), current(cx)), (0., 2));
+        stream(cx);
+        assert_eq!(below(cx), 0.);
+
+        // 往上翻着看的时候也不打扰；自己发出新问题则回到底部
+        wheel(cx, 300.);
+        assert_eq!(below(cx), 300.);
+        stream(cx);
+        assert!(below(cx) > 300.);
+        let next = turn(&task, "第四个问题", TurnStatus::Queued);
+        pane.update(cx, |pane, cx| {
+            pane.apply_turn_updates(vec![next.clone()], cx);
+            pane.apply_stream_updates(vec![question(&next)], vec![], vec![], cx)
+        });
+        run(cx, &mut |_, _| {});
+        assert_eq!((below(cx), current(cx)), (0., 3));
+    }
+
+    #[gpui_kit::test]
+    fn a_question_card_quotes_the_answer_of_its_own_turn(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| TimelinePane::new(scratch_dir(), window, cx));
+        let pane = window.root(cx).unwrap();
+        let task = session();
+        let first = turn(&task, "一", TurnStatus::Running);
+        let queued = turn(&task, "二", TurnStatus::Queued);
+        // 第二个问题排队时，第一轮还在输出，所以它夹在第一轮的内容中间
+        let items = vec![
+            question(&first),
+            answer(&first, "先看看代码"),
+            question(&queued),
+            answer(&first, "## 结果\n\n- **改好了** `a.rs`\n- 没有提交"),
+            answer(&first, ""),
+        ];
+        pane.update(cx, |pane, cx| {
+            pane.set_session_snapshot(
+                Some(task.clone()),
+                vec![first.clone(), queued.clone()],
+                items,
+                cx,
+            )
+        });
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.answer_excerpt(&first.id), "结果 改好了 a.rs 没有提交");
+            assert_eq!(pane.answer_excerpt(&queued.id), "排队中");
+        });
     }
 
     #[test]

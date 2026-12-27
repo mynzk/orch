@@ -19,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::panes::model_picker::ModelKey;
 use crate::panes::sidebar::SIDEBAR_WIDTH;
 use crate::workspace::HEADER_HEIGHT;
 
@@ -73,6 +74,8 @@ pub struct DesktopSettings {
     /// 背景图片在 `backgrounds/` 目录里的文件名
     background: Option<String>,
     background_strength: f32,
+    /// 模型选择器里加了星的模型，按收藏的先后排列
+    favorite_models: Vec<ModelKey>,
     /// 数据目录；为 None 时（测试里）不落盘
     data_dir: Option<PathBuf>,
 }
@@ -83,6 +86,7 @@ impl Default for DesktopSettings {
             appearance: Appearance::default(),
             background: None,
             background_strength: DEFAULT_STRENGTH,
+            favorite_models: Vec::new(),
             data_dir: None,
         }
     }
@@ -123,17 +127,36 @@ impl DesktopSettings {
                 .and_then(|v| v.as_f64())
                 .map(|v| (v as f32).clamp(MIN_STRENGTH, MAX_STRENGTH))
                 .unwrap_or(DEFAULT_STRENGTH),
+            // 认不出来的条目跳过，不影响其余的
+            favorite_models: value
+                .get("favorite_models")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    Some(ModelKey {
+                        provider: serde_json::from_value(item.get("provider")?.clone()).ok()?,
+                        model: item.get("model")?.as_str()?.to_string(),
+                    })
+                })
+                .collect(),
             data_dir: None,
         }
     }
 
     fn save(&self) {
         let Some(dir) = &self.data_dir else { return };
+        let favorite_models: Vec<_> = self
+            .favorite_models
+            .iter()
+            .map(|key| serde_json::json!({ "provider": key.provider, "model": key.model }))
+            .collect();
         let body = serde_json::json!({
             "appearance": self.appearance.id(),
             "background": self.background,
             // 按百分比取整再存，避免 0.800000011920929 这样的浮点尾巴
             "background_strength": (f64::from(self.background_strength) * 100.).round() / 100.,
+            "favorite_models": favorite_models,
         });
         let result = std::fs::create_dir_all(dir).and_then(|_| {
             std::fs::write(
@@ -176,6 +199,23 @@ impl DesktopSettings {
         settings.appearance = appearance;
         settings.save();
         apply_appearance(window, cx);
+    }
+
+    pub fn is_favorite_model(key: &ModelKey, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|s| s.favorite_models.contains(key))
+    }
+
+    /// 收藏或取消收藏一个模型，立即记住
+    pub fn toggle_favorite_model(key: &ModelKey, cx: &mut App) {
+        let settings = cx.default_global::<Self>();
+        match settings.favorite_models.iter().position(|k| k == key) {
+            Some(ix) => {
+                settings.favorite_models.remove(ix);
+            }
+            None => settings.favorite_models.push(key.clone()),
+        }
+        settings.save();
     }
 
     /// 换上（或移除）背景图片，上一张的文件随之删除
@@ -904,6 +944,8 @@ mod tests {
     // `use super::*` 会带进界面库的 `test` 宏，这里要的是标准库的
     use core::prelude::v1::test;
 
+    use agent_protocol::ProviderId;
+
     use super::*;
 
     fn scratch_dir() -> PathBuf {
@@ -932,6 +974,10 @@ mod tests {
         settings.appearance = Appearance::System;
         settings.background = Some("a.png".into());
         settings.background_strength = 0.6;
+        settings.favorite_models = vec![
+            ModelKey { provider: ProviderId::ClaudeCode, model: "opus".into() },
+            ModelKey { provider: ProviderId::Custom("mine".into()), model: "x/y".into() },
+        ];
         settings.save();
         let loaded = DesktopSettings::load(&dir);
         assert_eq!(loaded.appearance, Appearance::System);
@@ -940,6 +986,7 @@ mod tests {
             Some(dir.join(BACKGROUNDS_DIR).join("a.png"))
         );
         assert_eq!(loaded.background_strength, 0.6);
+        assert_eq!(loaded.favorite_models, settings.favorite_models);
 
         // 图片文件不在了：当作没设过背景，其余设置照旧
         std::fs::remove_file(dir.join(BACKGROUNDS_DIR).join("a.png")).unwrap();
@@ -952,13 +999,18 @@ mod tests {
         assert_eq!(DesktopSettings::load(&dir).appearance, Appearance::Light);
         std::fs::write(
             dir.join(SETTINGS_FILE),
-            r#"{"appearance":"sepia","background":"../../etc/passwd","background_strength":7}"#,
+            r#"{"appearance":"sepia","background":"../../etc/passwd","background_strength":7,
+                "favorite_models":[7,{"provider":"codex"},{"provider":"codex","model":"ok"}]}"#,
         )
         .unwrap();
         let loaded = DesktopSettings::load(&dir);
         assert_eq!(loaded.appearance, Appearance::Light);
         assert_eq!(loaded.background, None);
         assert_eq!(loaded.background_strength, MAX_STRENGTH);
+        assert_eq!(
+            loaded.favorite_models,
+            [ModelKey { provider: ProviderId::Codex, model: "ok".into() }]
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

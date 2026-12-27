@@ -1,6 +1,5 @@
 pub mod claude;
 pub mod codex;
-pub mod mock;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -426,8 +425,6 @@ pub fn migrate_legacy_access_mode(provider: &ProviderId, raw: String) -> String 
         (ProviderId::Codex, "read_only") => "read-only",
         (ProviderId::Codex, "ask_on_sensitive") => "workspace-write",
         (ProviderId::Codex, "full_auto") => "danger-full-access",
-        (_, "read_only" | "ask_on_sensitive") => "ask",
-        (_, "full_auto") => "auto",
         _ => return raw,
     };
     mapped.into()

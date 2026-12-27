@@ -582,10 +582,10 @@ mod tests {
             RpcMethod::CreateSession {
                 project_id: project_id.clone(),
                 title: None,
-                provider_id: ProviderId::Mock,
-                model: "mock-fast".into(),
+                provider_id: ProviderId::ClaudeCode,
+                model: "opus".into(),
                 reasoning_effort: None,
-                access_mode: "auto".into(),
+                access_mode: "manual".into(),
                 use_worktree: true,
             },
         )
