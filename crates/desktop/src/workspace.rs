@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
-    AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SubmitMode, TurnId, TurnStatus,
+    AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SessionStatus, SubmitMode, TurnId, TurnStatus,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -22,6 +22,7 @@ use crate::panes::inspector::{InspectorEvent, InspectorPane};
 use crate::panes::sidebar::{SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
 use crate::panes::timeline::{CommandTarget, Message, TimelineEvent, TimelinePane, Unsent};
 use crate::settings::{panel_bg, DesktopSettings, SettingsEvent, SettingsView};
+use crate::task_alerts::{Alert, TaskAlerts};
 
 actions!(agent_orch, [FocusComposer, CancelActiveTurn, NewTask, OpenSettings, ToggleContextPanel]);
 
@@ -69,6 +70,12 @@ pub struct WorkspaceView {
     settings: Entity<SettingsView>,
     /// 当前显示的是设置页而不是主界面
     settings_open: bool,
+    window: AnyWindowHandle,
+    /// 用户是不是正在用这个窗口
+    window_active: bool,
+    alerts: TaskAlerts,
+    /// 点系统通知打开应用时任务列表还没加载，先记下要打开哪个
+    open_when_loaded: Option<SessionId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -77,6 +84,7 @@ impl WorkspaceView {
         client: DaemonClient,
         tokio_rt: Arc<tokio::runtime::Runtime>,
         attachments_dir: PathBuf,
+        clicked_alert: Option<SessionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -193,7 +201,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             TimelineEvent::OpenFolder => this.open_folder_dialog(cx),
-            TimelineEvent::DeleteProject(pid) => this.delete_project(pid.clone(), window, cx),
+            TimelineEvent::DeleteProject(pid) => this.confirm_delete_project(pid.clone(), window, cx),
             TimelineEvent::CancelTurn {
                 session_id,
                 turn_id,
@@ -285,6 +293,20 @@ impl WorkspaceView {
         })
         .detach();
 
+        let sub_activation = cx.observe_window_activation(window, |ws, window, cx| {
+            ws.window_active = window.is_window_active();
+            ws.mark_seen(cx);
+        });
+        let handle = window.window_handle();
+        let view = cx.entity().downgrade();
+        cx.on_system_notification_response(move |response, cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+                let _ = view.update(cx, |ws, cx| ws.open_from_alert(SessionId(response.tag.into()), window, cx));
+            });
+        });
+
         let connection_state = client.connection_state().borrow().clone();
         let ws = Self {
             client,
@@ -306,7 +328,11 @@ impl WorkspaceView {
             inspector,
             settings,
             settings_open: false,
-            _subscriptions: vec![sub_settings, sub_sidebar, sub_timeline, sub_inspector],
+            window: handle,
+            window_active: window.is_window_active(),
+            alerts: TaskAlerts::default(),
+            open_when_loaded: clicked_alert,
+            _subscriptions: vec![sub_settings, sub_sidebar, sub_timeline, sub_inspector, sub_activation],
         };
 
         ws.sync_connection_indicator(cx);
@@ -364,9 +390,99 @@ impl WorkspaceView {
         for sess in &batch.updated_sessions {
             self.apply_session_update(sess.clone(), cx);
         }
+        self.apply_alerts(&batch, cx);
         match &mut self.loading {
             Some((_, pending)) => pending.push(batch),
             None => self.apply_conversation(batch, cx),
+        }
+    }
+
+    /// 有任务做完、出错或在等确认，而用户没在看它：发系统通知，并在侧边栏标出来
+    fn apply_alerts(&mut self, batch: &UiBatch, cx: &mut Context<Self>) {
+        for turn in &batch.updated_turns {
+            self.alerts.turn_updated(turn);
+        }
+        // 同一批里可能有一个任务的几次更新，只看它最后的样子
+        let latest: HashMap<_, _> = batch.updated_sessions.iter().map(|s| (&s.id, s)).collect();
+        for sess in latest.into_values() {
+            if self.alerts.status_changed(sess, cx) {
+                self.sync_unseen(cx);
+            }
+            if let Some(alert) = self.alerts.finished(sess) {
+                self.raise_alert(&sess.id, alert, cx);
+            }
+        }
+        for (session_id, tool) in &batch.approvals {
+            let waiting = self
+                .sessions_cache
+                .get(session_id)
+                .is_some_and(|s| s.status == SessionStatus::WaitingApproval);
+            if waiting {
+                self.raise_alert(session_id, Alert::NeedsApproval(tool.clone()), cx);
+            }
+        }
+    }
+
+    fn raise_alert(&mut self, session_id: &SessionId, alert: Alert, cx: &mut Context<Self>) {
+        if self.is_watching(session_id) {
+            return;
+        }
+        let Some(sess) = self.sessions_cache.get(session_id) else {
+            return;
+        };
+        self.alerts.show(sess, alert, cx);
+        self.sync_unseen(cx);
+        // 用户可能没允许发通知，Dock 图标跳一下不需要许可。窗口正在用时什么都不会发生
+        let _ = self.window.update(cx, |_, window, _| window.request_attention());
+    }
+
+    fn clear_alert(&mut self, session_id: &SessionId, cx: &mut Context<Self>) {
+        if self.alerts.clear(session_id, cx) {
+            self.sync_unseen(cx);
+        }
+    }
+
+    /// 任务列表整个换过了：中间漏掉的变化没有逐条通知，照现在的状态核对一遍
+    fn drop_outdated_alerts(&mut self, cx: &mut Context<Self>) {
+        let unseen: Vec<SessionId> = self.alerts.unseen().keys().cloned().collect();
+        for sid in unseen {
+            match self.sessions_cache.get(&sid) {
+                Some(sess) => self.alerts.status_changed(sess, cx),
+                None => self.alerts.clear(&sid, cx),
+            };
+        }
+        self.sync_unseen(cx);
+    }
+
+    fn sync_unseen(&self, cx: &mut Context<Self>) {
+        let unseen = self.alerts.unseen().clone();
+        self.sidebar.update(cx, |sb, cx| sb.set_unseen(unseen, cx));
+    }
+
+    /// 这个任务是不是就在用户眼前
+    fn is_watching(&self, session_id: &SessionId) -> bool {
+        self.window_active && !self.settings_open && self.active_session_id.as_ref() == Some(session_id)
+    }
+
+    /// 眼前的任务可能换了：它的消息算是看到了
+    fn mark_seen(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone().filter(|sid| self.is_watching(sid)) {
+            self.clear_alert(&sid, cx);
+        }
+    }
+
+    /// 用户点了某个任务的系统通知
+    fn open_from_alert(&mut self, session_id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.initialized {
+            self.open_when_loaded = Some(session_id);
+            return;
+        }
+        if !self.sessions_cache.contains_key(&session_id) {
+            return;
+        }
+        self.close_settings(window, cx);
+        if self.active_session_id.as_ref() != Some(&session_id) {
+            self.select_session(session_id, cx);
         }
     }
 
@@ -454,6 +570,7 @@ impl WorkspaceView {
                     .iter()
                     .map(|s| (s.id.clone(), s.clone()))
                     .collect();
+                ws.drop_outdated_alerts(cx);
 
                 let active_exists = ws
                     .active_session_id
@@ -461,10 +578,12 @@ impl WorkspaceView {
                     .is_some_and(|sid| ws.sessions_cache.contains_key(sid));
                 if !ws.initialized {
                     ws.initialized = true;
-                    // 启动时回到最近活动的任务；一个任务都没有则停在新建页
-                    if !active_exists {
-                        if let Some(latest) = sessions.iter().max_by_key(|s| s.updated_at_ms) {
-                            ws.select_session(latest.id.clone(), cx);
+                    // 启动时回到最近活动的任务，点通知进来的打开那一个；一个任务都没有则停在新建页
+                    let wanted = ws.open_when_loaded.take().filter(|sid| ws.sessions_cache.contains_key(sid));
+                    if wanted.is_some() || !active_exists {
+                        let latest = || sessions.iter().max_by_key(|s| s.updated_at_ms).map(|s| s.id.clone());
+                        if let Some(sid) = wanted.or_else(latest) {
+                            ws.select_session(sid, cx);
                         }
                     }
                 } else if ws.active_session_id.is_some() && !active_exists {
@@ -614,6 +733,7 @@ impl WorkspaceView {
         self.diff_stat = None;
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_session(Some(session_id.clone()), cx));
+        self.mark_seen(cx);
         cx.notify();
 
         let sess_meta = self.sessions_cache.get(&session_id).cloned();
@@ -875,6 +995,7 @@ impl WorkspaceView {
     fn forget_session(&mut self, session_id: &SessionId, cx: &mut Context<Self>) {
         self.removed_sessions.insert(session_id.clone());
         self.sessions_cache.remove(session_id);
+        self.clear_alert(session_id, cx);
         self.sidebar
             .update(cx, |sb, cx| sb.remove_session(session_id, cx));
         self.timeline
@@ -893,6 +1014,32 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// 移除项目会连它的全部任务一起删掉，不可撤销，先问一句
+    fn confirm_delete_project(&mut self, project_id: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.projects.iter().find(|p| p.id == project_id).map(|p| p.name.as_str()).unwrap_or_default();
+        let tasks = self.sessions_cache.values().filter(|s| s.project_id == project_id);
+        let worktrees = tasks.clone().filter(|s| s.worktree_path.is_some()).count();
+        let description = project_removal_note(name, tasks.count(), worktrees);
+        let workspace = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let workspace = workspace.clone();
+            let project_id = project_id.clone();
+            alert
+                .confirm()
+                .title("移除项目")
+                .description(description.clone())
+                .ok_text("移除")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let _ = workspace.update(cx, |ws, cx| {
+                        ws.delete_project(project_id.clone(), window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn delete_project(&self, project_id: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
@@ -901,10 +1048,16 @@ impl WorkspaceView {
             let deleted = run_on_tokio(&rt, async move { client.delete_project(pid).await }).await;
             let _ = this.update_in(cx, |ws, window, cx| match deleted {
                 Ok(backup_refs) => {
-                    let removed = ws.sessions_cache.values().filter(|s| s.project_id == project_id);
-                    ws.timeline.update(cx, |tl, cx| {
-                        removed.for_each(|sess| tl.forget_session(&sess.id, cx));
-                    });
+                    let removed: Vec<SessionId> = ws
+                        .sessions_cache
+                        .values()
+                        .filter(|s| s.project_id == project_id)
+                        .map(|s| s.id.clone())
+                        .collect();
+                    for sid in &removed {
+                        ws.timeline.update(cx, |tl, cx| tl.forget_session(sid, cx));
+                        ws.clear_alert(sid, cx);
+                    }
                     notify_worktree_backups(&backup_refs, window, cx);
                     ws.load_initial_data(cx)
                 }
@@ -1069,6 +1222,7 @@ impl WorkspaceView {
             .update(cx, |st, cx| st.clear_search(window, cx));
         self.timeline
             .update(cx, |tl, cx| tl.focus_composer(window, cx));
+        self.mark_seen(cx);
         cx.notify();
     }
 
@@ -1185,6 +1339,22 @@ impl WorkspaceView {
     }
 }
 
+/// 移除项目前告诉用户会失去什么
+fn project_removal_note(name: &str, tasks: usize, worktrees: usize) -> String {
+    // 列表可能没加载出来，这时数出来是 0，不能说它没有任务
+    let count = if tasks == 0 { "所有任务".into() } else { format!(" {tasks} 个任务") };
+    let mut note = format!(
+        "「{name}」的{count}会一起移除，对话记录无法恢复。项目文件夹里的文件不受影响。"
+    );
+    if worktrees > 0 {
+        note.push_str(&format!(
+            "\n\n其中 {worktrees} 个任务的独立 Worktree 目录会被删除。没提交的改动会先存成 Git 快照，\
+             已提交的内容保留在分支上；被 .gitignore 忽略的文件不会保留。"
+        ));
+    }
+    note
+}
+
 /// 移除任务或项目后，告诉用户 Worktree 里没提交的改动存到了哪里；没有要存的就不打扰
 fn notify_worktree_backups(backup_refs: &[String], window: &mut Window, cx: &mut App) {
     if backup_refs.is_empty() {
@@ -1290,14 +1460,18 @@ mod tests {
     use std::time::Duration;
 
     use agent_client::ClientConfig;
+    use agent_protocol::Turn;
     use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt as _;
 
     use super::*;
     // `super::*` 会带入 gpui 的同名 `test` 宏并遮蔽内建的 #[test]，这里显式取回内建版本
     use core::prelude::v1::test;
 
-    #[gpui_kit::test]
-    fn a_message_that_cannot_be_sent_comes_back_with_the_reason(cx: &mut TestAppContext) {
+    /// 一个连不上 daemon 的主界面。返回的 Runtime 要留着，客户端跑在它上面
+    fn offline_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Arc<tokio::runtime::Runtime>, WindowHandle<Root>, Entity<WorkspaceView>) {
         cx.update(gpui_kit::init);
         cx.executor().allow_parking();
         let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
@@ -1314,11 +1488,222 @@ mod tests {
         let mut workspace = None;
         let window = cx.add_window(|window, cx| {
             let dir = std::env::temp_dir();
-            let view = cx.new(|cx| WorkspaceView::new(client, rt.clone(), dir, window, cx));
+            let view = cx.new(|cx| WorkspaceView::new(client, rt.clone(), dir, None, window, cx));
             workspace = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let workspace = workspace.unwrap();
+        (rt, window, workspace.unwrap())
+    }
+
+    fn task(title: &str, project_id: &ProjectId) -> Session {
+        Session {
+            id: SessionId::new(),
+            project_id: project_id.clone(),
+            title: title.into(),
+            provider_id: ProviderId::ClaudeCode,
+            model: "opus".into(),
+            reasoning_effort: String::new(),
+            access_mode: "manual".into(),
+            worktree_path: None,
+            provider_session_id: None,
+            status: SessionStatus::Idle,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            context_usage: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_task_that_needs_the_user_speaks_up_unless_it_is_in_view(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        cx.update(|cx| cx.set_app_identity("test", "test"));
+        let project = ProjectId::new();
+        let (watched, other) = (task("眼前的任务", &project), task("别的任务", &project));
+        workspace.update(cx, |ws, cx| {
+            for sess in [&watched, &other] {
+                ws.apply_session_update(sess.clone(), cx);
+            }
+            ws.select_session(watched.id.clone(), cx);
+        });
+
+        let turn = |sess: &Session, status: TurnStatus| Turn {
+            id: TurnId::new(),
+            session_id: sess.id.clone(),
+            user_prompt: String::new(),
+            attachments: vec![],
+            checkpoint_ref: None,
+            provider_session_id: None,
+            status,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            changes: None,
+        };
+        let with = |sess: &Session, status: SessionStatus| Session { status, ..sess.clone() };
+        let send = |cx: &mut TestAppContext, batch: UiBatch| {
+            workspace.update(cx, |ws, cx| ws.apply_batch(batch, cx));
+            cx.run_until_parked();
+        };
+        // daemon 先说一轮结束了，后面没有排队的才说任务空闲了
+        let end = |cx: &mut TestAppContext, sess: &Session, status: TurnStatus| {
+            send(cx, UiBatch { updated_turns: vec![turn(sess, status)], ..Default::default() });
+            send(cx, UiBatch { updated_sessions: vec![with(sess, SessionStatus::Idle)], ..Default::default() });
+        };
+        let run = |cx: &mut TestAppContext, sess: &Session| {
+            send(cx, UiBatch { updated_sessions: vec![with(sess, SessionStatus::Running)], ..Default::default() });
+            send(cx, UiBatch { updated_turns: vec![turn(sess, TurnStatus::Running)], ..Default::default() });
+        };
+        // 通知中心里现在有哪些
+        let notices = |cx: &mut TestAppContext| -> Vec<(String, String)> {
+            let delivered = cx.delivered_system_notifications();
+            delivered.into_iter().map(|n| (n.title.to_string(), n.body.to_string())).collect()
+        };
+        let notice = |title: &str, body: &str| vec![(title.to_string(), body.to_string())];
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // 就在眼前的，看得见，不用提醒
+        end(cx, &watched, TurnStatus::Completed);
+        assert_eq!(notices(cx), []);
+
+        // 别的任务：还有排队的消息时不算做完；自己停下的不提醒；改名这类更新也不提醒
+        send(cx, UiBatch { updated_turns: vec![turn(&other, TurnStatus::Completed)], ..Default::default() });
+        run(cx, &other);
+        assert_eq!(notices(cx), []);
+        end(cx, &other, TurnStatus::Cancelled);
+        send(cx, UiBatch { updated_sessions: vec![with(&other, SessionStatus::Idle)], ..Default::default() });
+        assert_eq!(notices(cx), []);
+        end(cx, &other, TurnStatus::Completed);
+        assert_eq!(notices(cx), notice("别的任务", "已完成"));
+        // 没打开看过，只是改了个名：消息还在
+        let renamed = Session { title: "新名字".into(), ..other.clone() };
+        send(cx, UiBatch { updated_sessions: vec![renamed], ..Default::default() });
+        assert_eq!(notices(cx), notice("别的任务", "已完成"));
+
+        // 又跑起来了：旧消息撤掉。等确认时说明要用什么，确认之后也撤掉
+        run(cx, &other);
+        assert_eq!(notices(cx), []);
+        send(cx, UiBatch {
+            updated_sessions: vec![with(&other, SessionStatus::WaitingApproval)],
+            approvals: vec![(other.id.clone(), "Bash".into())],
+            ..Default::default()
+        });
+        assert_eq!(notices(cx), notice("别的任务", "等你确认：要使用 Bash"));
+        run(cx, &other);
+        assert_eq!(notices(cx), []);
+
+        // 后台重启：做到一半的算出错，排在它后面的算取消，提醒的是前一个
+        send(cx, UiBatch { updated_turns: vec![turn(&other, TurnStatus::Failed)], ..Default::default() });
+        end(cx, &other, TurnStatus::Cancelled);
+        assert_eq!(notices(cx), notice("别的任务", "出错了，没有做完"));
+        // 又做了一轮，这回是用户自己停的
+        run(cx, &other);
+        end(cx, &other, TurnStatus::Cancelled);
+        assert_eq!(notices(cx), []);
+
+        // 等确认的时候断线了，重新加载时它已经不在等：通知不能一直挂着
+        send(cx, UiBatch {
+            updated_sessions: vec![with(&other, SessionStatus::WaitingApproval)],
+            approvals: vec![(other.id.clone(), "Bash".into())],
+            ..Default::default()
+        });
+        assert_eq!(notices(cx).len(), 1);
+        workspace.update(cx, |ws, cx| {
+            ws.sessions_cache.insert(other.id.clone(), other.clone());
+            ws.drop_outdated_alerts(cx);
+        });
+        assert_eq!(notices(cx), []);
+
+        // 窗口没在用时，眼前这个任务也要提醒；回到窗口就算看到了
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.deactivate_window();
+        end(cx, &watched, TurnStatus::Failed);
+        assert_eq!(notices(cx), notice("眼前的任务", "出错了，没有做完"));
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(notices(cx), []);
+
+        // 点通知：从设置页回来，打开那个任务，通知和侧边栏的标记都没了
+        end(cx, &other, TurnStatus::Completed);
+        assert_eq!(workspace.read_with(cx, |ws, _| ws.alerts.unseen().get(&other.id).cloned()), Some(Alert::Done));
+        workspace.update(cx, |ws, _| ws.settings_open = true);
+        workspace.update(cx, |ws, _| ws.initialized = true);
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: other.id.0.clone().into(),
+            action_id: None,
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.active_session_id, Some(other.id.clone()));
+            assert!(!ws.settings_open && ws.alerts.unseen().is_empty());
+        });
+        assert_eq!(notices(cx), []);
+
+        // 上次打开应用时留在通知中心的：打开那个任务也会撤掉
+        cx.update(|cx| TaskAlerts::default().show(&watched, Alert::Done, cx));
+        assert_eq!(notices(cx).len(), 1);
+        workspace.update(cx, |ws, cx| ws.select_session(watched.id.clone(), cx));
+        assert_eq!(notices(cx), []);
+    }
+
+    #[gpui_kit::test]
+    fn a_project_is_only_removed_after_confirming(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let project =
+            Project { id: ProjectId::new(), name: "我的项目".into(), root_path: "/tmp".into(), created_at_ms: 0 };
+        workspace.update(cx, |ws, cx| {
+            ws.apply_session_update(task("任务", &project.id), cx);
+            ws.projects = vec![project.clone()];
+            ws.timeline.update(cx, |tl, cx| {
+                tl.set_projects(vec![project.clone()], cx);
+                tl.set_draft_project(Some(project.id.clone()), cx);
+            });
+        });
+        // 点一下，再画一帧；返回是否开着确认框、弹出了几条通知
+        let click = |cx: &mut TestAppContext, id: String| -> (bool, usize) {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from(id), cx);
+            })
+            .unwrap();
+            let started = Instant::now();
+            loop {
+                cx.run_until_parked();
+                let seen = cx
+                    .update_window(window.into(), |_, window, cx| {
+                        window.render_frame(cx);
+                        (window.has_active_dialog(cx), window.notifications(cx).len())
+                    })
+                    .unwrap();
+                // 真的去移除了的话，连不上 daemon 会弹一条通知，等它一会儿
+                if seen.1 > 0 || started.elapsed() > Duration::from_millis(300) {
+                    return seen;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let remove = format!("del-proj-{}", project.id.as_str());
+        assert_eq!(click(cx, remove.clone()), (true, 0));
+        assert_eq!(click(cx, "cancel".into()), (false, 0));
+        assert_eq!(click(cx, remove), (true, 0));
+        assert_eq!(click(cx, "ok".into()), (false, 1));
+    }
+
+    #[test]
+    fn removing_a_project_says_what_will_be_lost() {
+        let note = project_removal_note("orch", 3, 0);
+        assert!(note.starts_with("「orch」的 3 个任务会一起移除"), "{note}");
+        assert!(!note.contains("Worktree"));
+        assert!(project_removal_note("orch", 3, 2).contains("其中 2 个任务的独立 Worktree"));
+        // 数不出来时不说「0 个」
+        assert!(project_removal_note("orch", 0, 0).starts_with("「orch」的所有任务会一起移除"));
+    }
+
+    #[gpui_kit::test]
+    fn a_message_that_cannot_be_sent_comes_back_with_the_reason(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
         let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
         // 输入框上方没发出去的消息（文字和原因），以及弹出了几条通知
         type Seen = (Vec<(String, String)>, usize);
@@ -1362,21 +1747,7 @@ mod tests {
 
         // 任务建好了，第一条消息却没跟上，而且连接断了、对话也加载不出来：
         // 照样打开这个任务，消息就在眼前
-        let sess = Session {
-            id: SessionId::new(),
-            project_id: ProjectId::new(),
-            title: "新任务".into(),
-            provider_id: ProviderId::ClaudeCode,
-            model: "opus".into(),
-            reasoning_effort: String::new(),
-            access_mode: "manual".into(),
-            worktree_path: None,
-            provider_session_id: None,
-            status: agent_protocol::SessionStatus::Idle,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-            context_usage: None,
-        };
+        let sess = task("新任务", &ProjectId::new());
         let message = Message { prompt: "第一条".into(), attachments: vec![], sent_at: Instant::now() };
         cx.update_window(window.into(), |_, window, cx| {
             workspace.update(cx, |ws, cx| {

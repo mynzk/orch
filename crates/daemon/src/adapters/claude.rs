@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
+use super::process;
 use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
@@ -473,57 +474,69 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let mut last_call = ModelCall::default();
         let mut result_error: Option<String> = None;
 
-        loop {
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        let _ = child.kill().await;
-                        bail!("cancelled by user");
-                    }
-                }
-                line_res = lines.next_line() => {
-                    match line_res? {
-                        None => break,
-                        Some(line) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                                continue;
-                            };
+        let run: Result<_> = async {
+            loop {
+                tokio::select! {
+                    _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                    line_res = lines.next_line() => {
+                        match line_res? {
+                            None => break,
+                            Some(line) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                                    continue;
+                                };
 
-                            if v.get("type").and_then(Value::as_str) == Some("control_request") {
-                                spawn_control_handler(
-                                    v,
-                                    emitter.clone(),
-                                    stdin_arc.clone(),
-                                    cancel_rx.clone(),
-                                );
-                                continue;
-                            }
+                                if v.get("type").and_then(Value::as_str) == Some("control_request") {
+                                    spawn_control_handler(
+                                        v,
+                                        emitter.clone(),
+                                        stdin_arc.clone(),
+                                        cancel_rx.clone(),
+                                    );
+                                    continue;
+                                }
 
-                            let is_result = v.get("type").and_then(Value::as_str) == Some("result");
-                            if let Some(err) = handle_claude_line(
-                                &v,
-                                &emitter,
-                                &mut active_blocks,
-                                &mut tool_calls_by_id,
-                                &mut last_call,
-                            ).await? {
-                                result_error = Some(err);
-                            }
-                            if is_result {
-                                *stdin_arc.lock().await = None;
+                                let is_result = v.get("type").and_then(Value::as_str) == Some("result");
+                                if let Some(err) = handle_claude_line(
+                                    &v,
+                                    &emitter,
+                                    &mut active_blocks,
+                                    &mut tool_calls_by_id,
+                                    &mut last_call,
+                                ).await? {
+                                    result_error = Some(err);
+                                }
+                                if is_result {
+                                    *stdin_arc.lock().await = None;
+                                }
                             }
                         }
                     }
                 }
             }
+            // 不再说话了，但可能还没退出
+            let exit = async {
+                let status = child.wait().await?;
+                Ok((status, stderr_handle.await.unwrap_or_default()))
+            };
+            tokio::select! {
+                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                exit = exit => exit,
+            }
         }
-
-        let status = child.wait().await?;
-        let stderr_text = stderr_handle.await.unwrap_or_default();
+        .await;
+        let (status, stderr_text) = match run {
+            Ok(exit) => exit,
+            // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
+            Err(e) => {
+                process::stop(&mut child).await;
+                return Err(e);
+            }
+        };
 
         if let Some(err) = result_error {
             bail!("claude returned error: {err}");
@@ -621,9 +634,13 @@ fn spawn_control_handler(
         let desc = format!("{tool_name}: {orig_input}");
 
         let decision = emitter
-            .request_approval(&tool_name, &desc, cancel_rx)
+            .request_approval(&tool_name, &desc, cancel_rx.clone())
             .await
             .unwrap_or(ApprovalDecision::Deny);
+        // 用户点了停止：一回答，CLI 就会接着做这条消息里剩下的操作，还会记成是用户拒绝的
+        if *cancel_rx.borrow() {
+            return;
+        }
 
         let reply = match decision {
             ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => serde_json::json!({

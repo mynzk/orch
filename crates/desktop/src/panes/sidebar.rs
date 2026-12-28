@@ -13,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::task_alerts::Alert;
 use crate::workspace::HEADER_HEIGHT;
 
 actions!(agent_orch, [CancelRename]);
@@ -55,6 +56,8 @@ pub struct SidebarPane {
     active_session_id: Option<SessionId>,
     search: Entity<InputState>,
     connection: (Hsla, SharedString),
+    /// 有消息还没看到的任务
+    unseen: HashMap<SessionId, Alert>,
     renaming: Option<Renaming>,
     _subscriptions: Vec<Subscription>,
 }
@@ -75,6 +78,7 @@ impl SidebarPane {
             active_session_id: None,
             search,
             connection: (gpui_kit::transparent_black(), SharedString::default()),
+            unseen: HashMap::new(),
             renaming: None,
             _subscriptions: vec![sub],
         }
@@ -181,6 +185,11 @@ impl SidebarPane {
         cx.notify();
     }
 
+    pub fn set_unseen(&mut self, unseen: HashMap<SessionId, Alert>, cx: &mut Context<Self>) {
+        self.unseen = unseen;
+        cx.notify();
+    }
+
     fn sort_sessions(&mut self) {
         self.sessions
             .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
@@ -195,7 +204,11 @@ impl SidebarPane {
             SessionStatus::Running => Some(cx.theme().warning),
             SessionStatus::WaitingApproval => Some(cx.theme().info),
             SessionStatus::Error => Some(cx.theme().danger),
-            SessionStatus::Idle => None,
+            // 已经停下来了，但结果用户还没看过
+            SessionStatus::Idle => self.unseen.get(&sess.id).map(|alert| match alert {
+                Alert::Failed => cx.theme().danger,
+                _ => cx.theme().success,
+            }),
         };
         let project = self
             .project_names

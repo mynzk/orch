@@ -3,11 +3,15 @@ mod file_types;
 mod icons;
 mod panes;
 mod settings;
+mod task_alerts;
 mod workspace;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use agent_client::{ClientConfig, DaemonClient};
+use agent_protocol::SessionId;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use tracing_subscriber::EnvFilter;
@@ -23,6 +27,8 @@ actions!(agent_orch, [Quit, CloseWindow]);
 
 /// 应用在菜单栏和「退出」菜单项里显示的名字，与打包脚本里的 APP_NAME 保持一致
 const APP_NAME: &str = "Agent Orch";
+/// 与打包脚本里的 BUNDLE_ID 保持一致
+const APP_ID: &str = "dev.agent-orch.desktop";
 
 /// 关闭窗口不结束程序：把应用藏起来，点 Dock 图标（或再次打开应用）时系统会原样显示回来，
 /// 输入到一半的内容、正在看的任务都还在。真正结束程序只有「退出」（⌘Q）。
@@ -174,6 +180,8 @@ fn main() -> anyhow::Result<()> {
         .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // 系统通知要靠它知道是哪个应用发的
+            cx.set_app_identity(APP_ID, APP_NAME);
             panes::model_picker::init(cx);
             cx.set_global(desktop_settings.clone());
 
@@ -189,6 +197,16 @@ fn main() -> anyhow::Result<()> {
                 ]),
                 Menu::new("窗口").items([MenuItem::action("关闭窗口", CloseWindow)]),
             ]);
+
+            // 应用没开着时点了某个任务的通知，系统会先打开应用，启动一完成就把这次点击送过来，
+            // 那时窗口还没建好。先记下是哪个任务，窗口建好后由它自己接手
+            let clicked_alert = Rc::new(RefCell::new(None));
+            cx.on_system_notification_response({
+                let clicked_alert = clicked_alert.clone();
+                move |response, _| {
+                    clicked_alert.replace(Some(SessionId(response.tag.into())));
+                }
+            });
 
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
             // 自绘标题栏：侧边栏通顶，红绿灯悬浮在侧边栏左上角并与标题栏垂直居中
@@ -217,7 +235,10 @@ fn main() -> anyhow::Result<()> {
                 window
                     .observe_window_appearance(settings::apply_appearance)
                     .detach();
-                cx.new(|cx| WorkspaceView::new(client_c, rt_c, attachments_dir, window, cx))
+                let clicked_alert = clicked_alert.take();
+                cx.new(|cx| {
+                    WorkspaceView::new(client_c, rt_c, attachments_dir, clicked_alert, window, cx)
+                })
             })
             .detach();
 

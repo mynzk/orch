@@ -19,3 +19,7 @@ async-trait = "0.1"
 base64 = "0.22"
 # 读 Agent CLI 会话记录里的时间
 jiff = { version = "1", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+# 停止 Agent 时给它启动的命令发信号
+rustix = { version = "1", features = ["process"] }

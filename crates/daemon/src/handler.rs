@@ -479,12 +479,25 @@ async fn dispatch_inner(
                 .cancel_active_turn(&session_id, Some(&turn_id))
                 .await;
             if !cancelled {
-                if let Ok(Some(t)) = state
+                let dequeued = state
                     .db
-                    .update_turn_status(turn_id, TurnStatus::Cancelled, Some(now_ms()))
+                    .leave_queue(turn_id.clone(), TurnStatus::Cancelled, Some(now_ms()))
                     .await
-                {
-                    let _ = state.bus.emit(ServerEvent::TurnUpdated { turn: t }).await;
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                match dequeued {
+                    Some(turn) => {
+                        let _ = state.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+                    }
+                    // 就在这一会儿轮到它执行了，或者它已经不在跑了
+                    None => {
+                        if !state.runner.cancel_active_turn(&session_id, Some(&turn_id)).await {
+                            state
+                                .runner
+                                .close_stale_turn(session_id, turn_id)
+                                .await
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        }
+                    }
                 }
             }
             Ok(RpcResponseData::Empty)

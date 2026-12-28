@@ -6,7 +6,7 @@ use agent_protocol::{
     AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, ServerEvent, Session,
     SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::{oneshot, watch, Mutex};
 use tracing::warn;
 
@@ -54,6 +54,11 @@ impl ApprovalBroker {
 
     pub async fn remove(&self, id: &ApprovalId) {
         self.pending.lock().await.remove(id);
+    }
+
+    /// 这个任务是不是还有别的操作在等用户确认
+    async fn is_waiting(&self, session_id: &SessionId) -> bool {
+        self.pending.lock().await.values().any(|entry| &entry.session_id == session_id)
     }
 
     pub async fn resolve(
@@ -211,6 +216,24 @@ impl TurnRunner {
         false
     }
 
+    /// 库里写着正在运行、其实早就没在跑的一轮（结束时没能写进库），把它收尾成已取消
+    pub async fn close_stale_turn(&self, session_id: SessionId, turn_id: TurnId) -> Result<()> {
+        let turn = self.db.get_turn(turn_id.clone()).await?;
+        let unfinished = turn
+            .is_some_and(|t| matches!(t.status, TurnStatus::Running | TurnStatus::WaitingApproval));
+        if !unfinished || self.is_session_busy(&session_id).await {
+            return Ok(());
+        }
+        let cancelled = TurnStatus::Cancelled;
+        if let Some(turn) = self.db.update_turn_status(turn_id, cancelled, Some(now_ms())).await? {
+            self.bus.emit(ServerEvent::TurnUpdated { turn }).await?;
+        }
+        if let Some(session) = self.db.update_session_status(session_id, SessionStatus::Idle).await? {
+            self.bus.emit(ServerEvent::SessionUpdated { session }).await?;
+        }
+        Ok(())
+    }
+
     /// 恢复被审批挂起的 Turn（由 handler::ResolveApproval 调用）
     pub async fn resolve_approval(
         &self,
@@ -247,22 +270,25 @@ impl TurnRunner {
             .emit(ServerEvent::TimelineItemUpdated { item: updated_item })
             .await;
 
-        if let Ok(Some(sess)) = self
-            .db
-            .update_session_status(entry.session_id, SessionStatus::Running)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::SessionUpdated { session: sess })
-                .await;
-        }
-        if let Ok(Some(turn)) = self
-            .db
-            .update_turn_status(entry.turn_id, TurnStatus::Running, None)
-            .await
-        {
-            let _ = self.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+        // 子 Agent 可能同时在等好几个，都答完了才算接着运行
+        if !self.approvals.is_waiting(&entry.session_id).await {
+            if let Ok(Some(sess)) = self
+                .db
+                .update_session_status(entry.session_id, SessionStatus::Running)
+                .await
+            {
+                let _ = self
+                    .bus
+                    .emit(ServerEvent::SessionUpdated { session: sess })
+                    .await;
+            }
+            if let Ok(Some(turn)) = self
+                .db
+                .update_turn_status(entry.turn_id, TurnStatus::Running, None)
+                .await
+            {
+                let _ = self.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+            }
         }
 
         // 唤醒挂起在 oneshot 上的 Adapter 任务
@@ -292,7 +318,12 @@ impl TurnRunner {
                 _ => break,
             };
 
-            self.execute_single_turn(next_turn).await;
+            // 没能开始的那一轮还在队列里，接着循环只会不停地重试；等用户下次发消息时再说
+            let turn_id = next_turn.id.clone();
+            if let Err(e) = self.execute_single_turn(next_turn).await {
+                warn!("could not start turn {}: {e:#}", turn_id.as_str());
+                break;
+            }
         }
 
         self.running_sessions.lock().await.remove(&session_id);
@@ -310,16 +341,14 @@ impl TurnRunner {
         }
     }
 
-    async fn execute_single_turn(&self, turn: Turn) {
+    /// 执行一轮。Agent 出错算这一轮失败，已经记进库里；返回错误只表示没能开始
+    async fn execute_single_turn(&self, turn: Turn) -> Result<()> {
         let session_id = turn.session_id.clone();
         let turn_id = turn.id.clone();
 
-        let Ok(Some(session)) = self.db.get_session(session_id.clone()).await else {
-            return;
-        };
-        let Ok(Some(project)) = self.db.get_project(session.project_id.clone()).await else {
-            return;
-        };
+        let session = self.db.get_session(session_id.clone()).await?.context("session not found")?;
+        let project =
+            self.db.get_project(session.project_id.clone()).await?.context("project not found")?;
 
         let workdir = session
             .worktree_path
@@ -327,38 +356,7 @@ impl TurnRunner {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&project.root_path));
 
-        // 1. Pre-turn Git Checkpoint
-        let checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
-        let _ = self
-            .db
-            .update_turn_start(turn_id.clone(), checkpoint.clone(), session.provider_session_id.clone())
-            .await;
-
-        // 2. 标记 Session & Turn 为 Running
-        if let Ok(Some(running_sess)) = self
-            .db
-            .update_session_status(session_id.clone(), SessionStatus::Running)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::SessionUpdated {
-                    session: running_sess,
-                })
-                .await;
-        }
-        if let Ok(Some(running_turn)) = self
-            .db
-            .update_turn_status(turn_id.clone(), TurnStatus::Running, None)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::TurnUpdated { turn: running_turn })
-                .await;
-        }
-
-        // 3. 注册取消通道并调度对应 Adapter
+        // 1. 先注册取消通道，再把这一轮从队列里领走：领走之后，用户随时都能停下它
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let emitter = TurnEmitter::new(
             self.db.clone(),
@@ -375,8 +373,38 @@ impl TurnRunner {
                 cancel_tx,
             },
         );
+        let claimed = self.db.leave_queue(turn_id.clone(), TurnStatus::Running, None).await;
+        let Ok(Some(running_turn)) = claimed else {
+            self.active_turns.lock().await.remove(&session_id);
+            // 没有出错的话，就是刚要开始时被取消了
+            return claimed.map(|_| ());
+        };
 
-        let run_res = if let Some(adapter) = self.adapters.get(&session.provider_id) {
+        // 2. 告诉客户端 Session & Turn 开始运行
+        if let Ok(Some(running_sess)) = self
+            .db
+            .update_session_status(session_id.clone(), SessionStatus::Running)
+            .await
+        {
+            let _ = self
+                .bus
+                .emit(ServerEvent::SessionUpdated {
+                    session: running_sess,
+                })
+                .await;
+        }
+        let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: running_turn }).await;
+
+        // 3. Pre-turn Git Checkpoint，然后调度对应 Adapter
+        let checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
+        let _ = self
+            .db
+            .update_turn_start(turn_id.clone(), checkpoint.clone(), session.provider_session_id.clone())
+            .await;
+
+        let run_res = if *cancel_rx.borrow() {
+            Err(anyhow::anyhow!("cancelled before the agent started"))
+        } else if let Some(adapter) = self.adapters.get(&session.provider_id) {
             let ctx = AdapterContext {
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
@@ -433,6 +461,7 @@ impl TurnRunner {
                 .emit(ServerEvent::TurnUpdated { turn: done_turn })
                 .await;
         }
+        Ok(())
     }
 }
 
@@ -506,6 +535,12 @@ mod tests {
                 match line.split_once('=') {
                     Some((file, text)) => std::fs::write(ctx.workdir.join(file), format!("{text}\n"))?,
                     None if line == "失败" => bail!("boom"),
+                    None if line == "同时确认两处" => {
+                        let ask = |tool: &'static str| emitter.request_approval(tool, "", cancel.clone());
+                        let (a, b) = tokio::join!(ask("Bash"), ask("Write"));
+                        let text = format!("{:?} {:?}", a?, b?);
+                        emitter.start_assistant_text(text, false).await?;
+                    }
                     None if line == "记得什么" => {
                         emitter.start_assistant_text(heard.join("、"), false).await?;
                     }
@@ -734,6 +769,109 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Cancelled);
         assert_eq!(texts(&items, &turn), (vec!["说到一半".into()], false));
 
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_works_from_the_moment_a_message_is_sent() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let stop = |turn: &Turn| {
+            call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id.clone() })
+        };
+
+        // 这条消息不停就不会结束。从还在排队、正在存检查点，到 Agent 已经开口，每个时刻都停一次
+        for delay in 0..30 {
+            let turn = submit(&state, &session, "说到一半").await;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            stop(&turn).await;
+            wait_until_idle(&state, &session).await;
+            let turn = state.db.get_turn(turn.id).await.unwrap().unwrap();
+            assert_eq!(turn.status, TurnStatus::Cancelled, "stopped after {delay} ms");
+        }
+
+        // 停得晚了一步，已经做完的不会变成「已取消」
+        let done = submit(&state, &session, "做完了").await;
+        wait_until_idle(&state, &session).await;
+        stop(&done).await;
+        let done = state.db.get_turn(done.id).await.unwrap().unwrap();
+        assert_eq!(done.status, TurnStatus::Completed);
+
+        // 结束时没能写进库，一直显示在运行：停止能把它收尾
+        state.db.update_turn_status(done.id.clone(), TurnStatus::Running, None).await.unwrap();
+        state.db.update_session_status(session.id.clone(), SessionStatus::Running).await.unwrap();
+        stop(&done).await;
+        let done = state.db.get_turn(done.id).await.unwrap().unwrap();
+        let idle = state.db.get_session(session.id.clone()).await.unwrap().unwrap();
+        assert_eq!((done.status, idle.status), (TurnStatus::Cancelled, SessionStatus::Idle));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_keeps_waiting_until_every_question_is_answered() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let turn = submit(&state, &session, "同时确认两处").await;
+        wait_for_event(&state, "\"tool_name\":\"Bash\"").await;
+        wait_for_event(&state, "\"tool_name\":\"Write\"").await;
+        while state.runner.approvals.pending.lock().await.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let ids: Vec<ApprovalId> = state.runner.approvals.pending.lock().await.keys().cloned().collect();
+        let answer = |id: &ApprovalId| {
+            let decision = ApprovalDecision::AllowOnce;
+            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), decision })
+        };
+
+        answer(&ids[0]).await;
+        let waiting = state.db.get_session(session.id.clone()).await.unwrap().unwrap();
+        assert_eq!(waiting.status, SessionStatus::WaitingApproval);
+        answer(&ids[1]).await;
+        wait_until_idle(&state, &session).await;
+
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert_eq!(turns[0].status, TurnStatus::Completed);
+        assert_eq!(texts(&items, &turn), (vec!["AllowOnce AllowOnce".into()], false));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_never_saw_is_not_counted_as_run() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let before = start_daemon(&base);
+        let session = new_session(&before, &base).await;
+        // 轮到它了，检查点还没存好，后台就退出了
+        let turn = Turn {
+            id: TurnId::new(),
+            session_id: session.id.clone(),
+            user_prompt: "刚要开始".into(),
+            attachments: vec![],
+            checkpoint_ref: None,
+            provider_session_id: None,
+            status: TurnStatus::Queued,
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+            changes: None,
+        };
+        before.db.insert_turn(turn.clone()).await.unwrap();
+        before.db.leave_queue(turn.id.clone(), TurnStatus::Running, None).await.unwrap().unwrap();
+
+        // 再重启一次，结论也不能变
+        for closed in [1, 0] {
+            let after = start_daemon(&base);
+            assert_eq!(after.runner.close_unfinished().await.unwrap(), closed);
+            let (turns, items) = after.db.get_session_timeline(session.id.clone()).await.unwrap();
+            assert_eq!(turns[0].status, TurnStatus::Cancelled);
+            assert_eq!(texts(&items, &turn), (vec!["没有执行".into()], false));
+            // 回退到它时，文件和记忆都以后面真正执行过的为准
+            assert!(after.db.first_start_from(&turn).await.unwrap().is_none());
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

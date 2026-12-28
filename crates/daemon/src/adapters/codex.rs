@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
+use super::process;
 use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
@@ -335,6 +336,8 @@ impl AgentAdapter for CodexAdapter {
 
         let mut cmd = Command::new(bin);
         cmd.arg("exec").arg("-C").arg(&ctx.workdir).arg("--json");
+        // 不是 Git 仓库时 Codex 默认拒绝运行，怕误伤没有版本记录的文件。项目是用户自己选的，访问范围也在界面上定
+        cmd.arg("--skip-git-repo-check");
 
         if !ctx.model.is_empty() && ctx.model != "default" {
             cmd.arg("-m").arg(&ctx.model);
@@ -385,43 +388,55 @@ impl AgentAdapter for CodexAdapter {
         let mut turn_error: Option<String> = None;
         let mut rollout = Rollout::default();
 
-        loop {
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        let _ = child.kill().await;
-                        bail!("cancelled by user");
-                    }
-                }
-                line_res = lines.next_line() => {
-                    match line_res? {
-                        None => break,
-                        Some(line) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                                continue;
-                            };
-                            if let Some(err) =
-                                handle_codex_line(&v, &emitter, &mut ext_items).await?
-                            {
-                                turn_error = Some(err);
-                            }
-                            match v.get("type").and_then(Value::as_str) {
-                                Some("thread.started") => rollout.open(&v),
-                                Some("item.completed") => rollout.report(&emitter).await,
-                                _ => {}
+        let run: Result<_> = async {
+            loop {
+                tokio::select! {
+                    _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                    line_res = lines.next_line() => {
+                        match line_res? {
+                            None => break,
+                            Some(line) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                                    continue;
+                                };
+                                if let Some(err) =
+                                    handle_codex_line(&v, &emitter, &mut ext_items).await?
+                                {
+                                    turn_error = Some(err);
+                                }
+                                match v.get("type").and_then(Value::as_str) {
+                                    Some("thread.started") => rollout.open(&v),
+                                    Some("item.completed") => rollout.report(&emitter).await,
+                                    _ => {}
+                                }
                             }
                         }
                     }
                 }
             }
+            // 不再说话了，但可能还没退出
+            let exit = async {
+                let status = child.wait().await?;
+                Ok((status, stderr_handle.await.unwrap_or_default()))
+            };
+            tokio::select! {
+                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                exit = exit => exit,
+            }
         }
-
-        let status = child.wait().await?;
-        let stderr_text = stderr_handle.await.unwrap_or_default();
+        .await;
+        let (status, stderr_text) = match run {
+            Ok(exit) => exit,
+            // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
+            Err(e) => {
+                process::stop(&mut child).await;
+                return Err(e);
+            }
+        };
         // 最后一次调用的用量可能在最后一条输出之后才写进文件
         rollout.report(&emitter).await;
 

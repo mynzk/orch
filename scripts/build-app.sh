@@ -8,7 +8,7 @@
 # 应用图标取自 crates/desktop/assets/app-icon.png（1024×1024），换图标就替换这张图。
 set -euo pipefail
 
-# 与 crates/desktop/src/main.rs 里的 APP_NAME 保持一致
+# 与 crates/desktop/src/main.rs 里的 APP_NAME、APP_ID 保持一致
 APP_NAME="Agent Orch"
 BUNDLE_ID="dev.agent-orch.desktop"
 

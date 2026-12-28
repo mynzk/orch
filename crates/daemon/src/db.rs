@@ -17,7 +17,7 @@ const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_s
 /// 后台退出时正在进行的那一轮
 const INTERRUPTED: &str = "已中断：后台服务在这一轮做完之前退出了。已有的改动都还在，可以发消息让它接着做。";
 /// 后台退出时还没轮到的消息
-const NEVER_STARTED: &str = "没有执行：后台服务退出时这条还在排队。需要的话请重新发送。";
+const NEVER_STARTED: &str = "没有执行：后台服务退出时这条还没开始。需要的话请重新发送。";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -114,7 +114,8 @@ impl Database {
         ensure_column(&conn, "turns", "changes_json", "TEXT")?;
         ensure_column(&conn, "turns", "started_at_ms", "INTEGER")?;
         // 旧版没记开始时间，补上最早的可能：提交之后，并且前面的轮次都已结束。
-        // 取消的要留下过检查点或内容才算执行过，否则是排队时就取消的。
+        // 没有正常结束的要留下过检查点或内容才算执行过，否则还没开始就取消或中断了。
+        // 后台退出时没轮到的那些没有结束时间，多出来的一条内容是我们加的说明。
         // 每次打开都查一遍：新旧版本可能交替运行
         conn.execute(
             "UPDATE turns SET started_at_ms = MAX(created_at_ms, COALESCE(
@@ -122,13 +123,14 @@ impl Database {
                   WHERE prev.session_id = turns.session_id AND prev.created_at_ms < turns.created_at_ms),
                  0))
              WHERE started_at_ms IS NULL AND (
-                 status_json NOT IN (?1, ?2)
+                 status_json IN (?1, ?2)
                  OR checkpoint_ref IS NOT NULL
-                 OR (finished_at_ms IS NOT NULL
+                 OR ((status_json != ?3 OR finished_at_ms IS NOT NULL)
                      AND (SELECT COUNT(*) FROM timeline_items item
                           WHERE item.session_id = turns.session_id AND item.turn_id = turns.id) > 1))",
             params![
-                serde_json::to_string(&TurnStatus::Queued)?,
+                serde_json::to_string(&TurnStatus::Completed)?,
+                serde_json::to_string(&TurnStatus::Failed)?,
                 serde_json::to_string(&TurnStatus::Cancelled)?
             ],
         )?;
@@ -581,6 +583,30 @@ impl Database {
         .await
     }
 
+    /// 排队中的一轮改成 `status`；它已经不在排队了就什么都不做，返回 `None`。
+    ///
+    /// 轮到它执行和用户取消它可能同时发生，都走这里，就只有一边能成
+    pub async fn leave_queue(
+        &self,
+        turn_id: TurnId,
+        status: TurnStatus,
+        finished_at_ms: Option<i64>,
+    ) -> Result<Option<Turn>> {
+        self.run_blocking(move |conn| {
+            let changed = conn.execute(
+                "UPDATE turns SET status_json = ?1, finished_at_ms = ?2 WHERE id = ?3 AND status_json = ?4",
+                params![
+                    serde_json::to_string(&status)?,
+                    finished_at_ms,
+                    turn_id.as_str(),
+                    serde_json::to_string(&TurnStatus::Queued)?
+                ],
+            )?;
+            if changed == 0 { Ok(None) } else { query_turn_by_id(conn, &turn_id) }
+        })
+        .await
+    }
+
     /// 一轮真正开始时，记下回退要用的东西：开始的时间、工作区的检查点，和 Agent 此刻在哪个会话里。
     ///
     /// 提交时记的会话可能已经过时：排队期间，前一轮可能才刚建好会话，或者用 `/clear` 换了一个。
@@ -660,7 +686,13 @@ impl Database {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for mut turn in unfinished {
-                let message = if turn.status == TurnStatus::Queued {
+                // 领走之后、存检查点的时候就退出的，Agent 也没见过它
+                let started = tx.query_row(
+                    "SELECT started_at_ms IS NOT NULL FROM turns WHERE id = ?1",
+                    params![turn.id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                let message = if !started {
                     turn.status = TurnStatus::Cancelled;
                     NEVER_STARTED
                 } else {
@@ -1129,7 +1161,7 @@ mod tests {
         let project = db.insert_project(project).await.unwrap();
         let sess = db.insert_session(session(&project.id, "")).await.unwrap();
         // 依次是：做完的、排队等它做完才开始的、daemon 退出时还在排队的、执行到一半停下的、
-        // 旧版退出时正在执行的、等它的时候就被用户取消的
+        // 旧版退出时正在执行的、等它的时候就被用户取消的、刚要开始后台就退出了的
         let turns = [
             (10, TurnStatus::Completed, Some(50)),
             (20, TurnStatus::Failed, Some(70)),
@@ -1137,6 +1169,7 @@ mod tests {
             (80, TurnStatus::Cancelled, Some(85)),
             (90, TurnStatus::Running, None),
             (95, TurnStatus::Cancelled, Some(97)),
+            (99, TurnStatus::Running, None),
         ]
         .map(|(created_at_ms, status, finished_at_ms)| Turn {
             status,
@@ -1147,8 +1180,8 @@ mod tests {
         for turn in &turns {
             db.insert_turn(turn.clone()).await.unwrap();
         }
-        // 每一条都有用户的消息；执行到一半停下的还有 Agent 说的话
-        for turn in turns.iter().chain([&turns[3]]) {
+        // 每一条都有用户的消息；执行到一半的还有 Agent 说的话
+        for turn in turns.iter().chain([&turns[3], &turns[4]]) {
             let item = TimelineItem {
                 id: ItemId::new(),
                 session_id: sess.id.clone(),
@@ -1176,7 +1209,7 @@ mod tests {
             let start = |at_ms, session: &str| Some((at_ms, session.to_string()));
             // 从没执行过的不算，看它后面的
             let expected = [
-                start(10, "s10"), start(50, "s20"), start(80, "s80"), start(80, "s80"), start(90, "s90"), None,
+                start(10, "s10"), start(50, "s20"), start(80, "s80"), start(80, "s80"), start(90, "s90"), None, None,
             ];
             assert_eq!(starts, expected, "{older}");
         }

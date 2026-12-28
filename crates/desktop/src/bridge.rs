@@ -27,6 +27,8 @@ pub struct UiBatch {
     pub added_items: Vec<TimelineItem>,
     pub updated_items: Vec<TimelineItem>,
     pub deltas: Vec<CoalescedDelta>,
+    /// 哪个任务在等用户允许使用哪个工具
+    pub approvals: Vec<(SessionId, String)>,
 }
 
 impl UiBatch {
@@ -38,6 +40,7 @@ impl UiBatch {
             && self.added_items.is_empty()
             && self.updated_items.is_empty()
             && self.deltas.is_empty()
+            && self.approvals.is_empty()
     }
 }
 
@@ -181,7 +184,10 @@ fn push_notification(
                 }
                 is_final
             }
-            ServerEvent::ApprovalRequested { .. } => true,
+            ServerEvent::ApprovalRequested { session_id, tool_name, .. } => {
+                batch.approvals.push((session_id, tool_name));
+                true
+            }
         },
     }
 }

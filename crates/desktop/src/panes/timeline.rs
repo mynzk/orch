@@ -1231,6 +1231,7 @@ impl TimelinePane {
                         el.child(
                             div()
                                 .id(SharedString::from(format!("del-proj-{}", proj.id.as_str())))
+                                .test_support()
                                 .px_0p5()
                                 .rounded_sm()
                                 .text_color(muted_fg)

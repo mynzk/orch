@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+mod process;
 pub mod session_log;
 
 use std::collections::HashMap;
