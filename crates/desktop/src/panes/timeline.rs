@@ -288,6 +288,22 @@ fn thumbnail(path: &Path, edge: f32, border: Hsla) -> Img {
         .object_fit(ObjectFit::Cover)
 }
 
+/// 发出的一条消息
+#[derive(Clone)]
+pub struct Message {
+    pub prompt: String,
+    pub attachments: Vec<String>,
+    pub sent_at: Instant,
+}
+
+/// 没能发出去的一条消息，留在输入框上方等用户处理
+pub struct Unsent {
+    /// 发给哪个任务的；None 表示来自「新建任务」页
+    pub target: Option<SessionId>,
+    pub message: Message,
+    pub reason: SharedString,
+}
+
 #[derive(Debug, Clone)]
 pub enum TimelineEvent {
     SubmitTurn {
@@ -368,6 +384,9 @@ pub struct TimelinePane {
     attachments: Vec<PathBuf>,
     /// 输入框上方的一行错误提示（图片保存失败、未选项目等）
     composer_error: Option<SharedString>,
+    unsent: Vec<Unsent>,
+    /// 随消息发出过、又放回输入框的图片。那条消息也许其实已经送到，所以不能删它们的文件
+    sent_attachments: HashSet<PathBuf>,
     attachments_dir: PathBuf,
     projects: Vec<Project>,
     /// 当前任务工作目录所在的 Git 分支
@@ -479,6 +498,8 @@ impl TimelinePane {
             command_menu: CommandMenu::default(),
             attachments: Vec::new(),
             composer_error: None,
+            unsent: Vec::new(),
+            sent_attachments: HashSet::new(),
             attachments_dir,
             projects: Vec::new(),
             branch: None,
@@ -950,6 +971,109 @@ impl TimelinePane {
         true
     }
 
+    /// 正在显示哪个任务；None 表示「新建任务」页
+    pub fn shown_session(&self) -> Option<&SessionId> {
+        self.session.as_ref().map(|s| &s.id)
+    }
+
+    /// 消息没发出去，把内容还给用户。不直接写进输入框：那里可能正在写下一条，也可能已经换了任务
+    pub fn return_unsent(&mut self, unsent: Unsent, cx: &mut Context<Self>) {
+        self.unsent.push(unsent);
+        // 一起失败的几条，得知的先后不一定是发出的先后
+        self.unsent.sort_by_key(|unsent| unsent.message.sent_at);
+        cx.notify();
+    }
+
+    /// 任务被移除了：发给它而没发出去的消息改放到「新建任务」页，否则再也看不到
+    pub fn forget_session(&mut self, session_id: &SessionId, cx: &mut Context<Self>) {
+        for unsent in &mut self.unsent {
+            unsent.target.take_if(|target| target == session_id);
+        }
+        cx.notify();
+    }
+
+    /// 眼前这个任务（或「新建任务」页）没发出去的消息，连同各自的位置
+    fn unsent_here(&self) -> impl Iterator<Item = (usize, &Unsent)> {
+        let shown = self.shown_session();
+        self.unsent.iter().enumerate().filter(move |(_, unsent)| unsent.target.as_ref() == shown)
+    }
+
+    /// 眼前没发出去的消息的文字和原因
+    #[cfg(test)]
+    pub fn unsent_state(&self) -> Vec<(String, String)> {
+        self.unsent_here()
+            .map(|(_, unsent)| (unsent.message.prompt.clone(), unsent.reason.to_string()))
+            .collect()
+    }
+
+    /// 把没发出去的一条写回输入框，已经在写的内容保留
+    fn put_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.unsent.len() {
+            return;
+        }
+        let Message { prompt, attachments, .. } = self.unsent.remove(ix).message;
+        self.sent_attachments.extend(attachments.iter().map(PathBuf::from));
+        self.attachments.extend(attachments.into_iter().map(PathBuf::from));
+        self.composer.update(cx, |s, cx| {
+            let gap = if s.value().is_empty() { "" } else { "\n" };
+            s.insert(format!("{gap}{prompt}"), window, cx);
+        });
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn render_unsent(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        self.unsent_here()
+            .map(|(ix, unsent)| {
+                let Message { prompt, attachments, .. } = &unsent.message;
+                let mut preview = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !attachments.is_empty() {
+                    // 放在前面，文字太长被截断时也看得到
+                    preview = format!("[{} 张图片] {preview}", attachments.len());
+                }
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_color(cx.theme().danger).child(unsent.reason.clone()))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(preview),
+                            ),
+                    )
+                    .child(
+                        Button::new(("put-back", ix))
+                            .outline()
+                            .xsmall()
+                            .label("放回输入框")
+                            .on_click(cx.listener(move |this, _, window, cx| this.put_back(ix, window, cx))),
+                    )
+                    .child(
+                        Button::new(("drop-unsent", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("不要这条了")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if ix < this.unsent.len() {
+                                    this.unsent.remove(ix);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            })
+            .collect()
+    }
+
     fn take_attachments(&mut self) -> Vec<String> {
         std::mem::take(&mut self.attachments)
             .into_iter()
@@ -1019,7 +1143,9 @@ impl TimelinePane {
     fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.attachments.len() {
             let path = self.attachments.remove(ix);
-            let _ = std::fs::remove_file(path);
+            if !self.sent_attachments.contains(&path) {
+                let _ = std::fs::remove_file(path);
+            }
             cx.notify();
         }
     }
@@ -1242,6 +1368,7 @@ impl TimelinePane {
                     }),
                 ))
             })
+            .children(self.render_unsent(cx))
             .when_some(self.composer_error.clone(), |el, err| {
                 el.child(
                     div()
@@ -1668,6 +1795,82 @@ mod tests {
             assert!(pane.composer_error.is_none());
             assert_eq!(pane.composer.read(cx).value(), "");
         });
+    }
+
+    #[gpui_kit::test]
+    fn an_unsent_message_waits_above_the_composer_of_its_own_task(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| TimelinePane::new(scratch_dir(), window, cx));
+        let pane = window.root(cx).unwrap();
+        let (here, elsewhere) = (session(), session());
+        let show = |cx: &mut TestAppContext, session: Option<&Session>| {
+            pane.update(cx, |pane, cx| {
+                pane.set_session_snapshot(session.cloned(), vec![], vec![], cx)
+            });
+        };
+        let image = scratch_dir().join("shot.png");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, "png").unwrap();
+        let written = Instant::now();
+        // `order` 是第几条发出的
+        let fail = |cx: &mut TestAppContext, order: u64, prompt: &str| {
+            let unsent = Unsent {
+                target: Some(here.id.clone()),
+                message: Message {
+                    prompt: prompt.into(),
+                    attachments: vec![image.to_string_lossy().into_owned()],
+                    sent_at: written + Duration::from_secs(order),
+                },
+                reason: "没有发出去".into(),
+            };
+            pane.update(cx, |pane, cx| pane.return_unsent(unsent, cx));
+        };
+        // 画一帧之后：等着处理的消息、输入框里的文字、图片张数
+        let look = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx)).unwrap();
+            pane.read_with(cx, |pane, cx| {
+                let waiting: Vec<String> = pane.unsent_state().into_iter().map(|(text, _)| text).collect();
+                (waiting, pane.composer.read(cx).value().to_string(), pane.attachments.len())
+            })
+        };
+        let put_back = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    let ix = pane.unsent_here().next().unwrap().0;
+                    pane.put_back(ix, window, cx)
+                })
+            })
+            .unwrap();
+        };
+
+        // 不管输入框空不空都不去动它；按发出的顺序排
+        show(cx, Some(&here));
+        fail(cx, 2, "第二条");
+        fail(cx, 1, "第一条");
+        assert_eq!(look(cx), (vec!["第一条".into(), "第二条".into()], String::new(), 0));
+
+        // 别的任务那里看不到，也就不会误发给它
+        show(cx, Some(&elsewhere));
+        assert_eq!(look(cx), (vec![], String::new(), 0));
+        show(cx, Some(&here));
+
+        // 放回输入框：文字和图片都回来，正在写的内容还在
+        put_back(cx);
+        assert_eq!(look(cx), (vec!["第二条".into()], "第一条".into(), 1));
+        put_back(cx);
+        assert_eq!(look(cx), (vec![], "第一条\n第二条".into(), 2));
+
+        // 那条消息也许已经送到了：从输入框里去掉图片，不能删掉它的文件
+        pane.update(cx, |pane, cx| pane.remove_attachment(0, cx));
+        assert!(image.exists());
+
+        // 任务被移除了：到「新建任务」页去找
+        fail(cx, 3, "第三条");
+        pane.update(cx, |pane, cx| pane.forget_session(&here.id, cx));
+        assert_eq!(look(cx).0, [""; 0]);
+        show(cx, None);
+        assert_eq!(look(cx).0, ["第三条"]);
+        std::fs::remove_dir_all(image.parent().unwrap()).unwrap();
     }
 
     #[gpui_kit::test]

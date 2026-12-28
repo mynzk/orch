@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
-    Project, ProjectId, ProviderId, Session, SessionId, SubmitMode, TurnId, TurnStatus,
+    AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SubmitMode, TurnId, TurnStatus,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -19,13 +20,26 @@ use gpui_kit::*;
 use crate::bridge::{run_on_tokio, spawn_stream_pump, UiBatch};
 use crate::panes::inspector::{InspectorEvent, InspectorPane};
 use crate::panes::sidebar::{SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
-use crate::panes::timeline::{CommandTarget, TimelineEvent, TimelinePane};
+use crate::panes::timeline::{CommandTarget, Message, TimelineEvent, TimelinePane, Unsent};
 use crate::settings::{panel_bg, DesktopSettings, SettingsEvent, SettingsView};
 
 actions!(agent_orch, [FocusComposer, CancelActiveTurn, NewTask, OpenSettings, ToggleContextPanel]);
 
 /// 自绘标题栏（侧边栏顶部与主区域顶部）的统一高度
 pub const HEADER_HEIGHT: Pixels = px(44.);
+
+/// 消息为什么没发出去，接在「消息」两个字后面读
+fn unsent_reason(error: &ClientError) -> String {
+    match error {
+        ClientError::NotConnected => "没有发出去：还没连上后台服务，请稍后重发".into(),
+        // 请求已经发出、只是没等到应答，直接重发可能变成两条
+        ClientError::Disconnected | ClientError::Timeout => {
+            "没有收到确认，但可能已经发出。重发前请先看看对话或任务列表里有没有它".into()
+        }
+        ClientError::Rpc(error) => format!("没有发出去：{}", error.message),
+        other => format!("没有发出去：{other}"),
+    }
+}
 
 pub struct WorkspaceView {
     client: DaemonClient,
@@ -109,14 +123,24 @@ impl WorkspaceView {
                 let client = this.client.clone();
                 let rt = this.tokio_rt.clone();
                 let sid = session_id.clone();
-                let prompt = prompt.clone();
-                let attachments = attachments.clone();
+                let message = Message {
+                    prompt: prompt.clone(),
+                    attachments: attachments.clone(),
+                    sent_at: Instant::now(),
+                };
+                let Message { prompt, attachments, .. } = message.clone();
                 let mode = *mode;
-                cx.spawn(async move |_, _| {
-                    let _ = run_on_tokio(&rt, async move {
+                cx.spawn_in(window, async move |this, cx| {
+                    let target = sid.clone();
+                    let sent = run_on_tokio(&rt, async move {
                         client.submit_turn(sid, prompt, attachments, mode).await
                     })
                     .await;
+                    if let Err(e) = sent {
+                        let _ = this.update_in(cx, |ws, window, cx| {
+                            ws.return_unsent(Some(target), message, unsent_reason(&e), window, cx)
+                        });
+                    }
                 })
                 .detach();
             }
@@ -136,8 +160,12 @@ impl WorkspaceView {
                 reasoning_effort.clone(),
                 access_mode.clone(),
                 *use_worktree,
-                prompt.clone(),
-                attachments.clone(),
+                Message {
+                    prompt: prompt.clone(),
+                    attachments: attachments.clone(),
+                    sent_at: Instant::now(),
+                },
+                window,
                 cx,
             ),
             TimelineEvent::ListCommands(target) => {
@@ -481,16 +509,17 @@ impl WorkspaceView {
         reasoning_effort: String,
         access_mode: String,
         use_worktree: bool,
-        prompt: String,
-        attachments: Vec<String>,
+        message: Message,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
+        let Message { prompt, attachments, .. } = message.clone();
         // 建任务时还没有提问，返回的会话标题为空；这里按同一规则先填上，
         // 免得它晚于 daemon 推来的带标题会话写入缓存时把标题冲掉
         let title = agent_protocol::title_from_prompt(&prompt);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let created = run_on_tokio(&rt, async move {
                 let mut sess = client
                     .create_session(
@@ -502,29 +531,82 @@ impl WorkspaceView {
                         access_mode,
                         use_worktree,
                     )
-                    .await
-                    .ok()?;
-                client
+                    .await?;
+                let sent = client
                     .submit_turn(sess.id.clone(), prompt, attachments, SubmitMode::NormalOrQueue)
-                    .await
-                    .ok()?;
-                if sess.title.is_empty() {
+                    .await;
+                if sess.title.is_empty() && sent.is_ok() {
                     sess.title = title;
                 }
-                Some(sess)
+                Ok((sess, sent))
             })
             .await;
 
-            if let Some(sess) = created {
-                let _ = this.update(cx, |ws, cx| {
-                    ws.sessions_cache.insert(sess.id.clone(), sess.clone());
-                    ws.sidebar
-                        .update(cx, |sb, cx| sb.upsert_session(sess.clone(), cx));
-                    ws.select_session(sess.id, cx);
-                });
-            }
+            let _ = this.update_in(cx, |ws, window, cx| match created {
+                Ok((sess, sent)) => {
+                    let failed = sent.err().map(|e| (message, e));
+                    ws.open_new_task(sess, failed, window, cx)
+                }
+                Err(e) => {
+                    let reason = match e {
+                        // 没收到应答的是「新建任务」，消息本身还没有发
+                        ClientError::Disconnected | ClientError::Timeout => {
+                            "没有发出去：后台服务没有回应。任务可能已经建好，但还是空的".into()
+                        }
+                        e => unsent_reason(&e),
+                    };
+                    ws.return_unsent(None, message, reason, window, cx)
+                }
+            });
         })
         .detach();
+    }
+
+    /// 任务建好了，打开它。第一条消息没跟上时，留在这个任务里重发
+    fn open_new_task(
+        &mut self,
+        sess: Session,
+        failed: Option<(Message, ClientError)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = sess.id.clone();
+        self.sessions_cache.insert(sid.clone(), sess.clone());
+        self.sidebar.update(cx, |sb, cx| sb.upsert_session(sess.clone(), cx));
+        self.select_session(sid.clone(), cx);
+        if let Some((message, e)) = failed {
+            // 多半是连接断了，这时对话也加载不出来，不能等它。反正是空的，直接显示
+            self.timeline
+                .update(cx, |tl, cx| tl.set_session_snapshot(Some(sess.clone()), vec![], vec![], cx));
+            self.inspector
+                .update(cx, |ins, cx| ins.set_snapshot(Some(sess), vec![], cx));
+            self.return_unsent(Some(sid), message, unsent_reason(&e), window, cx);
+        }
+    }
+
+    /// 消息没发出去：连同原因留在输入框上方。用户这时在看别的地方，就再弹一条提示
+    fn return_unsent(
+        &mut self,
+        target: Option<SessionId>,
+        message: Message,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 等结果的时候任务可能已经被移除了
+        let target = target.filter(|sid| self.sessions_cache.contains_key(sid));
+        if self.settings_open || self.timeline.read(cx).shown_session() != target.as_ref() {
+            let place = match target.as_ref().and_then(|sid| self.sessions_cache.get(sid)) {
+                Some(sess) => format!("「{}」", crate::panes::sidebar::display_title(&sess.title)),
+                None => "「新建任务」页".into(),
+            };
+            window.push_notification(
+                Notification::error(format!("消息{reason}。内容留在{place}的输入框上方。")),
+                cx,
+            );
+        }
+        self.timeline
+            .update(cx, |tl, cx| tl.return_unsent(Unsent { target, message, reason: reason.into() }, cx));
     }
 
     fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
@@ -795,6 +877,8 @@ impl WorkspaceView {
         self.sessions_cache.remove(session_id);
         self.sidebar
             .update(cx, |sb, cx| sb.remove_session(session_id, cx));
+        self.timeline
+            .update(cx, |tl, cx| tl.forget_session(session_id, cx));
         if self.active_session_id.as_ref() == Some(session_id) {
             let next = self
                 .sessions_cache
@@ -813,10 +897,14 @@ impl WorkspaceView {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let deleted =
-                run_on_tokio(&rt, async move { client.delete_project(project_id).await }).await;
+            let pid = project_id.clone();
+            let deleted = run_on_tokio(&rt, async move { client.delete_project(pid).await }).await;
             let _ = this.update_in(cx, |ws, window, cx| match deleted {
                 Ok(backup_refs) => {
+                    let removed = ws.sessions_cache.values().filter(|s| s.project_id == project_id);
+                    ws.timeline.update(cx, |tl, cx| {
+                        removed.for_each(|sess| tl.forget_session(&sess.id, cx));
+                    });
                     notify_worktree_backups(&backup_refs, window, cx);
                     ws.load_initial_data(cx)
                 }
@@ -852,7 +940,8 @@ impl WorkspaceView {
                 .confirm()
                 .title("回退到这一轮之前")
                 .description(
-                    "这一轮和之后的对话会被删除，工作目录里的文件会恢复成这一轮开始前的样子。\
+                    "这一轮和之后的对话会被删除，Agent 也不再记得，\
+                     工作目录里的文件会恢复成这一轮开始前的样子。\
                      在那之后的所有改动都会丢掉，包括不是这个任务做的改动。\n\n\
                      回退前会先把现在的文件存成一份 Git 快照，回退错了可以找回。",
                 )
@@ -877,7 +966,6 @@ impl WorkspaceView {
     ) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
-        let sess_meta = self.sessions_cache.get(&session_id).cloned();
         let sid = session_id.clone();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -895,10 +983,27 @@ impl WorkspaceView {
                             cx,
                         );
                     }
+                    let mismatch = match rewound.agent_memory {
+                        AgentMemory::StillRemembers => Some(
+                            "读不了 Agent 自己的会话记录，它仍然记得回退掉的对话。\
+                             想让它从头考虑，请新建一个任务。",
+                        ),
+                        // 前面没有剩下对话，也就没有该记得而不记得的
+                        AgentMemory::Forgotten if !rewound.turns.is_empty() => Some(
+                            "找不到 Agent 自己的会话记录，它不记得剩下的这些对话了。\
+                             接着聊时，请把需要的背景再说一遍。",
+                        ),
+                        _ => None,
+                    };
+                    if let Some(message) = mismatch {
+                        window.push_notification(Notification::warning(message), cx);
+                    }
                     // 回退期间切到了别的任务，就不用刷新眼前的界面了
                     if ws.active_session_id.as_ref() != Some(&sid) {
                         return;
                     }
+                    // 现在再取：回退会让 Agent 换一个会话，这时缓存里可能已经是新的了
+                    let sess_meta = ws.sessions_cache.get(&sid).cloned();
                     ws.timeline.update(cx, |tl, cx| {
                         tl.set_session_snapshot(
                             sess_meta.clone(),
@@ -1177,5 +1282,135 @@ impl Render for WorkspaceView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use agent_client::ClientConfig;
+    use gpui_kit::component::Root;
+
+    use super::*;
+    // `super::*` 会带入 gpui 的同名 `test` 宏并遮蔽内建的 #[test]，这里显式取回内建版本
+    use core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn a_message_that_cannot_be_sent_comes_back_with_the_reason(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        // 占一个端口再放掉：没有 daemon 在那里
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let client = {
+            let _guard = rt.enter();
+            DaemonClient::start(ClientConfig {
+                ws_url: format!("ws://127.0.0.1:{port}"),
+                auto_spawn_daemon: false,
+                ..Default::default()
+            })
+        };
+        let mut workspace = None;
+        let window = cx.add_window(|window, cx| {
+            let dir = std::env::temp_dir();
+            let view = cx.new(|cx| WorkspaceView::new(client, rt.clone(), dir, window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        // 输入框上方没发出去的消息（文字和原因），以及弹出了几条通知
+        type Seen = (Vec<(String, String)>, usize);
+        // 画一帧，看看有什么
+        let look = |cx: &mut TestAppContext| -> Seen {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                timeline.update(cx, |_, cx| cx.notify());
+                window.draw(cx).clear(cx);
+                (timeline.read(cx).unsent_state(), window.notifications(cx).len())
+            })
+            .unwrap()
+        };
+        let wait = |cx: &mut TestAppContext, done: &dyn Fn(&Seen) -> bool| {
+            let started = Instant::now();
+            loop {
+                let seen = look(cx);
+                if done(&seen) {
+                    return seen;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "nothing happened: {seen:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 新建任务页：就在眼前，说明原因，不用再弹通知
+        let start = TimelineEvent::StartTask {
+            project_id: ProjectId::new(),
+            provider_id: ProviderId::ClaudeCode,
+            model: "opus".into(),
+            reasoning_effort: String::new(),
+            access_mode: "manual".into(),
+            use_worktree: true,
+            prompt: "写了很久的任务".into(),
+            attachments: vec![],
+        };
+        timeline.update(cx, |_, cx| cx.emit(start));
+        let (unsent, notices) = wait(cx, &|(unsent, _)| !unsent.is_empty());
+        assert_eq!((unsent[0].0.as_str(), notices), ("写了很久的任务", 0));
+        assert!(unsent[0].1.starts_with("没有发出去：还没连上后台服务"), "{unsent:?}");
+
+        // 任务建好了，第一条消息却没跟上，而且连接断了、对话也加载不出来：
+        // 照样打开这个任务，消息就在眼前
+        let sess = Session {
+            id: SessionId::new(),
+            project_id: ProjectId::new(),
+            title: "新任务".into(),
+            provider_id: ProviderId::ClaudeCode,
+            model: "opus".into(),
+            reasoning_effort: String::new(),
+            access_mode: "manual".into(),
+            worktree_path: None,
+            provider_session_id: None,
+            status: agent_protocol::SessionStatus::Idle,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            context_usage: None,
+        };
+        let message = Message { prompt: "第一条".into(), attachments: vec![], sent_at: Instant::now() };
+        cx.update_window(window.into(), |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_new_task(sess.clone(), Some((message, ClientError::Disconnected)), window, cx)
+            })
+        })
+        .unwrap();
+        let (unsent, notices) = look(cx);
+        assert_eq!(timeline.read_with(cx, |tl, _| tl.shown_session().cloned()), Some(sess.id.clone()));
+        assert_eq!((unsent[0].0.as_str(), unsent.len(), notices), ("第一条", 1, 0));
+
+        // 发给别的任务的：不出现在眼前这个任务里，弹一条通知说明去哪里找
+        let submit = TimelineEvent::SubmitTurn {
+            session_id: SessionId::new(),
+            prompt: "给已经移除的任务".into(),
+            attachments: vec![],
+            mode: SubmitMode::NormalOrQueue,
+        };
+        timeline.update(cx, |_, cx| cx.emit(submit));
+        let (unsent, notices) = wait(cx, &|(_, notices)| *notices > 0);
+        assert_eq!((unsent.len(), notices), (1, 1));
+        // 那个任务已经不在了，消息留在「新建任务」页，按写的先后排
+        workspace.update(cx, |ws, cx| ws.enter_draft(None, cx));
+        let prompts: Vec<String> = look(cx).0.into_iter().map(|(text, _)| text).collect();
+        assert_eq!(prompts, ["写了很久的任务", "给已经移除的任务"]);
+    }
+
+    #[test]
+    fn the_reason_tells_a_lost_message_from_one_that_may_have_arrived() {
+        let refused = ClientError::Rpc(agent_protocol::RpcError::internal("不是 Git 仓库"));
+        assert_eq!(unsent_reason(&refused), "没有发出去：不是 Git 仓库");
+        assert!(unsent_reason(&ClientError::NotConnected).starts_with("没有发出去"));
+        for unclear in [ClientError::Disconnected, ClientError::Timeout] {
+            assert!(unsent_reason(&unclear).contains("可能已经发出"));
+        }
     }
 }

@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
+use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
     AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
@@ -435,6 +436,13 @@ impl AgentAdapter for CodexAdapter {
             }
         }
         Ok(())
+    }
+
+    fn session_log(&self, provider_session_id: &str) -> Option<SessionLog> {
+        Some(SessionLog {
+            path: find_rollout(&codex_home()?.join("sessions"), provider_session_id)?,
+            id_keys: &["session_id", "id"],
+        })
     }
 }
 

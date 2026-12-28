@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, RpcMethod, RpcResponseData, Session, SessionId, SubmitMode, TimelineItem, Turn,
     TurnId,
 };
@@ -19,6 +19,7 @@ pub struct Rewound {
     pub items: Vec<TimelineItem>,
     /// 回退前的文件被存成了这个 Git 引用；项目不是 Git 仓库或 daemon 是旧版本时没有
     pub backup_ref: Option<String>,
+    pub agent_memory: AgentMemory,
 }
 
 #[derive(Clone)]
@@ -293,10 +294,12 @@ impl DaemonClient {
                 turns,
                 items,
                 backup_ref,
+                agent_memory,
             } => Ok(Rewound {
                 turns,
                 items,
                 backup_ref,
+                agent_memory,
             }),
             _ => Err(ClientError::UnexpectedResponse),
         }

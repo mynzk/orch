@@ -145,7 +145,7 @@ impl ActorRuntime {
                     match cmd {
                         Some(ActorCommand::Rpc { resp_tx, .. }) => {
                             // 重连窗口期快速失败，不卡住调用方
-                            let _ = resp_tx.send(Err(ClientError::Disconnected));
+                            let _ = resp_tx.send(Err(ClientError::NotConnected));
                         }
                         Some(ActorCommand::Shutdown) | None => {
                             self.publish_state(ConnectionState::Disconnected {

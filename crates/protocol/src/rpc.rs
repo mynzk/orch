@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::EventEnvelope;
 use crate::models::{
-    ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, Session, SessionId, TimelineItem, Turn, TurnId,
 };
 
@@ -166,6 +166,9 @@ pub enum RpcResponseData {
         /// 仅回退时有：回退前的工作区被存成了这个 Git 引用，回退错了可以从它找回
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup_ref: Option<String>,
+        /// 仅回退时有意义
+        #[serde(default)]
+        agent_memory: AgentMemory,
     },
     SessionDiff {
         files: Vec<DiffFile>,

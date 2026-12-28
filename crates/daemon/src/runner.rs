@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, ServerEvent, SessionId,
-    SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
+    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, ServerEvent, Session,
+    SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
 };
 use anyhow::{bail, Result};
 use tokio::sync::{oneshot, watch, Mutex};
@@ -12,9 +12,10 @@ use tracing::warn;
 
 use crate::adapters::claude::ClaudeCodeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::session_log::Kept;
 use crate::adapters::{AdapterContext, AgentAdapter, TurnEmitter};
 use crate::bus::EventBus;
-use crate::db::{now_ms, Database};
+use crate::db::{now_ms, Database, TurnStart};
 use crate::git;
 
 struct ActiveTurnHandle {
@@ -149,6 +150,45 @@ impl TurnRunner {
             emitter.fill_open_text(&mut items).await;
         }
         Ok((turns, items))
+    }
+
+    /// 让 Agent 忘掉 `start` 之后的对话；`None` 表示要去掉的轮次都没轮到执行。
+    /// 返回之后该从哪个会话继续，以及它记得的和剩下的对话是否一致
+    pub async fn forget_from(
+        &self,
+        session: &Session,
+        start: Option<&TurnStart>,
+    ) -> Result<(Option<String>, AgentMemory)> {
+        let current = session.provider_session_id.clone();
+        let Some(start) = start.cloned() else {
+            return Ok((current, AgentMemory::InSync));
+        };
+        // 旧版可能没记下当时的会话。之前回退过的话，现在的会话是从当时那个另存出来的，开头一样，
+        // 当时那个被 CLI 清理掉了也能用它
+        let recorded = start.provider_session_id;
+        let candidates: Vec<String> = recorded.iter().chain(&current).cloned().collect();
+        if candidates.is_empty() {
+            return Ok((None, AgentMemory::InSync));
+        }
+        let adapter = self.adapters.get(&session.provider_id).cloned();
+        let kept = tokio::task::spawn_blocking(move || {
+            candidates.into_iter().find_map(|id| {
+                let log = adapter.as_ref()?.session_log(&id)?;
+                Some((log.keep_before(&id, start.at_ms), id))
+            })
+        })
+        .await?;
+        Ok(match kept {
+            Some((Ok(Kept::Same), id)) => (Some(id), AgentMemory::InSync),
+            Some((Ok(Kept::Nothing), _)) => (None, AgentMemory::InSync),
+            Some((Ok(Kept::Copy(copy)), _)) => (Some(copy), AgentMemory::InSync),
+            Some((Err(e), id)) => {
+                warn!("agent session {id} could not be rewound: {e:#}");
+                (current, AgentMemory::StillRemembers)
+            }
+            // 没有记录的会话，CLI 也接着用不了
+            None => (None, AgentMemory::Forgotten),
+        })
     }
 
     pub async fn is_session_busy(&self, session_id: &SessionId) -> bool {
@@ -289,12 +329,10 @@ impl TurnRunner {
 
         // 1. Pre-turn Git Checkpoint
         let checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
-        if let Some(cp_ref) = checkpoint.clone() {
-            let _ = self
-                .db
-                .update_turn_checkpoint(turn_id.clone(), cp_ref)
-                .await;
-        }
+        let _ = self
+            .db
+            .update_turn_start(turn_id.clone(), checkpoint.clone(), session.provider_session_id.clone())
+            .await;
 
         // 2. 标记 Session & Turn 为 Running
         if let Ok(Some(running_sess)) = self
@@ -407,10 +445,20 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::adapters::session_log::SessionLog;
     use crate::handler::{dispatch, AppState};
 
-    /// 不调用任何模型：按指令的字面意思改工作目录里的文件
-    struct FakeAgent;
+    /// 不调用任何模型：按指令的字面意思改工作目录里的文件。
+    /// 和真的 CLI 一样，把听到的话记在自己的会话记录里，续聊时从那里想起来
+    struct FakeAgent {
+        logs: PathBuf,
+    }
+
+    impl FakeAgent {
+        fn log(&self, id: &str) -> PathBuf {
+            self.logs.join(format!("{id}.jsonl"))
+        }
+    }
 
     #[async_trait]
     impl AgentAdapter for FakeAgent {
@@ -432,6 +480,23 @@ mod tests {
             emitter: TurnEmitter,
             mut cancel: watch::Receiver<bool>,
         ) -> Result<()> {
+            let id = ctx.provider_session_id.clone().unwrap_or_else(|| ItemId::new().0);
+            let mut log = std::fs::read_to_string(self.log(&id)).unwrap_or_default();
+            let heard: Vec<String> = log
+                .lines()
+                .map(|line| {
+                    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(line["sessionId"], *id);
+                    line["heard"].as_str().unwrap().to_string()
+                })
+                .collect();
+            let timestamp = jiff::Timestamp::now().to_string();
+            let line = serde_json::json!({ "timestamp": timestamp, "sessionId": id, "heard": ctx.prompt });
+            log.push_str(&format!("{line}\n"));
+            std::fs::create_dir_all(&self.logs)?;
+            std::fs::write(self.log(&id), log)?;
+            emitter.set_provider_session_id(id).await?;
+
             let thinking = emitter.start_thinking(String::new(), true).await?;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             emitter
@@ -441,6 +506,9 @@ mod tests {
                 match line.split_once('=') {
                     Some((file, text)) => std::fs::write(ctx.workdir.join(file), format!("{text}\n"))?,
                     None if line == "失败" => bail!("boom"),
+                    None if line == "记得什么" => {
+                        emitter.start_assistant_text(heard.join("、"), false).await?;
+                    }
                     None if line == "说到一半" => {
                         let text = emitter.start_assistant_text(String::new(), true).await?;
                         let field = agent_protocol::DeltaField::AssistantText;
@@ -453,6 +521,11 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn session_log(&self, id: &str) -> Option<SessionLog> {
+            let path = self.log(id);
+            path.exists().then_some(SessionLog { path, id_keys: &["sessionId"] })
         }
     }
 
@@ -468,7 +541,7 @@ mod tests {
         let db = Database::open(&base.join("state.db")).unwrap();
         let bus = EventBus::new(db.clone());
         let mut adapters: HashMap<ProviderId, Arc<dyn AgentAdapter>> = HashMap::new();
-        adapters.insert(ProviderId::ClaudeCode, Arc::new(FakeAgent));
+        adapters.insert(ProviderId::ClaudeCode, Arc::new(FakeAgent { logs: base.join("agent") }));
         let runner = TurnRunner {
             adapters: Arc::new(adapters),
             ..TurnRunner::new(db.clone(), bus.clone())
@@ -512,6 +585,8 @@ mod tests {
             attachments: vec![],
             mode: SubmitMode::NormalOrQueue,
         };
+        // 轮次的先后按提交的毫秒数认，连着提交的几条不能落在同一毫秒里
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let RpcResponseData::TurnAccepted { turn } = call(state, submit).await else { panic!() };
         turn
     }
@@ -659,6 +734,160 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Cancelled);
         assert_eq!(texts(&items, &turn), (vec!["说到一半".into()], false));
 
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn after_a_rewind_the_agent_only_remembers_what_is_left() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        // 前两条是连着发的：第二条提交时，第一条还没建好 Agent 的会话
+        let first = submit(&state, &session, "一").await;
+        let second = submit(&state, &session, "二").await;
+        assert_eq!(second.provider_session_id, None);
+        wait_until_idle(&state, &session).await;
+        submit(&state, &session, "三").await;
+        wait_until_idle(&state, &session).await;
+
+        let agent_session = || async {
+            state.db.get_session(session.id.clone()).await.unwrap().unwrap().provider_session_id
+        };
+        let rewind = |turn: &Turn| {
+            let method = RpcMethod::RewindToTurn {
+                session_id: session.id.clone(),
+                turn_id: turn.id.clone(),
+            };
+            async {
+                let RpcResponseData::Timeline { turns, agent_memory, .. } = call(&state, method).await
+                else {
+                    panic!()
+                };
+                (turns.len(), agent_memory)
+            }
+        };
+        let recall = || async {
+            let turn = submit(&state, &session, "记得什么").await;
+            wait_until_idle(&state, &session).await;
+            let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            (turn.clone(), texts(&items, &turn).0.concat())
+        };
+
+        // 回到第二条之前：只记得第一条。换了一个会话，原来那个还完整地留着
+        let original = agent_session().await.unwrap();
+        assert_eq!(rewind(&second).await, (1, AgentMemory::InSync));
+        let copy = agent_session().await.unwrap();
+        assert_ne!(copy, original);
+        assert_eq!(recall().await.1, "一");
+        let log = |id: &str| std::fs::read_to_string(base.join(format!("agent/{id}.jsonl"))).unwrap();
+        assert_eq!(log(&original).lines().count(), 3);
+
+        // 在新会话里接着聊，再回退一次也一样
+        let (asked_again, heard) = recall().await;
+        assert_eq!(heard, "一、记得什么");
+        assert_eq!(rewind(&asked_again).await, (2, AgentMemory::InSync));
+        let (third, heard) = recall().await;
+        assert_eq!(heard, "一、记得什么");
+
+        // 会话记录读不了：没法让它忘掉，如实说，会话保持原样
+        let log_path = |id: &str| base.join(format!("agent/{id}.jsonl"));
+        let current = agent_session().await.unwrap();
+        let content = log(&current);
+        std::fs::remove_file(log_path(&current)).unwrap();
+        std::fs::create_dir(log_path(&current)).unwrap();
+        assert_eq!(rewind(&third).await, (2, AgentMemory::StillRemembers));
+        assert_eq!(agent_session().await.as_ref(), Some(&current));
+        std::fs::remove_dir(log_path(&current)).unwrap();
+        std::fs::write(log_path(&current), content).unwrap();
+
+        // 第二条之后的一轮记的是 `copy`，它被 CLI 清理掉了，但现在的会话是从它另存的，开头一样
+        let turns = state.db.get_session_timeline(session.id.clone()).await.unwrap().0;
+        assert_eq!(state.db.first_start_from(&turns[1]).await.unwrap().unwrap().provider_session_id, Some(copy.clone()));
+        std::fs::remove_file(log_path(&copy)).unwrap();
+        assert_eq!(rewind(&turns[1]).await, (1, AgentMemory::InSync));
+        assert_eq!(recall().await.1, "一");
+
+        // 一份记录都不剩：CLI 接着用不了那个会话，从新的开始，剩下的它也不记得了
+        let (last, _) = recall().await;
+        std::fs::remove_dir_all(base.join("agent")).unwrap();
+        assert_eq!(rewind(&last).await, (2, AgentMemory::Forgotten));
+        assert_eq!(agent_session().await, None);
+        assert_eq!(recall().await.1, "");
+
+        // 回到最开头：没有要记得的，从新会话开始
+        assert_eq!(rewind(&first).await, (0, AgentMemory::InSync));
+        assert_eq!(agent_session().await, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_to_a_message_that_never_ran_keeps_the_whole_turn_before_it() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status();
+        assert!(init.unwrap().success());
+        let state = start_daemon(&base);
+        let session = new_session(&state, &repo).await;
+        let agent_session = || async {
+            state.db.get_session(session.id.clone()).await.unwrap().unwrap().provider_session_id
+        };
+        let rewind = |turn: &Turn| {
+            let method = RpcMethod::RewindToTurn {
+                session_id: session.id.clone(),
+                turn_id: turn.id.clone(),
+            };
+            async { call(&state, method).await }
+        };
+        // 第一条做到一半时排进第二条，没轮到它就取消了，然后第一条也停下。返回第二条
+        let run_one_skip_one = || async {
+            let running = submit(&state, &session, "说到一半").await;
+            let skipped = submit(&state, &session, "没轮到").await;
+            loop {
+                let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+                if !texts(&items, &running).0.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            for turn in [&skipped, &running] {
+                let method = RpcMethod::CancelTurn {
+                    session_id: session.id.clone(),
+                    turn_id: turn.id.clone(),
+                };
+                call(&state, method).await;
+            }
+            wait_until_idle(&state, &session).await;
+            skipped
+        };
+
+        let skipped = run_one_skip_one().await;
+        // CLI 比 daemon 晚一步才写完第一条的结尾
+        let id = agent_session().await.unwrap();
+        let log = base.join(format!("agent/{id}.jsonl"));
+        let ending = serde_json::json!({
+            "timestamp": jiff::Timestamp::now().to_string(), "sessionId": id, "heard": "第一条的结尾",
+        });
+        let whole = std::fs::read_to_string(&log).unwrap() + &format!("{ending}\n");
+        std::fs::write(&log, &whole).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        // 后面又做了一条：从真正执行过的那条开始忘，第一条的结尾还在；它改的文件也一起恢复
+        submit(&state, &session, "third.txt=3").await;
+        wait_until_idle(&state, &session).await;
+        assert!(repo.join("third.txt").exists());
+        let RpcResponseData::Timeline { backup_ref, .. } = rewind(&skipped).await else { panic!() };
+        assert!(backup_ref.is_some() && !repo.join("third.txt").exists());
+        let copy = agent_session().await.unwrap();
+        assert_ne!(copy, id);
+        let kept = std::fs::read_to_string(base.join(format!("agent/{copy}.jsonl"))).unwrap();
+        assert_eq!(kept.replace(&copy, &id), whole);
+
+        // 去掉的都没执行过：没有要忘的，会话不变
+        let skipped = run_one_skip_one().await;
+        rewind(&skipped).await;
+        assert_eq!(agent_session().await, Some(copy));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

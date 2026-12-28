@@ -86,6 +86,10 @@ pub enum ClientNotification {
 
 #[derive(Debug, Error)]
 pub enum ClientError {
+    /// 当时没有连着，请求没有发出去
+    #[error("not connected to the daemon")]
+    NotConnected,
+    /// 发出之后、收到应答之前断开了，daemon 可能已经处理了这个请求
     #[error("daemon disconnected")]
     Disconnected,
     #[error("client shutdown")]

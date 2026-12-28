@@ -314,6 +314,18 @@ pub enum DiffScope {
     Turn(TurnId),
 }
 
+/// 回退之后，Agent 记得的对话和界面上剩下的是否一致
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMemory {
+    #[default]
+    InSync,
+    /// 没能让它忘掉，回退掉的对话它仍然记得
+    StillRemembers,
+    /// 它的会话已经不在了，之后从新会话开始，剩下的对话它也不记得
+    Forgotten,
+}
+
 /// 取改动时，项目目录不是 Git 仓库的摘要
 pub const DIFF_NOT_A_REPO: &str = "not a git repository";
 /// 取「上一轮改动」时，任务还没有可对比的检查点的摘要

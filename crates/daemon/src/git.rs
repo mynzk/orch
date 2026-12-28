@@ -1,23 +1,42 @@
+use std::cell::LazyCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use agent_protocol::{
     DiffFile, DiffLine, DiffLineKind, FileChange, TurnChanges, DIFF_NOT_A_REPO, MAX_TURN_FILES,
 };
 use anyhow::{bail, Context, Result};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use uuid::Uuid;
 
 async fn run_git(workdir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
+    run_git_with_input(workdir, args, extra_env, "").await
+}
+
+async fn run_git_with_input(
+    workdir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    input: &str,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     // 中文等非 ASCII 的文件名原样输出，不转成 \346\226\207 这样的转义
     cmd.arg("-C").arg(workdir).args(["-c", "core.quotepath=false"]).args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn git {:?}", args))?;
+    cmd.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let spawn_error = || format!("failed to spawn git {args:?}");
+    let mut child = cmd.spawn().with_context(spawn_error)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // git 提前退出时写不进去，真正的原因在它的 stderr 里
+        let _ = stdin.write_all(input.as_bytes()).await;
+    }
+    let out = child.wait_with_output().await.with_context(spawn_error)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("git {:?} failed: {}", args, stderr.trim());
@@ -38,7 +57,7 @@ pub async fn create_worktree(
     session_id: &str,
 ) -> Result<PathBuf> {
     if !is_git_repo(repo_root).await {
-        bail!("project root {} is not a git repository", repo_root.display());
+        bail!("{} 不是 Git 仓库", repo_root.display());
     }
 
     let worktrees_dir = data_dir.join("worktrees");
@@ -79,6 +98,18 @@ impl TempIndex {
         }
     }
 
+    /// 再复制一份，两份之后各改各的
+    async fn duplicate(&self) -> Result<Self> {
+        let copy = Self {
+            path: format!("{}-2", self.path),
+        };
+        match tokio::fs::copy(&self.path, &copy.path).await {
+            // 新仓库里什么都没有时，连索引文件都还没有
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(copy),
+        }
+    }
+
     fn env(&self) -> [(&str, &str); 1] {
         [("GIT_INDEX_FILE", self.path.as_str())]
     }
@@ -99,9 +130,35 @@ async fn snapshot_worktree(
     ref_name: &str,
     message: &str,
 ) -> Result<()> {
-    let env = index.env();
-    run_git(workdir, &["add", "-A"], &env).await?;
-    let tree_oid = run_git(workdir, &["write-tree"], &env).await?;
+    stage_everything(workdir, index).await?;
+    commit_index(workdir, index, ref_name, message).await
+}
+
+/// 让 `index` 等于工作区当前的全部文件，不含被忽略的
+async fn stage_everything(workdir: &Path, index: &TempIndex) -> Result<()> {
+    // 标了 assume-unchanged 的文件改过也会被 add 跳过，恢复时却照样会被覆盖，所以先去掉这个标记
+    let entries = run_git(workdir, &["ls-files", "-v", "-z"], &index.env()).await?;
+    let flagged: Vec<&str> = entries
+        .split('\0')
+        .filter(|entry| entry.starts_with(|tag: char| tag.is_ascii_lowercase()))
+        .filter_map(|entry| entry.get(2..))
+        .collect();
+    if !flagged.is_empty() {
+        let args = ["update-index", "-z", "--no-assume-unchanged", "--stdin"];
+        run_git_with_input(workdir, &args, &index.env(), &flagged.join("\0")).await?;
+    }
+    run_git(workdir, &["add", "-A"], &index.env()).await?;
+    Ok(())
+}
+
+/// 把 `index` 里的内容存成一个提交，挂在 `ref_name` 下
+async fn commit_index(
+    workdir: &Path,
+    index: &TempIndex,
+    ref_name: &str,
+    message: &str,
+) -> Result<()> {
+    let tree_oid = run_git(workdir, &["write-tree"], &index.env()).await?;
 
     let head_oid = run_git(workdir, &["rev-parse", "--verify", "HEAD"], &[])
         .await
@@ -188,7 +245,8 @@ pub const BACKUP_REF_PREFIX: &str = "refs/agent-orch/backups/";
 /// 把工作区恢复成检查点时的样子，返回回退前那份工作区的备份引用。
 ///
 /// 回退会丢掉检查点之后的所有改动（不管是谁改的），所以先把当前文件存成一个快照；
-/// 备份存不下来就不回退。用户自己的暂存区不动，只改工作区里和检查点不一样的文件。
+/// 备份存不下来就不回退。覆盖或删掉的每一个文件都在备份里，不在备份里的一律不碰。
+/// 用户自己的暂存区不动，只改工作区里和检查点不一样的文件。
 pub async fn restore_checkpoint(workdir: &Path, checkpoint_ref: &str) -> Result<String> {
     if !is_git_repo(workdir).await {
         bail!("workdir {} is not a git repository", workdir.display());
@@ -197,23 +255,282 @@ pub async fn restore_checkpoint(workdir: &Path, checkpoint_ref: &str) -> Result<
 
     let index = TempIndex::new(workdir).await;
     let backup_ref = format!("{BACKUP_REF_PREFIX}{}", unix_millis());
-    snapshot_worktree(
-        workdir,
-        &index,
-        &backup_ref,
-        &format!("agent-orch backup before rewinding to {checkpoint_ref}"),
-    )
+    let (target, backed_up) = async {
+        stage_everything(workdir, &index).await?;
+        // 从等于当前工作区的索引换成检查点，这样只有内容不同的文件会被重写
+        let target = index.duplicate().await?;
+        run_git(workdir, &["read-tree", "--reset", checkpoint_ref], &target.env()).await?;
+        stage_ignored_files_in_the_way(workdir, &index, &target).await?;
+        let message = format!("agent-orch backup before rewinding to {checkpoint_ref}");
+        commit_index(workdir, &index, &backup_ref, &message).await?;
+        Ok::<_, anyhow::Error>((target, list_index(workdir, &index).await?))
+    }
     .await
     .context("could not back up the current files before rewinding")?;
 
-    // 临时索引此刻等于当前工作区，换成检查点后只有内容不同的文件会被重写。
-    // 先写回检查点里的文件（包括当时的 .gitignore），再清掉检查点里没有的：
-    // 这样被忽略的文件（构建产物、.env 之类）即使 .gitignore 后来被改过也不会被删。
-    let env = index.env();
-    run_git(workdir, &["read-tree", "--reset", checkpoint_ref], &env).await?;
-    run_git(workdir, &["checkout-index", "--all", "--force"], &env).await?;
-    run_git(workdir, &["clean", "-fd"], &env).await?;
+    replace_worktree(workdir, checkpoint_ref, &target, &backed_up)
+        .await
+        .with_context(|| format!("回退前的文件已存成快照 {backup_ref}"))?;
     Ok(backup_ref)
+}
+
+/// 把工作区换成 `target`（检查点的索引）里的文件。多出来的只删掉 `backed_up` 里有的
+async fn replace_worktree(
+    workdir: &Path,
+    checkpoint_ref: &str,
+    target: &TempIndex,
+    backed_up: &PathSet,
+) -> Result<()> {
+    // 先写回检查点里的文件（包括当时的 .gitignore），再清掉检查点里没有的：
+    // 按当时的规则被忽略的文件（构建产物之类）即使 .gitignore 后来被删了也不会被清掉。
+    let env = target.env();
+    // 换行符等按检查点里的 .gitattributes 处理，不受后来改动的影响（旧版 Git 不认识这个变量，没有影响）
+    let checkout_env = [env[0], ("GIT_ATTR_SOURCE", checkpoint_ref)];
+    run_git(workdir, &["checkout-index", "--all", "--force"], &checkout_env).await?;
+    // 不用 git clean：它会连后来才加进 .gitignore 的文件（.env、本地数据）一起删，而那些不在备份里
+    let others = run_git(
+        workdir,
+        &["ls-files", "--others", "--exclude-standard", "-t", "-z"],
+        &env,
+    )
+    .await?;
+    let extra: Vec<String> = others
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("? "))
+        .filter(|path| backed_up.contains(path))
+        .map(str::to_string)
+        .collect();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let restored = list_index(workdir, target).await?;
+    let dir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        // 磁盘上的写法和检查点里的不一样时，同一个文件会被当成多出来的
+        let restored = file_ids(&dir, &restored);
+        let extra: Vec<String> = extra
+            .into_iter()
+            .filter(|path| !file_id(&dir.join(path)).is_some_and(|id| restored.contains(&id)))
+            .collect();
+        remove_files(&dir, &extra)
+    })
+    .await?
+}
+
+/// 文件的身份。大小写或 Unicode 写法不同的两个路径可能是同一个文件，要靠它认出来
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = path.symlink_metadata().ok()?;
+    (!meta.is_dir()).then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn file_ids(workdir: &Path, paths: &PathSet) -> HashSet<(u64, u64)> {
+    paths.paths.iter().filter_map(|path| file_id(&workdir.join(path))).collect()
+}
+
+/// 一批路径，相对于工作目录。文件系统不分大小写时，只差大小写的算同一个：
+/// Git 记的写法和磁盘上的写法可能不一样
+struct PathSet {
+    ignore_case: bool,
+    paths: HashSet<String>,
+}
+
+impl PathSet {
+    fn new(ignore_case: bool) -> Self {
+        Self { ignore_case, paths: HashSet::new() }
+    }
+
+    fn key(&self, path: &str) -> String {
+        if self.ignore_case {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_string()
+        }
+    }
+
+    fn insert(&mut self, path: &str) {
+        self.paths.insert(self.key(path));
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.paths.contains(&self.key(path))
+    }
+
+    /// 再加上它们的各级上级目录
+    fn with_parents(&self) -> Self {
+        let paths = self.paths.iter().flat_map(|path| with_parents(path)).map(str::to_string);
+        Self { ignore_case: self.ignore_case, paths: paths.collect() }
+    }
+}
+
+/// 路径本身，然后是它的各级上级目录
+fn with_parents(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |path| path.rsplit_once('/').map(|(dir, _)| dir))
+}
+
+/// 索引里的文件。不含子模块和嵌套的仓库：对它们只记了一个提交号，里面的文件不在其中
+async fn list_index(workdir: &Path, index: &TempIndex) -> Result<PathSet> {
+    let ignore_case = run_git(workdir, &["config", "--type=bool", "core.ignorecase"], &[])
+        .await
+        .is_ok_and(|value| value == "true");
+    let raw = run_git(workdir, &["ls-files", "-s", "-z"], &index.env()).await?;
+    let mut files = PathSet::new(ignore_case);
+    for (meta, path) in raw.split('\0').filter_map(|entry| entry.split_once('\t')) {
+        if !meta.starts_with(GITLINK) {
+            files.insert(path);
+        }
+    }
+    Ok(files)
+}
+
+/// 子模块和嵌套的仓库在 Git 里的模式
+const GITLINK: &str = "160000 ";
+
+/// 恢复检查点会覆盖掉、但因为现在被忽略而没进 `index` 的文件，强制加进去；加不进去就报错。
+///
+/// 比如检查点里有 `notes.txt`，之后它被加进了 .gitignore 又改过：`git add -A` 会跳过它，
+/// 而恢复时它会被写回旧内容。`target` 是检查点的索引。
+async fn stage_ignored_files_in_the_way(
+    workdir: &Path,
+    index: &TempIndex,
+    target: &TempIndex,
+) -> Result<()> {
+    // 内容和检查点一样的不用管。另用一份来比：写回时要靠 `target` 里没有文件信息，
+    // 才会把只改了大小写的文件名也改回来
+    let probe = target.duplicate().await?;
+    run_git(workdir, &["update-index", "-q", "--refresh"], &probe.env()).await?;
+    let args = ["diff-files", "--relative", "--ignore-submodules=dirty", "-z"];
+    let changed = run_git(workdir, &args, &probe.env()).await?;
+    let staged = list_index(workdir, index).await?;
+    let ignore_case = staged.ignore_case;
+    let dir = workdir.to_path_buf();
+    let in_the_way = tokio::task::spawn_blocking(move || {
+        let staged_ids = LazyCell::new(|| file_ids(&dir, &staged));
+        let mut in_the_way = HashSet::new();
+        let mut entries = changed.split('\0');
+        // 每一项是「:旧模式 新模式 … 状态」，后面跟着路径
+        while let (Some(meta), Some(restored)) = (entries.next(), entries.next()) {
+            let Some(path) = occupant(&dir, restored).filter(|path| !staged.contains(path)) else {
+                continue;
+            };
+            let full = dir.join(&path);
+            // 嵌套的仓库只要目录还在，恢复时就不会去动它
+            let same_repo = meta.trim_start_matches(':').starts_with(GITLINK) && path == restored && is_dir(&full);
+            let saved = || file_id(&full).is_some_and(|id| staged_ids.contains(&id));
+            if same_repo || is_empty_dir(&full) || saved() {
+                continue;
+            }
+            let inside_repo = with_parents(&path).skip(1).any(|parent| dir.join(parent).join(".git").exists());
+            if inside_repo || contains_repo(&full) {
+                bail!("{path} 那里有独立的 Git 仓库，其中的内容无法存进快照，请先自行处理");
+            }
+            in_the_way.insert(path);
+        }
+        Ok(in_the_way)
+    })
+    .await??;
+    if in_the_way.is_empty() {
+        return Ok(());
+    }
+
+    // 可能有成千上万个，命令行放不下，写进文件里交给 git
+    let list = PathspecFile::new(&in_the_way, ignore_case)?;
+    let from_file = format!("--pathspec-from-file={}", list.0.display());
+    let args = ["add", "-f", &from_file, "--pathspec-file-nul"];
+    run_git(workdir, &args, &index.env())
+        .await
+        .context("有被忽略的文件会被覆盖，又无法存进快照，请先自行处理")?;
+
+    // 命令成功不等于都加进去了，要逐个确认
+    let saved = list_index(workdir, index).await?.with_parents();
+    if let Some(path) = in_the_way.iter().find(|path| !saved.contains(path)) {
+        bail!("{path} 会被覆盖，又无法存进快照，请先自行处理");
+    }
+    Ok(())
+}
+
+/// 是目录，而不是指向目录的符号链接
+fn is_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+/// 目录里（包括各级子目录）一个文件都没有
+fn is_empty_dir(path: &Path) -> bool {
+    is_dir(path)
+        && std::fs::read_dir(path)
+            .is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|entry| is_empty_dir(&entry.path()))))
+}
+
+/// 里面（包括各级子目录）有没有独立的 Git 仓库，哪怕是已经损坏的
+fn contains_repo(path: &Path) -> bool {
+    is_dir(path)
+        && std::fs::read_dir(path).is_ok_and(|entries| {
+            entries.flatten().any(|entry| entry.file_name() == ".git" || contains_repo(&entry.path()))
+        })
+}
+
+/// 往 `path` 写文件会顶掉工作区里的什么：它自己，或者占了它某一级上级目录位置的文件。
+/// 那里什么都没有时返回 None
+fn occupant(workdir: &Path, path: &str) -> Option<String> {
+    let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+    for end in ends {
+        match std::fs::symlink_metadata(workdir.join(&path[..end])) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Some(path[..end].to_string()),
+            Err(_) => return None,
+        }
+    }
+    Some(path.to_string())
+}
+
+/// 用 NUL 分隔的一份路径清单，用完即删
+struct PathspecFile(PathBuf);
+
+impl PathspecFile {
+    fn new(paths: &HashSet<String>, ignore_case: bool) -> Result<Self> {
+        let file = Self(std::env::temp_dir().join(format!("agent-orch-paths-{}", Uuid::new_v4())));
+        // 文件名里的 * 和 [ 不是通配符；只差大小写的，Git 默认不当成同一个
+        let magic = if ignore_case { ":(literal,icase)" } else { ":(literal)" };
+        let list: Vec<String> = paths.iter().map(|path| format!("{magic}{path}")).collect();
+        std::fs::write(&file.0, list.join("\0"))?;
+        Ok(file)
+    }
+}
+
+impl Drop for PathspecFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 删掉这些文件，以及因此变空的目录。有删不掉的也会接着删其余的，最后一起报告
+fn remove_files(workdir: &Path, paths: &[String]) -> Result<()> {
+    let mut failed = Vec::new();
+    for path in paths {
+        match std::fs::remove_file(workdir.join(path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failed.push(format!("{path}（{e}）"));
+                continue;
+            }
+            _ => {}
+        }
+        // 目录里还有别的东西时 remove_dir 会失败，到此为止
+        for parent in with_parents(path).skip(1) {
+            if std::fs::remove_dir(workdir.join(parent)).is_err() {
+                break;
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!("文件已恢复，但有 {} 个后来新建的文件删不掉：{}", failed.len(), failed.join("、"));
+    }
+    Ok(())
 }
 
 fn unix_millis() -> u128 {
@@ -763,6 +1080,338 @@ mod tests {
             run_git(&dir, &["diff", "--cached", "--name-only"], &[]).await.unwrap(),
             "staged.txt"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_never_loses_a_file_that_is_not_in_the_backup() {
+        let dir = repo_with_a_loose_file("ignored").await;
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(".gitignore", "dist/\n");
+        write("notes.txt", "old notes\n");
+        write("cache", "a file for now\n");
+        write("conf/a.txt", "a\n");
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+
+        // 之后才加进 .gitignore 的：新建的两个，检查点里就有的 notes.txt，
+        // 还有换了类型的——原来的文件成了目录，原来的目录成了文件
+        write(".gitignore", "dist/\n.env\ndata/\nnotes.txt\ncache\nconf\n");
+        write(".env", "SECRET=1\n");
+        write("data/local.db", "rows\n");
+        write("notes.txt", "new notes\n");
+        std::fs::remove_file(dir.join("cache")).unwrap();
+        write("cache/deep/blob", "cached\n");
+        std::fs::remove_dir_all(dir.join("conf")).unwrap();
+        write("conf", "now a file\n");
+        write("later/deep/new file.txt", "agent work\n");
+
+        let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        // 检查点不认识、备份里也没有的，原样留着
+        assert_eq!(read(".env"), "SECRET=1\n");
+        assert_eq!(read("data/local.db"), "rows\n");
+        // 检查点里有的，恢复成当时的样子；之后新建的清掉，连同空目录
+        assert_eq!(read(".gitignore"), "dist/\n");
+        assert_eq!(read("notes.txt"), "old notes\n");
+        assert_eq!(read("cache"), "a file for now\n");
+        assert_eq!(read("conf/a.txt"), "a\n");
+        assert!(!dir.join("later").exists());
+
+        // 被覆盖和清掉的全都能从备份里取回
+        for (path, text) in [
+            ("notes.txt", "new notes"),
+            ("cache/deep/blob", "cached"),
+            ("conf", "now a file"),
+            ("later/deep/new file.txt", "agent work"),
+        ] {
+            let spec = format!("{backup}:{path}");
+            assert_eq!(run_git(&dir, &["show", &spec], &[]).await.unwrap(), text, "{path}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_a_project_in_a_subfolder_leaves_the_rest_of_the_repo_alone() {
+        let repo = repo_with_a_loose_file("sub").await;
+        let app = repo.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("main.rs"), "one\n").unwrap();
+        let checkpoint = create_checkpoint(&app, "turn-1").await.unwrap().unwrap();
+        std::fs::write(app.join("main.rs"), "two\n").unwrap();
+        std::fs::write(app.join("extra.rs"), "extra\n").unwrap();
+        std::fs::write(repo.join("outside.txt"), "not this project\n").unwrap();
+
+        let backup = restore_checkpoint(&app, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(app.join("main.rs")).unwrap(), "one\n");
+        assert!(!app.join("extra.rs").exists());
+        assert!(repo.join("outside.txt").exists());
+        let spec = format!("{backup}:app/extra.rs");
+        assert_eq!(run_git(&repo, &["show", &spec], &[]).await.unwrap(), "extra");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_refuses_to_replace_a_nested_repo_it_cannot_back_up() {
+        let dir = repo_with_a_loose_file("nested-rewind").await;
+        std::fs::write(dir.join("vendor"), "a file for now\n").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        std::fs::remove_file(dir.join("vendor")).unwrap();
+        let inner = dir.join("vendor");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]).await;
+        std::fs::write(inner.join("work.txt"), "work\n").unwrap();
+        git(&inner, &["add", "."]).await;
+        git(&inner, &["commit", "-q", "-m", "inner"]).await;
+        std::fs::write(dir.join("tracked.txt"), "later\n").unwrap();
+
+        let err = format!("{:#}", restore_checkpoint(&dir, &checkpoint).await.unwrap_err());
+        assert!(err.contains("vendor"), "{err}");
+        // 什么都还没动
+        assert!(inner.join("work.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("tracked.txt")).unwrap(), "later\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 把一个已有的目录变成独立的仓库，里面的文件都提交进去
+    async fn make_repo(dir: &Path) {
+        git(dir, &["init", "-q"]).await;
+        git(dir, &["add", "."]).await;
+        git(dir, &["commit", "-q", "-m", "inner"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_became_its_own_repo_is_only_in_the_way_if_it_changed() {
+        for ignored in [false, true] {
+            let dir = repo_with_a_loose_file("split-out").await;
+            let lib = dir.join("lib");
+            std::fs::create_dir_all(&lib).unwrap();
+            std::fs::write(lib.join("a.txt"), "a\n").unwrap();
+            let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+            make_repo(&lib).await;
+            if ignored {
+                std::fs::write(dir.join(".gitignore"), "lib/\n").unwrap();
+            }
+
+            // 里面的文件和检查点一样：不妨碍回退，仓库也还在
+            std::fs::write(dir.join("tracked.txt"), "later\n").unwrap();
+            restore_checkpoint(&dir, &checkpoint).await.unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("tracked.txt")).unwrap(), "one\n");
+            assert!(lib.join(".git").exists());
+
+            // 改过了：快照存不下，也就不能覆盖
+            if ignored {
+                std::fs::write(dir.join(".gitignore"), "lib/\n").unwrap();
+            }
+            std::fs::write(lib.join("a.txt"), "uncommitted\n").unwrap();
+            std::fs::write(dir.join("tracked.txt"), "later\n").unwrap();
+            let err = format!("{:#}", restore_checkpoint(&dir, &checkpoint).await.unwrap_err());
+            assert!(err.contains("lib/a.txt") && err.contains("独立的 Git 仓库"), "{err}");
+            assert_eq!(std::fs::read_to_string(lib.join("a.txt")).unwrap(), "uncommitted\n");
+            assert_eq!(std::fs::read_to_string(dir.join("tracked.txt")).unwrap(), "later\n");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rewinding_backs_up_a_file_that_replaced_a_nested_repo() {
+        let dir = repo_with_a_loose_file("was-a-repo").await;
+        let vendor = dir.join("vendor");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::write(vendor.join("a.txt"), "a\n").unwrap();
+        make_repo(&vendor).await;
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+
+        // 还是原来的仓库，只是里面有了新改动：恢复时不动它
+        std::fs::write(vendor.join("a.txt"), "edited\n").unwrap();
+        restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(vendor.join("a.txt")).unwrap(), "edited\n");
+
+        // 换成了被忽略的文件，或者指向别处的链接：恢复时会被一个空目录顶掉，所以要先进备份
+        let elsewhere = dir.join("loose dir");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for replace in [
+            &(|| std::fs::write(&vendor, "precious\n")) as &dyn Fn() -> std::io::Result<()>,
+            #[cfg(unix)]
+            &|| std::os::unix::fs::symlink(&elsewhere, &vendor),
+        ] {
+            std::fs::remove_dir_all(&vendor).unwrap();
+            replace().unwrap();
+            std::fs::write(dir.join(".gitignore"), "vendor\n").unwrap();
+            let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+            let saved = run_git(&dir, &["show", &format!("{backup}:vendor")], &[]).await.unwrap();
+            assert!(saved == "precious" || saved == elsewhere.to_string_lossy(), "{saved}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_understands_names_that_only_differ_in_case() {
+        let dir = repo_with_a_loose_file("case").await;
+        if !dir.join("TRACKED.TXT").exists() {
+            return; // 文件系统区分大小写，没有这个问题
+        }
+        std::fs::write(dir.join("BUILD"), "a file for now\n").unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("docs/a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "docs"]).await;
+        git(&dir, &["commit", "-q", "-m", "docs"]).await;
+        // 磁盘上的写法和 Git 记的不一样
+        std::fs::rename(dir.join("docs"), dir.join("Docs")).unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+
+        std::fs::write(dir.join("Docs/new.txt"), "new\n").unwrap();
+        std::fs::remove_file(dir.join("BUILD")).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out.bin"), "precious\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+
+        assert!(!dir.join("Docs/new.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("Docs/a.txt")).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(dir.join("BUILD")).unwrap(), "a file for now\n");
+        let saved = run_git(&dir, &["ls-tree", "-r", "--name-only", &backup], &[]).await.unwrap();
+        assert!(saved.contains("docs/new.txt") && saved.contains("build/out.bin"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_keeps_edits_git_was_told_to_overlook() {
+        let dir = repo_with_a_loose_file("overlooked").await;
+        // 文件多了以后 Git 会换一种方式检查文件变没变，那时也不能漏掉
+        std::fs::create_dir_all(dir.join("many")).unwrap();
+        for i in 0..1100 {
+            std::fs::write(dir.join(format!("many/{i}")), "").unwrap();
+        }
+        git(&dir, &["add", "many"]).await;
+        git(&dir, &["commit", "-q", "-m", "many"]).await;
+        let conf = dir.join("tracked.txt");
+        git(&dir, &["update-index", "--assume-unchanged", "tracked.txt"]).await;
+        std::fs::write(&conf, "mine\n").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        std::fs::write(dir.join("loose.txt"), "later\n").unwrap();
+        restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_to_string(dir.join("loose.txt")).unwrap(), "loose\n");
+
+        // 之后又改过：恢复成检查点时的，新的在备份里
+        std::fs::write(&conf, "mine, edited\n").unwrap();
+        let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "mine\n");
+        let spec = format!("{backup}:tracked.txt");
+        assert_eq!(run_git(&dir, &["show", &spec], &[]).await.unwrap(), "mine, edited");
+        // 用户自己的标记没有被去掉
+        assert_eq!(run_git(&dir, &["ls-files", "-v", "tracked.txt"], &[]).await.unwrap(), "h tracked.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_works_in_the_middle_of_a_merge_conflict() {
+        let dir = repo_with_a_loose_file("conflict").await;
+        let before = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        git(&dir, &["checkout", "-q", "-b", "side"]).await;
+        std::fs::write(dir.join("tracked.txt"), "side\n").unwrap();
+        git(&dir, &["commit", "-qam", "side"]).await;
+        git(&dir, &["checkout", "-q", "-"]).await;
+        std::fs::write(dir.join("tracked.txt"), "main\n").unwrap();
+        git(&dir, &["commit", "-qam", "main"]).await;
+        let merge = std::process::Command::new("git").arg("-C").arg(&dir).args(["merge", "-q", "side"]).output();
+        assert!(!merge.unwrap().status.success());
+
+        let conflict = std::fs::read_to_string(dir.join("tracked.txt")).unwrap();
+        assert!(conflict.contains("<<<<<<<"));
+        let during = create_checkpoint(&dir, "turn-2").await.unwrap().unwrap();
+        std::fs::write(dir.join("tracked.txt"), "resolved\n").unwrap();
+        assert!(finish_turn(&dir, &during, "turn-2").await.unwrap().is_some());
+        restore_checkpoint(&dir, &during).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tracked.txt")).unwrap(), conflict);
+        restore_checkpoint(&dir, &before).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tracked.txt")).unwrap(), "one\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewinding_brings_files_back_even_if_nothing_is_left() {
+        let dir = std::env::temp_dir().join(format!("orch-diff-empty-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b/c.txt"), "c\n").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        std::fs::remove_dir_all(dir.join("b")).unwrap();
+        restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("b/c.txt")).unwrap(), "c\n");
+
+        // 文件的位置上现在是个空文件夹：没有可丢的，不妨碍回退
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("a.txt/empty")).unwrap();
+        restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+
+        // 换行符按检查点时的规则写，不受后来加的 .gitattributes 影响
+        std::fs::write(dir.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "later\n").unwrap();
+        restore_checkpoint(&dir, &checkpoint).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+        assert!(!dir.join(".gitattributes").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_only_in_case_is_not_mistaken_for_a_new_one() {
+        // Git 只认识 ASCII 字母的大小写；关掉 ignorecase 后连这个也不认
+        for (old, new, ignore_case) in [
+            ("Button.tsx", "button.tsx", "true"),
+            ("Button.tsx", "button.tsx", "false"),
+            ("É.txt", "é.txt", "true"),
+        ] {
+            for tracked in [false, true] {
+                for text in ["same\n", "edited\n"] {
+                    let dir = repo_with_a_loose_file("rename-case").await;
+                    git(&dir, &["config", "core.ignorecase", ignore_case]).await;
+                    std::fs::write(dir.join(old), "same\n").unwrap();
+                    if tracked {
+                        git(&dir, &["add", old]).await;
+                        git(&dir, &["commit", "-q", "-m", "old"]).await;
+                    }
+                    let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+                    std::fs::rename(dir.join(old), dir.join(new)).unwrap();
+                    std::fs::write(dir.join(new), text).unwrap();
+                    let backup = restore_checkpoint(&dir, &checkpoint).await.unwrap();
+
+                    let case = format!("{old} -> {new}, ignorecase={ignore_case}, tracked={tracked}, {text:?}");
+                    assert_eq!(std::fs::read_to_string(dir.join(old)).unwrap(), "same\n", "{case}");
+                    let saved = run_git(&dir, &["grep", "-h", "-e", "same", "-e", "edited", &backup], &[]).await;
+                    assert!(saved.unwrap().contains(text.trim()), "{case}");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_file_that_cannot_be_removed_does_not_keep_the_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = repo_with_a_loose_file("locked").await;
+        std::fs::create_dir_all(dir.join("locked")).unwrap();
+        std::fs::write(dir.join("locked/a"), "a\n").unwrap();
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        std::fs::write(dir.join("locked/new"), "new\n").unwrap();
+        std::fs::write(dir.join("zz"), "new\n").unwrap();
+        let lock = |mode| {
+            std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        lock(0o555);
+        let err = format!("{:#}", restore_checkpoint(&dir, &checkpoint).await.unwrap_err());
+        lock(0o755);
+        assert!(err.contains("locked/new") && !err.contains("zz"), "{err}");
+        assert!(err.contains(BACKUP_REF_PREFIX), "{err}");
+        assert!(!dir.join("zz").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -26,6 +26,16 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// 一轮开始执行时的情形，回退到它之前要用
+#[derive(Debug, Clone)]
+pub struct TurnStart {
+    pub at_ms: i64,
+    /// 当时工作区的检查点；项目不是 Git 仓库时没有
+    pub checkpoint_ref: Option<String>,
+    /// 当时 Agent 在哪个会话里
+    pub provider_session_id: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -75,7 +85,8 @@ impl Database {
                 created_at_ms INTEGER NOT NULL,
                 finished_at_ms INTEGER,
                 attachments_json TEXT,
-                changes_json TEXT
+                changes_json TEXT,
+                started_at_ms INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS timeline_items (
@@ -101,6 +112,26 @@ impl Database {
         ensure_column(&conn, "turns", "provider_session_id", "TEXT")?;
         ensure_column(&conn, "turns", "attachments_json", "TEXT")?;
         ensure_column(&conn, "turns", "changes_json", "TEXT")?;
+        ensure_column(&conn, "turns", "started_at_ms", "INTEGER")?;
+        // 旧版没记开始时间，补上最早的可能：提交之后，并且前面的轮次都已结束。
+        // 取消的要留下过检查点或内容才算执行过，否则是排队时就取消的。
+        // 每次打开都查一遍：新旧版本可能交替运行
+        conn.execute(
+            "UPDATE turns SET started_at_ms = MAX(created_at_ms, COALESCE(
+                 (SELECT MAX(prev.finished_at_ms) FROM turns prev
+                  WHERE prev.session_id = turns.session_id AND prev.created_at_ms < turns.created_at_ms),
+                 0))
+             WHERE started_at_ms IS NULL AND (
+                 status_json NOT IN (?1, ?2)
+                 OR checkpoint_ref IS NOT NULL
+                 OR (finished_at_ms IS NOT NULL
+                     AND (SELECT COUNT(*) FROM timeline_items item
+                          WHERE item.session_id = turns.session_id AND item.turn_id = turns.id) > 1))",
+            params![
+                serde_json::to_string(&TurnStatus::Queued)?,
+                serde_json::to_string(&TurnStatus::Cancelled)?
+            ],
+        )?;
         ensure_column(&conn, "sessions", "reasoning_effort", "TEXT DEFAULT ''")?;
         ensure_column(&conn, "sessions", "context_tokens", "INTEGER")?;
         ensure_column(&conn, "sessions", "context_window", "INTEGER")?;
@@ -550,17 +581,46 @@ impl Database {
         .await
     }
 
-    pub async fn update_turn_checkpoint(
+    /// 一轮真正开始时，记下回退要用的东西：开始的时间、工作区的检查点，和 Agent 此刻在哪个会话里。
+    ///
+    /// 提交时记的会话可能已经过时：排队期间，前一轮可能才刚建好会话，或者用 `/clear` 换了一个。
+    pub async fn update_turn_start(
         &self,
         turn_id: TurnId,
-        checkpoint_ref: String,
+        checkpoint_ref: Option<String>,
+        provider_session_id: Option<String>,
     ) -> Result<()> {
         self.run_blocking(move |conn| {
             conn.execute(
-                "UPDATE turns SET checkpoint_ref = ?1 WHERE id = ?2",
-                params![checkpoint_ref, turn_id.as_str()],
+                "UPDATE turns SET checkpoint_ref = ?1, provider_session_id = ?2, started_at_ms = ?3
+                 WHERE id = ?4",
+                params![checkpoint_ref, provider_session_id, now_ms(), turn_id.as_str()],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// 从 `turn` 起（含它）第一个真正开始执行的轮次是在什么情形下开始的。
+    /// 排队时就被取消的不算；一个都没执行过时返回 `None`
+    pub async fn first_start_from(&self, turn: &Turn) -> Result<Option<TurnStart>> {
+        let (session_id, created_at_ms) = (turn.session_id.clone(), turn.created_at_ms);
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT started_at_ms, checkpoint_ref, provider_session_id FROM turns
+                 WHERE session_id = ?1 AND created_at_ms >= ?2 AND started_at_ms IS NOT NULL
+                 ORDER BY started_at_ms LIMIT 1",
+                params![session_id.as_str(), created_at_ms],
+                |row| {
+                    Ok(TurnStart {
+                        at_ms: row.get(0)?,
+                        checkpoint_ref: row.get(1)?,
+                        provider_session_id: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
         })
         .await
     }
@@ -656,11 +716,13 @@ impl Database {
         .await
     }
 
-    /// Rewind 时删除目标 Turn 及之后的轮次（级联删除对应的 timeline_items），并还原 provider_session_id
+    /// Rewind 时删除目标 Turn 及之后的轮次（级联删除对应的 timeline_items），
+    /// 之后 Agent 从 `provider_session_id` 这个会话继续
     pub async fn rewind_session_to_turn(
         &self,
         session_id: SessionId,
         target_turn: Turn,
+        provider_session_id: Option<String>,
     ) -> Result<Option<Session>> {
         let ts = now_ms();
         self.run_blocking(move |conn| {
@@ -669,12 +731,12 @@ impl Database {
                 params![session_id.as_str(), target_turn.created_at_ms],
             )?;
             conn.execute(
-                // 换回了更早的 Agent 会话，现在的占用就不作数了，等它下次调用模型再说
+                // 换了 Agent 会话，现在的占用就不作数了，等它下次调用模型再说
                 "UPDATE sessions SET provider_session_id = ?1, status_json = ?2, updated_at_ms = ?3,
                      context_tokens = CASE WHEN provider_session_id IS ?1 THEN context_tokens END
                  WHERE id = ?4",
                 params![
-                    target_turn.provider_session_id,
+                    provider_session_id,
                     serde_json::to_string(&SessionStatus::Idle)?,
                     ts,
                     session_id.as_str()
@@ -1000,7 +1062,7 @@ mod tests {
         assert_eq!(listed_title(&named.id), "手动起的名字");
 
         // 回退到第一个问题之前：标题跟着消失，等待新的第一个问题
-        db.rewind_session_to_turn(untitled.id.clone(), first.clone())
+        db.rewind_session_to_turn(untitled.id.clone(), first.clone(), None)
             .await
             .unwrap();
         assert_eq!(title_of(&untitled.id).await, "");
@@ -1046,16 +1108,78 @@ mod tests {
         assert_eq!(switch("haiku").await.unwrap().unwrap().context_usage, usage(100, None));
         assert_eq!(switch("opus").await.unwrap().unwrap().context_usage, usage(100, Some(1_000_000)));
 
-        // 回退后还是同一个 Agent 会话，占用没变；换回更早的会话就不知道了
+        // 回退后还是同一个 Agent 会话，占用没变；换了会话就不知道了
         db.update_session_provider_session_id(sess.id.clone(), "s2".into()).await.unwrap();
-        let mut target = turn(&sess.id, "问题", 10);
-        target.provider_session_id = Some("s2".into());
-        let rewound = db.rewind_session_to_turn(sess.id.clone(), target.clone()).await.unwrap().unwrap();
+        let rewind = |to: Option<&str>| {
+            db.rewind_session_to_turn(sess.id.clone(), turn(&sess.id, "问题", 10), to.map(str::to_string))
+        };
+        let rewound = rewind(Some("s2")).await.unwrap().unwrap();
         assert_eq!(rewound.context_usage, usage(100, Some(1_000_000)));
-        target.provider_session_id = None;
-        let rewound = db.rewind_session_to_turn(sess.id.clone(), target).await.unwrap().unwrap();
-        assert_eq!(rewound.context_usage, None);
+        let rewound = rewind(Some("s3")).await.unwrap().unwrap();
+        assert_eq!((rewound.provider_session_id.as_deref(), rewound.context_usage), (Some("s3"), None));
 
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn turns_from_an_older_version_get_an_estimated_start() {
+        let (db, path) = temp_db();
+        let project = Project { id: ProjectId::new(), name: "p".into(), root_path: "/tmp/p".into(), created_at_ms: 1 };
+        let project = db.insert_project(project).await.unwrap();
+        let sess = db.insert_session(session(&project.id, "")).await.unwrap();
+        // 依次是：做完的、排队等它做完才开始的、daemon 退出时还在排队的、执行到一半停下的、
+        // 旧版退出时正在执行的、等它的时候就被用户取消的
+        let turns = [
+            (10, TurnStatus::Completed, Some(50)),
+            (20, TurnStatus::Failed, Some(70)),
+            (30, TurnStatus::Cancelled, None),
+            (80, TurnStatus::Cancelled, Some(85)),
+            (90, TurnStatus::Running, None),
+            (95, TurnStatus::Cancelled, Some(97)),
+        ]
+        .map(|(created_at_ms, status, finished_at_ms)| Turn {
+            status,
+            finished_at_ms,
+            provider_session_id: Some(format!("s{created_at_ms}")),
+            ..turn(&sess.id, "问题", created_at_ms)
+        });
+        for turn in &turns {
+            db.insert_turn(turn.clone()).await.unwrap();
+        }
+        // 每一条都有用户的消息；执行到一半停下的还有 Agent 说的话
+        for turn in turns.iter().chain([&turns[3]]) {
+            let item = TimelineItem {
+                id: ItemId::new(),
+                session_id: sess.id.clone(),
+                turn_id: turn.id.clone(),
+                payload: TimelineItemPayload::UserMessage { text: "问题".into(), attachments: vec![] },
+                created_at_ms: turn.created_at_ms,
+            };
+            db.insert_timeline_item(item).await.unwrap();
+        }
+
+        // 旧版的表里没有这一列；也可能新版已经加上了，之后又用旧版跑了几轮
+        let mut db = db;
+        for older in [
+            "ALTER TABLE turns DROP COLUMN started_at_ms",
+            "UPDATE turns SET started_at_ms = NULL",
+        ] {
+            db.run_blocking(move |conn| Ok(conn.execute(older, [])?)).await.unwrap();
+            drop(db);
+            db = Database::open(&path).unwrap();
+            let mut starts = Vec::new();
+            for turn in &turns {
+                let start = db.first_start_from(turn).await.unwrap();
+                starts.push(start.map(|start| (start.at_ms, start.provider_session_id.unwrap())));
+            }
+            let start = |at_ms, session: &str| Some((at_ms, session.to_string()));
+            // 从没执行过的不算，看它后面的
+            let expected = [
+                start(10, "s10"), start(50, "s20"), start(80, "s80"), start(80, "s80"), start(90, "s90"), None,
+            ];
+            assert_eq!(starts, expected, "{older}");
+        }
         drop(db);
         let _ = std::fs::remove_file(path);
     }

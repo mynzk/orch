@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod session_log;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,6 +17,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use tokio::sync::{oneshot, watch, Mutex};
 
+use self::session_log::SessionLog;
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
 use crate::runner::{ApprovalBroker, PendingApproval};
@@ -47,6 +49,8 @@ pub trait AgentAdapter: Send + Sync {
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<()>;
+    /// 这个会话的记录存在哪里，回退时要靠它让 Agent 忘掉后面的对话。找不到时返回 None
+    fn session_log(&self, provider_session_id: &str) -> Option<SessionLog>;
 }
 
 /// 供各 Adapter 统一写入 Timeline、请求 HITL 审批并向客户端流式广播的辅助器

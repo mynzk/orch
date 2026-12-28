@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_protocol::{
-    DiffScope, ItemId, Project, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT, ProjectId, RpcError, RpcMethod, RpcResponseData, RpcResult, ServerEvent,
+    AgentMemory, DiffScope, ItemId, Project, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT, ProjectId, RpcError, RpcMethod, RpcResponseData, RpcResult, ServerEvent,
     Session, SessionId, SessionStatus, SubmitMode, TimelineItem, TimelineItemPayload, Turn,
     TurnId, TurnStatus,
 };
@@ -192,7 +192,7 @@ async fn dispatch_inner(
                     session_id.as_str(),
                 )
                 .await
-                .map_err(|e| RpcError::internal(format!("worktree creation failed: {e}")))?;
+                .map_err(|e| RpcError::internal(format!("无法创建独立 Worktree：{e:#}")))?;
                 Some(wt.to_string_lossy().to_string())
             } else {
                 None
@@ -319,6 +319,7 @@ async fn dispatch_inner(
                 turns,
                 items,
                 backup_ref: None,
+                agent_memory: AgentMemory::default(),
             })
         }
 
@@ -538,8 +539,15 @@ async fn dispatch_inner(
                 return Err(RpcError::invalid_params("turn does not belong to session"));
             }
 
+            // 目标可能是一条没轮到执行的消息：文件和 Agent 的记忆都以第一个真正执行过的轮次为准
+            let start = state
+                .db
+                .first_start_from(&target_turn)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+
             let mut backup_ref = None;
-            if let Some(ref cp_ref) = target_turn.checkpoint_ref {
+            if let Some(cp_ref) = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref()) {
                 let workdir = session
                     .worktree_path
                     .as_deref()
@@ -554,9 +562,15 @@ async fn dispatch_inner(
                 );
             }
 
+            let (provider_session_id, agent_memory) = state
+                .runner
+                .forget_from(&session, start.as_ref())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+
             if let Some(updated_sess) = state
                 .db
-                .rewind_session_to_turn(session_id.clone(), target_turn)
+                .rewind_session_to_turn(session_id.clone(), target_turn, provider_session_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?
             {
@@ -577,6 +591,7 @@ async fn dispatch_inner(
                 turns,
                 items,
                 backup_ref,
+                agent_memory,
             })
         }
     }

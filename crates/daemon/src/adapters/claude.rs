@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
+use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
     AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
@@ -536,6 +537,31 @@ impl AgentAdapter for ClaudeCodeAdapter {
         }
         Ok(())
     }
+
+    fn session_log(&self, provider_session_id: &str) -> Option<SessionLog> {
+        Some(SessionLog {
+            path: find_transcript(&claude_home()?.join("projects"), provider_session_id)?,
+            id_keys: &["sessionId"],
+        })
+    }
+}
+
+/// Claude Code 存放设置和会话记录的目录
+fn claude_home() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")),
+    }
+}
+
+/// 会话记录按 `projects/工作目录/会话id.jsonl` 存放
+fn find_transcript(projects: &Path, session_id: &str) -> Option<PathBuf> {
+    let name = format!("{session_id}.jsonl");
+    std::fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&name))
+        .find(|path| path.is_file())
 }
 
 async fn image_block(path: &Path) -> Result<Value> {
