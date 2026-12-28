@@ -607,6 +607,22 @@ impl Database {
         .await
     }
 
+    /// 把还在排队的一轮连同它的内容一起删掉。它已经不在排队了就什么都不做，返回 `false`
+    pub async fn remove_queued_turn(&self, session_id: SessionId, turn_id: TurnId) -> Result<bool> {
+        self.run_blocking(move |conn| {
+            let removed = conn.execute(
+                "DELETE FROM turns WHERE id = ?1 AND session_id = ?2 AND status_json = ?3",
+                params![
+                    turn_id.as_str(),
+                    session_id.as_str(),
+                    serde_json::to_string(&TurnStatus::Queued)?
+                ],
+            )?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
     /// 一轮真正开始时，记下回退要用的东西：开始的时间、工作区的检查点，和 Agent 此刻在哪个会话里。
     ///
     /// 提交时记的会话可能已经过时：排队期间，前一轮可能才刚建好会话，或者用 `/clear` 换了一个。
@@ -696,7 +712,7 @@ impl Database {
                     turn.status = TurnStatus::Cancelled;
                     NEVER_STARTED
                 } else {
-                    let (last_seen_ms, items) = recover_streamed_text(&tx, &turn)?;
+                    let (last_seen_ms, items) = recover_items(&tx, &turn)?;
                     events.extend(items.into_iter().map(|item| ServerEvent::TimelineItemUpdated { item }));
                     turn.status = TurnStatus::Failed;
                     // 退出的确切时间没人记下，以这一轮最后一次有动静为准，不能算到现在
@@ -879,9 +895,9 @@ fn insert_item_row(conn: &Connection, item: &TimelineItem) -> Result<()> {
 }
 
 /// 正文和思考要等一段输出完才整段落盘，中途退出时库里只有开头。
-/// 已经输出的部分在事件日志里都有，从那里补回来。
-/// 返回这一轮最后一次有动静的时间，以及补全了的条目。
-fn recover_streamed_text(conn: &Connection, turn: &Turn) -> Result<(i64, Vec<TimelineItem>)> {
+/// 已经输出的部分在事件日志里都有，从那里补回来。说着「正在重试」的提示也收尾。
+/// 返回这一轮最后一次有动静的时间，以及改过的条目。
+fn recover_items(conn: &Connection, turn: &Turn) -> Result<(i64, Vec<TimelineItem>)> {
     let mut open = conn
         .prepare(
             "SELECT id, session_id, turn_id, payload_json, created_at_ms
@@ -889,7 +905,10 @@ fn recover_streamed_text(conn: &Connection, turn: &Turn) -> Result<(i64, Vec<Tim
         )?
         .query_map(params![turn.id.as_str()], parse_item_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    open.retain(|item| crate::adapters::is_open_text(&item.payload));
+    open.retain_mut(|item| {
+        crate::adapters::is_open_text(&item.payload)
+            || crate::adapters::settle_left_over_retry(&mut item.payload)
+    });
 
     let mut last_seen_ms = turn.created_at_ms;
     let mut stmt = conn.prepare(

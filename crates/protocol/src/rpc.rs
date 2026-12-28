@@ -121,9 +121,17 @@ pub enum RpcMethod {
         session_id: SessionId,
         turn_id: TurnId,
     },
+    /// 把还在排队的一条消息拿掉，不留记录。已经开始执行的会报错
+    RemoveQueuedTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
     ResolveApproval {
         approval_id: ApprovalId,
         decision: ApprovalDecision,
+        /// Agent 提问时，按顺序对每个问题的回答；空串表示这个没有答
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answers: Vec<String>,
     },
     RewindToTurn {
         session_id: SessionId,

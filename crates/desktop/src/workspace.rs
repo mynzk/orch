@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
@@ -53,6 +53,8 @@ pub struct WorkspaceView {
     loading: Option<(usize, Vec<UiBatch>)>,
     /// 一共加载过几次。连续切换任务时，只认最后一次的结果
     loads: usize,
+    /// 眼前任务的对话没加载出来，重新连上后再试
+    load_failed: bool,
     projects: Vec<Project>,
     sessions_cache: HashMap<SessionId, Session>,
     /// 已移除的任务。移除前发出、移除后才送到的更新事件不能把它们再加回列表
@@ -245,18 +247,29 @@ impl WorkspaceView {
             TimelineEvent::ResolveApproval {
                 approval_id,
                 decision,
+                answers,
             } => {
                 let client = this.client.clone();
                 let rt = this.tokio_rt.clone();
-                let aid = approval_id.clone();
-                let dec = *decision;
-                cx.spawn(async move |_, _| {
-                    let _ = run_on_tokio(&rt, async move {
-                        client.resolve_approval(aid, dec).await
+                let (aid, dec, answers) = (approval_id.clone(), *decision, answers.clone());
+                cx.spawn_in(window, async move |this, cx| {
+                    let resolved = run_on_tokio(&rt, async move {
+                        client.resolve_approval(aid, dec, answers).await
                     })
                     .await;
+                    // 后台不认，说明已经处理过或者那一轮结束了，卡片自己会消失
+                    if matches!(resolved, Ok(()) | Err(ClientError::Rpc(_))) {
+                        return;
+                    }
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        let message = "没有收到后台服务的确认。卡片还在的话，请再点一次。";
+                        window.push_notification(Notification::error(message), cx);
+                    });
                 })
                 .detach();
+            }
+            TimelineEvent::TakeFromQueue { session_id, turn_id, edit } => {
+                this.take_from_queue(session_id.clone(), turn_id.clone(), edit.clone(), window, cx)
             }
         });
 
@@ -297,6 +310,20 @@ impl WorkspaceView {
             ws.window_active = window.is_window_active();
             ws.mark_seen(cx);
         });
+        // 有焦点的输入框消失了（比如提问卡片答完了）：不接回来的话，快捷键全都没有反应
+        let sub_focus_lost = cx.on_focus_lost(window, |_, window, cx| {
+            cx.spawn_in(window, async move |ws, cx| {
+                // 确认框点了确认后，要等退场动画（0.25 秒）放完才把焦点还给原来的输入框，不能抢在它前面
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let _ = ws.update_in(cx, |ws, window, cx| {
+                    let found = ws.focus_handle.contains_focused(window, cx);
+                    if !found && !ws.settings_open && !window.has_active_dialog(cx) {
+                        ws.timeline.update(cx, |tl, cx| tl.focus_composer(window, cx));
+                    }
+                });
+            })
+            .detach();
+        });
         let handle = window.window_handle();
         let view = cx.entity().downgrade();
         cx.on_system_notification_response(move |response, cx| {
@@ -316,6 +343,7 @@ impl WorkspaceView {
             active_session_id: None,
             loading: None,
             loads: 0,
+            load_failed: false,
             projects: Vec::new(),
             sessions_cache: HashMap::new(),
             removed_sessions: HashSet::new(),
@@ -332,7 +360,7 @@ impl WorkspaceView {
             window_active: window.is_window_active(),
             alerts: TaskAlerts::default(),
             open_when_loaded: clicked_alert,
-            _subscriptions: vec![sub_settings, sub_sidebar, sub_timeline, sub_inspector, sub_activation],
+            _subscriptions: vec![sub_settings, sub_sidebar, sub_timeline, sub_inspector, sub_activation, sub_focus_lost],
         };
 
         ws.sync_connection_indicator(cx);
@@ -376,6 +404,9 @@ impl WorkspaceView {
             self.sync_connection_indicator(cx);
             if just_connected {
                 self.load_initial_data(cx);
+                if let Some(sid) = self.active_session_id.clone().filter(|_| self.load_failed) {
+                    self.select_session(sid, cx);
+                }
             }
         }
 
@@ -412,13 +443,13 @@ impl WorkspaceView {
                 self.raise_alert(&sess.id, alert, cx);
             }
         }
-        for (session_id, tool) in &batch.approvals {
+        for (session_id, alert) in &batch.approvals {
             let waiting = self
                 .sessions_cache
                 .get(session_id)
                 .is_some_and(|s| s.status == SessionStatus::WaitingApproval);
             if waiting {
-                self.raise_alert(session_id, Alert::NeedsApproval(tool.clone()), cx);
+                self.raise_alert(session_id, alert.clone(), cx);
             }
         }
     }
@@ -519,6 +550,71 @@ impl WorkspaceView {
             self.timeline.update(cx, |tl, cx| {
                 tl.apply_stream_updates(batch.added_items, batch.updated_items, batch.deltas, cx)
             });
+        }
+
+        for (session_id, turn_id) in batch.removed_turns {
+            if self.active_session_id.as_ref() == Some(&session_id) {
+                self.remove_turn(&turn_id, cx);
+            }
+        }
+    }
+
+    fn remove_turn(&mut self, turn_id: &TurnId, cx: &mut Context<Self>) {
+        self.timeline.update(cx, |tl, cx| tl.remove_turn(turn_id, cx));
+        self.inspector.update(cx, |ins, cx| ins.remove_turn(turn_id, cx));
+    }
+
+    /// 拿掉一条排队的消息；要修改的话，后台确认拿掉之后才放回输入框，不会改着改着它就开始执行了
+    fn take_from_queue(
+        &mut self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        edit: Option<Message>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let rt = self.tokio_rt.clone();
+        let (sid, tid) = (session_id.clone(), turn_id.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let removed = run_on_tokio(&rt, async move { client.remove_queued_turn(sid, tid).await }).await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.taken_from_queue(session_id, turn_id, edit, removed, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn taken_from_queue(
+        &mut self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        edit: Option<Message>,
+        removed: Result<(), ClientError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (removed, edit) {
+            (Ok(()), edit) => {
+                self.remove_turn(&turn_id, cx);
+                if let Some(message) = edit {
+                    self.timeline.update(cx, |tl, cx| tl.take_back(Some(&session_id), message, window, cx));
+                }
+            }
+            // 也许已经拿掉了，内容不能跟着丢
+            (Err(ClientError::Disconnected | ClientError::Timeout), Some(message)) => {
+                let reason = "没有收到确认，它可能还在排队。重发前请先看看对话里有没有它";
+                self.return_unsent(Some(session_id), message, reason.into(), window, cx);
+            }
+            (Err(e), edit) => {
+                let action = if edit.is_some() { "修改" } else { "删除" };
+                let reason = match e {
+                    ClientError::Rpc(error) => error.message,
+                    ClientError::NotConnected => "还没连上后台服务".into(),
+                    other => other.to_string(),
+                };
+                window.push_notification(Notification::error(format!("没能{action}：{reason}")), cx);
+            }
         }
     }
 
@@ -692,13 +788,9 @@ impl WorkspaceView {
         let sid = sess.id.clone();
         self.sessions_cache.insert(sid.clone(), sess.clone());
         self.sidebar.update(cx, |sb, cx| sb.upsert_session(sess.clone(), cx));
+        self.timeline.update(cx, |tl, cx| tl.carry_draft_into(&sid, cx));
         self.select_session(sid.clone(), cx);
         if let Some((message, e)) = failed {
-            // 多半是连接断了，这时对话也加载不出来，不能等它。反正是空的，直接显示
-            self.timeline
-                .update(cx, |tl, cx| tl.set_session_snapshot(Some(sess.clone()), vec![], vec![], cx));
-            self.inspector
-                .update(cx, |ins, cx| ins.set_snapshot(Some(sess), vec![], cx));
             self.return_unsent(Some(sid), message, unsent_reason(&e), window, cx);
         }
     }
@@ -737,7 +829,17 @@ impl WorkspaceView {
         cx.notify();
 
         let sess_meta = self.sessions_cache.get(&session_id).cloned();
-        self.timeline.update(cx, |tl, cx| tl.set_branch(None, cx));
+        // 马上换过去，不等对话加载出来：等的时候写的、发的都该算这个任务的
+        if self.timeline.read(cx).shown_session() != Some(&session_id) {
+            self.timeline
+                .update(cx, |tl, cx| tl.set_session_snapshot(sess_meta.clone(), vec![], vec![], cx));
+            self.inspector
+                .update(cx, |ins, cx| ins.set_snapshot(sess_meta.clone(), vec![], cx));
+        }
+        self.timeline.update(cx, |tl, cx| {
+            tl.set_load_error(None, cx);
+            tl.set_branch(None, cx)
+        });
         if let Some(ref sess) = sess_meta {
             self.refresh_branch(sess, cx);
         }
@@ -747,6 +849,7 @@ impl WorkspaceView {
         self.loads += 1;
         let load = self.loads;
         self.loading = Some((load, Vec::new()));
+        self.load_failed = false;
 
         cx.spawn(async move |this, cx| {
             let loaded = run_on_tokio(&rt, async move {
@@ -762,13 +865,28 @@ impl WorkspaceView {
                 if ws.active_session_id.as_ref() != Some(&sid_diff) {
                     return;
                 }
-                if let Ok((turns, items)) = loaded {
-                    ws.timeline.update(cx, |tl, cx| {
-                        tl.set_session_snapshot(sess_meta.clone(), turns.clone(), items, cx)
-                    });
-                    ws.inspector
-                        .update(cx, |ins, cx| ins.set_snapshot(sess_meta, turns, cx));
-                    ws.refresh_diff(sid_diff, cx);
+                match loaded {
+                    Ok((turns, items)) => {
+                        // 加载期间任务的状态、标题可能变了
+                        let sess_meta = ws.sessions_cache.get(&sid_diff).cloned().or(sess_meta);
+                        ws.timeline.update(cx, |tl, cx| {
+                            tl.set_session_snapshot(sess_meta.clone(), turns.clone(), items, cx)
+                        });
+                        ws.inspector
+                            .update(cx, |ins, cx| ins.set_snapshot(sess_meta, turns, cx));
+                        ws.refresh_diff(sid_diff, cx);
+                    }
+                    Err(e) => {
+                        ws.load_failed = true;
+                        let reason = match e {
+                            ClientError::NotConnected | ClientError::Disconnected => {
+                                "还没连上后台服务，连上后会自动加载".to_string()
+                            }
+                            ClientError::Rpc(error) => error.message,
+                            other => other.to_string(),
+                        };
+                        ws.timeline.update(cx, |tl, cx| tl.set_load_error(Some(reason.into()), cx));
+                    }
                 }
                 for batch in pending {
                     ws.apply_conversation(batch, cx);
@@ -1457,8 +1575,6 @@ impl Render for WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use agent_client::ClientConfig;
     use agent_protocol::Turn;
     use gpui_kit::component::Root;
@@ -1585,10 +1701,19 @@ mod tests {
         assert_eq!(notices(cx), []);
         send(cx, UiBatch {
             updated_sessions: vec![with(&other, SessionStatus::WaitingApproval)],
-            approvals: vec![(other.id.clone(), "Bash".into())],
+            approvals: vec![(other.id.clone(), Alert::NeedsApproval("Bash".into()))],
             ..Default::default()
         });
         assert_eq!(notices(cx), notice("别的任务", "等你确认：要使用 Bash"));
+        run(cx, &other);
+        assert_eq!(notices(cx), []);
+        // 提问也一样，直接说问的是什么
+        send(cx, UiBatch {
+            updated_sessions: vec![with(&other, SessionStatus::WaitingApproval)],
+            approvals: vec![(other.id.clone(), Alert::NeedsAnswer("用哪个数据库？".into()))],
+            ..Default::default()
+        });
+        assert_eq!(notices(cx), notice("别的任务", "想问你：用哪个数据库？"));
         run(cx, &other);
         assert_eq!(notices(cx), []);
 
@@ -1604,7 +1729,7 @@ mod tests {
         // 等确认的时候断线了，重新加载时它已经不在等：通知不能一直挂着
         send(cx, UiBatch {
             updated_sessions: vec![with(&other, SessionStatus::WaitingApproval)],
-            approvals: vec![(other.id.clone(), "Bash".into())],
+            approvals: vec![(other.id.clone(), Alert::NeedsApproval("Bash".into()))],
             ..Default::default()
         });
         assert_eq!(notices(cx).len(), 1);
@@ -1773,6 +1898,204 @@ mod tests {
         workspace.update(cx, |ws, cx| ws.enter_draft(None, cx));
         let prompts: Vec<String> = look(cx).0.into_iter().map(|(text, _)| text).collect();
         assert_eq!(prompts, ["写了很久的任务", "给已经移除的任务"]);
+    }
+
+    /// 一直画到 `done` 说好了为止
+    fn wait_until(window: WindowHandle<Root>, cx: &mut TestAppContext, done: &dyn Fn(&mut Window, &mut App) -> bool) {
+        let started = Instant::now();
+        loop {
+            cx.run_until_parked();
+            let ready = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                done(window, cx)
+            });
+            if ready.unwrap() {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "nothing happened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_task_opens_at_once_and_says_why_its_conversation_is_missing(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let project = ProjectId::new();
+        let (one, two) = (task("一", &project), task("二", &project));
+        workspace.update(cx, |ws, cx| {
+            for sess in [&one, &two] {
+                ws.apply_session_update(sess.clone(), cx);
+            }
+            ws.select_session(one.id.clone(), cx);
+            ws.select_session(two.id.clone(), cx);
+        });
+        // 对话还没加载出来，写的、发的就已经算这个任务的
+        assert_eq!(timeline.read_with(cx, |tl, _| tl.shown_session().cloned()), Some(two.id.clone()));
+        workspace.read_with(cx, |ws, _| assert!(ws.loading.is_some() && !ws.load_failed));
+        wait_until(window, cx, &|_, cx| workspace.read(cx).load_failed);
+        let reason = timeline.read_with(cx, |tl, _| tl.load_error()).unwrap();
+        assert!(reason.contains("连上后会自动加载"), "{reason}");
+
+        // 连上之后自己再试一次；没有失败过的不用重来
+        let loads = workspace.read_with(cx, |ws, _| ws.loads);
+        let connected = || UiBatch {
+            connection_state: Some(ConnectionState::Connected {
+                daemon_id: "d".into(),
+                current_seq: 0,
+                daemon_outdated: false,
+            }),
+            ..Default::default()
+        };
+        workspace.update(cx, |ws, cx| {
+            ws.apply_batch(connected(), cx);
+            assert_eq!((ws.loads, ws.load_failed), (loads + 1, false));
+            ws.connection_state = ConnectionState::Connecting;
+            ws.apply_batch(connected(), cx);
+            assert_eq!(ws.loads, loads + 1);
+        });
+        assert_eq!(timeline.read_with(cx, |tl, _| tl.load_error()), None);
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_still_work_after_the_focused_input_is_gone(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        cx.update(|cx| cx.bind_keys(crate::key_bindings()));
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let sess = Session { status: SessionStatus::WaitingApproval, ..task("任务", &ProjectId::new()) };
+        let turn = Turn {
+            id: TurnId::new(),
+            session_id: sess.id.clone(),
+            user_prompt: "问".into(),
+            attachments: vec![],
+            checkpoint_ref: None,
+            provider_session_id: None,
+            status: TurnStatus::WaitingApproval,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            changes: None,
+        };
+        let approval_id = agent_protocol::ApprovalId::new();
+        let item = |decision: agent_protocol::ApprovalDecision| agent_protocol::TimelineItem {
+            id: agent_protocol::ItemId::new(),
+            session_id: sess.id.clone(),
+            turn_id: turn.id.clone(),
+            payload: agent_protocol::TimelineItemPayload::ApprovalRequest {
+                approval_id: approval_id.clone(),
+                tool_name: agent_protocol::QUESTION_TOOL.into(),
+                description: "选哪个？".into(),
+                decision,
+                questions: vec![agent_protocol::Question { question: "选哪个？".into(), ..Default::default() }],
+            },
+            created_at_ms: 0,
+        };
+        let asked = item(agent_protocol::ApprovalDecision::Pending);
+        workspace.update(cx, |ws, cx| {
+            ws.initialized = true;
+            ws.apply_session_update(sess.clone(), cx);
+            ws.select_session(sess.id.clone(), cx);
+        });
+        wait_until(window, cx, &|_, cx| workspace.read(cx).load_failed);
+        timeline.update(cx, |tl, cx| {
+            tl.set_session_snapshot(Some(sess.clone()), vec![turn.clone()], vec![asked.clone()], cx)
+        });
+        let frame = |cx: &mut TestAppContext, act: &dyn Fn(&mut Window, &mut App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        frame(cx, &|window, cx| timeline.update(cx, |tl, cx| tl.focus_answer(window, cx)));
+        // 答完了，卡片连同有焦点的输入框一起消失
+        let answered = agent_protocol::TimelineItem {
+            payload: item(agent_protocol::ApprovalDecision::AllowOnce).payload,
+            ..asked.clone()
+        };
+        timeline.update(cx, |tl, cx| tl.apply_stream_updates(vec![], vec![answered], vec![], cx));
+        // 过一会儿，让焦点回来
+        let settle = |cx: &mut TestAppContext| {
+            frame(cx, &|_, _| {});
+            cx.executor().advance_clock(Duration::from_millis(400));
+            frame(cx, &|_, _| {});
+        };
+        settle(cx);
+        frame(cx, &|window, cx| window.press("secondary-,", cx));
+        workspace.read_with(cx, |ws, _| assert!(ws.settings_open));
+        frame(cx, &|window, cx| workspace.update(cx, |ws, cx| ws.close_settings(window, cx)));
+
+        // 点了确认框的确认，焦点回到原来在用的搜索框，不会被输入框抢走
+        let search = workspace.read_with(cx, |ws, cx| ws.sidebar.read(cx).search_focus(cx));
+        frame(cx, &|window, cx| {
+            window.focus(&search, cx);
+            workspace.update(cx, |ws, cx| ws.confirm_delete_session(sess.id.clone(), window, cx));
+        });
+        let open = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.has_active_dialog(cx)).unwrap()
+        };
+        assert!(open(cx));
+        frame(cx, &|window, cx| window.click("ok", cx));
+        settle(cx);
+        assert!(!open(cx));
+        assert!(cx.update_window(window.into(), |_, window, _| search.is_focused(window)).unwrap());
+    }
+
+    #[gpui_kit::test]
+    fn taking_back_a_queued_message_never_loses_it(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let sess = task("任务", &ProjectId::new());
+        workspace.update(cx, |ws, cx| {
+            ws.apply_session_update(sess.clone(), cx);
+            ws.select_session(sess.id.clone(), cx);
+        });
+        let message = || Message { prompt: "排队的".into(), attachments: vec![], sent_at: Instant::now() };
+        // 输入框里的、输入框上方没发出去的、弹出的通知数
+        let seen = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let (text, unsent) = timeline.read_with(cx, |tl, cx| (tl.written(cx), tl.unsent_state()));
+                (text, unsent.into_iter().map(|(text, _)| text).collect::<Vec<_>>(), window.notifications(cx).len())
+            })
+            .unwrap()
+        };
+        let none: Vec<String> = vec![];
+
+        // 没连上：什么都没发生，它还在排队，说一声就行
+        let turn_id = TurnId::new();
+        timeline.update(cx, |_, cx| {
+            cx.emit(TimelineEvent::TakeFromQueue {
+                session_id: sess.id.clone(),
+                turn_id: turn_id.clone(),
+                edit: Some(message()),
+            })
+        });
+        wait_until(window, cx, &|window, cx| window.notifications(cx).len() == 1);
+        assert_eq!(seen(cx), (String::new(), none.clone(), 1));
+
+        let answered = |cx: &mut TestAppContext, edit: Option<Message>, removed: Result<(), ClientError>| {
+            cx.update_window(window.into(), |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.taken_from_queue(sess.id.clone(), turn_id.clone(), edit, removed, window, cx)
+                })
+            })
+            .unwrap();
+        };
+        // 刚好开始执行了：不放回输入框，免得又发一遍
+        let refused = || Err(ClientError::Rpc(agent_protocol::RpcError::internal("这条消息已经不在排队了")));
+        answered(cx, Some(message()), refused());
+        assert_eq!(seen(cx), (String::new(), none.clone(), 2));
+        // 说不准有没有拿掉：内容留在输入框上方
+        answered(cx, Some(message()), Err(ClientError::Disconnected));
+        assert_eq!(seen(cx), (String::new(), vec!["排队的".to_string()], 2));
+        // 拿掉了：放回输入框；只是删除的话不放
+        answered(cx, None, Ok(()));
+        assert_eq!(seen(cx).0, "");
+        answered(cx, Some(message()), Ok(()));
+        assert_eq!(seen(cx).0, "排队的");
     }
 
     #[test]

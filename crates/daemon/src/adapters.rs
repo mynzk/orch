@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use agent_protocol::{
     AccessModeInfo, ApprovalDecision, ApprovalId, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId,
-    ProviderInfo, ServerEvent, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, ToolStatus, TurnId,
+    ProviderInfo, Question, ServerEvent, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, ToolStatus, TurnId,
     TurnStatus,
 };
 use anyhow::{bail, Result};
@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 use self::session_log::SessionLog;
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
-use crate::runner::{ApprovalBroker, PendingApproval};
+use crate::runner::{ApprovalBroker, PendingApproval, Resolution};
 
 #[derive(Clone)]
 pub struct AdapterContext {
@@ -142,12 +142,26 @@ impl TurnEmitter {
         .await
     }
 
-    pub async fn emit_notice(&self, level: &str, message: impl Into<String>) -> Result<()> {
+    pub async fn emit_notice(&self, level: &str, message: impl Into<String>) -> Result<ItemId> {
         self.insert_item(TimelineItemPayload::SystemNotice {
             level: level.into(),
             message: message.into(),
         })
-        .await?;
+        .await
+    }
+
+    /// 改写一条已经发出的提示，比如重试到第几次了
+    pub async fn update_notice(&self, item_id: &ItemId, level: &str, message: String) -> Result<()> {
+        let updated = {
+            let mut items = self.items.lock().await;
+            let Some(item) = items.get_mut(item_id) else {
+                return Ok(());
+            };
+            item.payload = TimelineItemPayload::SystemNotice { level: level.into(), message };
+            item.clone()
+        };
+        self.db.update_timeline_payload(item_id.clone(), updated.payload.clone()).await?;
+        let _ = self.bus.emit(ServerEvent::TimelineItemUpdated { item: updated }).await;
         Ok(())
     }
 
@@ -310,18 +324,40 @@ impl TurnEmitter {
         &self,
         tool_name: &str,
         description: &str,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<ApprovalDecision> {
-        if *cancel_rx.borrow() {
-            bail!("cancelled before approval");
-        }
-
         if self
             .approvals
             .is_session_allowed(&self.session_id, tool_name)
             .await
         {
             return Ok(ApprovalDecision::AllowSession);
+        }
+        let resolution = self.ask_user(tool_name, description, Vec::new(), cancel_rx).await?;
+        Ok(resolution.decision)
+    }
+
+    /// 把 Agent 的问题交给用户，等到回答、跳过或任务被取消。返回同样的问题，答了的填上了回答
+    pub async fn ask_questions(
+        &self,
+        tool_name: &str,
+        questions: Vec<Question>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Vec<Question>> {
+        let asked: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
+        let description = asked.join("\n");
+        Ok(self.ask_user(tool_name, &description, questions, cancel_rx).await?.questions)
+    }
+
+    async fn ask_user(
+        &self,
+        tool_name: &str,
+        description: &str,
+        questions: Vec<Question>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Resolution> {
+        if *cancel_rx.borrow() {
+            bail!("cancelled before approval");
         }
 
         let approval_id = ApprovalId::new();
@@ -331,6 +367,7 @@ impl TurnEmitter {
                 tool_name: tool_name.to_string(),
                 description: description.to_string(),
                 decision: ApprovalDecision::Pending,
+                questions: questions.clone(),
             })
             .await?;
 
@@ -344,6 +381,7 @@ impl TurnEmitter {
                     item_id,
                     tool_name: tool_name.to_string(),
                     description: description.to_string(),
+                    questions,
                     tx,
                 },
             )
@@ -393,6 +431,94 @@ impl TurnEmitter {
             }
         }
     }
+}
+
+/// 正在重试的提示。它只说明眼下在等什么，这一轮结束后和其他过程一起收起来；
+/// 用户必须看到的用 "warn" 或 "error"
+const RETRYING: &str = "retrying";
+/// 正在重试的提示里，原因和次数之间的这几个字
+const RETRY_MARK: &str = "，正在重试（第 ";
+
+/// 第几次重试，最多几次
+pub type RetryCount = (u64, Option<u64>);
+
+/// 接口暂时出错，CLI 正在自己重试。可能要等几分钟，得让用户知道在等什么；
+/// 每次重试都改写同一条提示，不刷屏
+#[derive(Default)]
+pub struct RetryNotice {
+    current: Option<(ItemId, String, u64)>,
+}
+
+impl RetryNotice {
+    /// 又要重试了：`reason` 是出了什么错；CLI 没说是第几次的话自己数
+    pub async fn retrying(&mut self, emitter: &TurnEmitter, reason: &str, count: Option<RetryCount>) -> Result<()> {
+        let (known, last) = match self.current.take() {
+            Some((item_id, _, attempt)) => (Some(item_id), attempt),
+            None => (None, 0),
+        };
+        let (attempt, limit) = count.unwrap_or((last + 1, None));
+        let limit = limit.map(|limit| format!("，最多 {limit} 次")).unwrap_or_default();
+        let message = format!("{reason}{RETRY_MARK}{attempt} 次{limit}）");
+        let item_id = match known {
+            Some(item_id) => {
+                emitter.update_notice(&item_id, RETRYING, message.clone()).await?;
+                item_id
+            }
+            None => emitter.emit_notice(RETRYING, message.clone()).await?,
+        };
+        self.current = Some((item_id, message, attempt));
+        Ok(())
+    }
+
+    /// 不再重试了，不管是恢复了、放弃了还是被停止了
+    pub async fn settle(&mut self, emitter: &TurnEmitter) {
+        if let Some((item_id, message, _)) = self.current.take() {
+            let _ = emitter.update_notice(&item_id, "info", retried(&message)).await;
+        }
+    }
+}
+
+/// 「…，正在重试（第 3 次，最多 10 次）」不再重试之后，改成「…，重试了 3 次」
+fn retried(message: &str) -> String {
+    let Some((reason, count)) = message.rsplit_once(RETRY_MARK) else {
+        return message.to_string();
+    };
+    let attempt = count.split(' ').next().unwrap_or_default();
+    format!("{reason}，重试了 {attempt} 次")
+}
+
+/// 后台服务退出时正在重试的提示，没有人再去改写它了。不是这种提示就什么也不做
+pub fn settle_left_over_retry(payload: &mut TimelineItemPayload) -> bool {
+    match payload {
+        TimelineItemPayload::SystemNotice { level, message } if level == RETRYING => {
+            *level = "info".into();
+            *message = retried(message);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 出错时给用户看的话：先用中文说清是什么问题、该怎么办，再附上 CLI 的原话
+pub fn explain_error(advice: Option<&str>, original: &str) -> String {
+    match (advice, original.trim()) {
+        (Some(advice), "") => advice.to_string(),
+        (Some(advice), original) => format!("{advice}\n{original}"),
+        (None, original) => original.to_string(),
+    }
+}
+
+/// CLI 没有说明原因就退出了。`stderr` 里可能有线索，太长时只留结尾
+pub fn unexpected_exit(name: &str, status: std::process::ExitStatus, stderr: &str) -> String {
+    const MAX_CHARS: usize = 2000;
+    let how = match status.code() {
+        Some(code) => format!("{name} 意外退出（退出码 {code}）"),
+        None => format!("{name} 被系统结束了（{status}）"),
+    };
+    let stderr = stderr.trim();
+    let skipped = stderr.chars().count().saturating_sub(MAX_CHARS);
+    let tail: String = stderr.chars().skip(skipped).collect();
+    explain_error(Some(&how), &tail)
 }
 
 /// 还在输出的正文或思考
@@ -565,4 +691,107 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 用一个脚本冒充 CLI 跑一轮，看它的输出变成了什么
+#[cfg(all(test, unix))]
+pub mod testing {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use agent_protocol::{Project, ProjectId, Session, Turn as TurnRecord};
+
+    use super::*;
+
+    pub struct Turn {
+        dir: PathBuf,
+        db: Database,
+        session_id: SessionId,
+        turn_id: TurnId,
+        pub cli: PathBuf,
+        pub emitter: TurnEmitter,
+    }
+
+    impl Turn {
+        /// `resumes` 是这个任务之前的会话
+        pub async fn start(script: &str, resumes: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("orch-adapter-{}", TurnId::new().as_str()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cli = dir.join("cli");
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let db = Database::open(&dir.join("state.db")).unwrap();
+            let (project_id, session_id, turn_id) = (ProjectId::new(), SessionId::new(), TurnId::new());
+            let project = Project {
+                id: project_id.clone(),
+                name: "repo".into(),
+                root_path: dir.to_string_lossy().into(),
+                created_at_ms: 0,
+            };
+            db.insert_project(project).await.unwrap();
+            let session = Session {
+                id: session_id.clone(),
+                project_id,
+                title: String::new(),
+                provider_id: ProviderId::ClaudeCode,
+                model: String::new(),
+                reasoning_effort: String::new(),
+                access_mode: String::new(),
+                worktree_path: None,
+                provider_session_id: Some(resumes.into()),
+                status: SessionStatus::Running,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                context_usage: None,
+            };
+            db.insert_session(session).await.unwrap();
+            let turn = TurnRecord {
+                id: turn_id.clone(),
+                session_id: session_id.clone(),
+                user_prompt: String::new(),
+                attachments: Vec::new(),
+                checkpoint_ref: None,
+                provider_session_id: None,
+                status: TurnStatus::Running,
+                created_at_ms: 0,
+                finished_at_ms: None,
+                changes: None,
+            };
+            db.insert_turn(turn).await.unwrap();
+            let bus = EventBus::new(db.clone());
+            let approvals = ApprovalBroker::default();
+            let emitter = TurnEmitter::new(db.clone(), bus, approvals, session_id.clone(), turn_id.clone());
+            Self { dir, db, session_id, turn_id, cli, emitter }
+        }
+
+        pub fn context(&self, prompt: &str) -> AdapterContext {
+            AdapterContext {
+                session_id: self.session_id.clone(),
+                turn_id: self.turn_id.clone(),
+                workdir: self.dir.clone(),
+                prompt: prompt.into(),
+                attachments: Vec::new(),
+                model: String::new(),
+                reasoning_effort: String::new(),
+                access_mode: String::new(),
+                provider_session_id: Some("old".into()),
+            }
+        }
+
+        /// 任务现在用的是哪个会话，以及这一轮留下的正文和提示
+        pub async fn finish(self) -> (Option<String>, Vec<String>) {
+            let session = self.db.get_session(self.session_id.clone()).await.unwrap().unwrap();
+            let (_, items) = self.db.get_session_timeline(self.session_id).await.unwrap();
+            let said = items
+                .into_iter()
+                .filter_map(|item| match item.payload {
+                    TimelineItemPayload::AssistantText { text, .. } => Some(text),
+                    TimelineItemPayload::SystemNotice { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let _ = std::fs::remove_dir_all(&self.dir);
+            (session.provider_session_id, said)
+        }
+    }
 }

@@ -65,6 +65,11 @@ pub struct SidebarPane {
 impl EventEmitter<SidebarEvent> for SidebarPane {}
 
 impl SidebarPane {
+    #[cfg(test)]
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.search.read(cx).focus_handle(cx)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
         let sub = cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {

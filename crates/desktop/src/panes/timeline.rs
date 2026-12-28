@@ -1,6 +1,8 @@
 mod activity;
+mod ask;
 mod command_menu;
 mod context_meter;
+mod drafts;
 mod question_rail;
 mod transcript;
 
@@ -32,7 +34,9 @@ use gpui_kit::*;
 
 pub use self::command_menu::CommandTarget;
 use self::activity::EditDiff;
+use self::ask::AnswerForm;
 use self::command_menu::CommandMenu;
+use self::drafts::{Draft, Saving};
 use self::transcript::{format_duration, now_ms};
 use crate::bridge::CoalescedDelta;
 use crate::panes::model_picker::{ModelEntry, ModelKey, ModelPicker, ModelPickerEvent, NO_AGENT};
@@ -289,7 +293,7 @@ fn thumbnail(path: &Path, edge: f32, border: Hsla) -> Img {
 }
 
 /// 发出的一条消息
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Message {
     pub prompt: String,
     pub attachments: Vec<String>,
@@ -343,6 +347,14 @@ pub enum TimelineEvent {
     ResolveApproval {
         approval_id: ApprovalId,
         decision: ApprovalDecision,
+        /// Agent 提问时，按顺序对每个问题的回答；空串表示没答
+        answers: Vec<String>,
+    },
+    /// 把一条排队的消息拿掉。要修改的话，拿掉之后把 `edit` 放回输入框
+    TakeFromQueue {
+        session_id: SessionId,
+        turn_id: TurnId,
+        edit: Option<Message>,
     },
     /// 打开了指令菜单，需要当前 Agent 的指令列表
     ListCommands(CommandTarget),
@@ -385,6 +397,20 @@ pub struct TimelinePane {
     /// 输入框上方的一行错误提示（图片保存失败、未选项目等）
     composer_error: Option<SharedString>,
     unsent: Vec<Unsent>,
+    /// 别的任务写到一半的内容；None 是「新建任务」页的
+    drafts: HashMap<Option<SessionId>, Draft>,
+    /// 刚换了任务，它的草稿等着写进输入框
+    restoring: Option<String>,
+    /// 正在存的图片
+    saving: Vec<Saving>,
+    /// 一共存过几批，用作编号
+    saves: usize,
+    /// 按了发送，但图片还没存好：存好就发
+    submit_when_saved: Option<SubmitMode>,
+    /// 正在填的对 Agent 提问的回答
+    answer_forms: HashMap<ApprovalId, AnswerForm>,
+    /// 对话为什么没有加载出来
+    load_error: Option<SharedString>,
     /// 随消息发出过、又放回输入框的图片。那条消息也许其实已经送到，所以不能删它们的文件
     sent_attachments: HashSet<PathBuf>,
     attachments_dir: PathBuf,
@@ -426,20 +452,17 @@ impl TimelinePane {
             cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
         let access_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
 
-        let sub_enter = cx.subscribe_in(&composer, window, |this, state, ev, window, cx| {
+        let sub_enter = cx.subscribe_in(&composer, window, |this, _, ev, window, cx| {
             if let InputEvent::PressEnter { secondary, shift } = ev {
                 if *shift {
                     return;
                 }
-                let text = state.read(cx).value().to_string();
                 let mode = if *secondary {
                     SubmitMode::SteerInterrupt
                 } else {
                     SubmitMode::NormalOrQueue
                 };
-                if this.submit_text(text, mode, cx) {
-                    state.update(cx, |s, cx| s.set_value("", window, cx));
-                }
+                this.submit_composer(mode, window, cx);
             }
         });
 
@@ -499,6 +522,13 @@ impl TimelinePane {
             attachments: Vec::new(),
             composer_error: None,
             unsent: Vec::new(),
+            drafts: HashMap::new(),
+            restoring: None,
+            saving: Vec::new(),
+            saves: 0,
+            submit_when_saved: None,
+            answer_forms: HashMap::new(),
+            load_error: None,
             sent_attachments: HashSet::new(),
             attachments_dir,
             projects: Vec::new(),
@@ -689,7 +719,9 @@ impl TimelinePane {
             self.open_turns.clear();
             self.open_changes.clear();
             self.detail_scrolls.get_mut().clear();
+            self.switch_draft(session.as_ref().map(|s| &s.id), cx);
         }
+        self.load_error = None;
         self.edit_diffs.get_mut().clear();
         self.hold_until = None;
         self.session = session;
@@ -700,6 +732,20 @@ impl TimelinePane {
         self.hovered_question = None;
         self.follow_bottom = true;
         self.sync_command_menu(cx);
+        cx.notify();
+    }
+
+    /// 对话没有加载出来：说明原因，不要看上去像个空任务。重新加载时收掉
+    pub fn set_load_error(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
+        self.load_error = reason;
+        cx.notify();
+    }
+
+    /// 排队的一轮被拿掉了
+    pub fn remove_turn(&mut self, turn_id: &TurnId, cx: &mut Context<Self>) {
+        self.turns.retain(|turn| &turn.id != turn_id);
+        self.items.retain(|item| &item.turn_id != turn_id);
+        self.rebuild_index();
         cx.notify();
     }
 
@@ -989,6 +1035,7 @@ impl TimelinePane {
         for unsent in &mut self.unsent {
             unsent.target.take_if(|target| target == session_id);
         }
+        self.drop_draft(session_id);
         cx.notify();
     }
 
@@ -1006,20 +1053,24 @@ impl TimelinePane {
             .collect()
     }
 
+    /// 输入框里的文字
+    #[cfg(test)]
+    pub fn written(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn load_error(&self) -> Option<SharedString> {
+        self.load_error.clone()
+    }
+
     /// 把没发出去的一条写回输入框，已经在写的内容保留
     fn put_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.unsent.len() {
             return;
         }
-        let Message { prompt, attachments, .. } = self.unsent.remove(ix).message;
-        self.sent_attachments.extend(attachments.iter().map(PathBuf::from));
-        self.attachments.extend(attachments.into_iter().map(PathBuf::from));
-        self.composer.update(cx, |s, cx| {
-            let gap = if s.value().is_empty() { "" } else { "\n" };
-            s.insert(format!("{gap}{prompt}"), window, cx);
-        });
-        self.focus_composer(window, cx);
-        cx.notify();
+        let Unsent { target, message, .. } = self.unsent.remove(ix);
+        self.take_back(target.as_ref(), message, window, cx);
     }
 
     fn render_unsent(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1083,7 +1134,7 @@ impl TimelinePane {
 
     /// 输入框的粘贴钩子：剪贴板里是图片（或图片文件）时收为附件并返回 true，
     /// 否则返回 false 交还给输入框按文本粘贴
-    fn handle_paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    fn handle_paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut images = Vec::new();
         for entry in item.entries() {
             match entry {
@@ -1112,40 +1163,14 @@ impl TimelinePane {
             return false;
         }
 
-        self.composer_error = None;
-        cx.notify();
-        let dir = self.attachments_dir.clone();
-        let save = cx.background_executor().spawn(async move {
-            images
-                .into_iter()
-                .map(|image| store_image(&dir, image))
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let results = save.await;
-            let _ = this.update(cx, |this, cx| {
-                for res in results {
-                    match res {
-                        Ok(path) => this.attachments.push(path),
-                        Err(e) => {
-                            tracing::warn!("failed to attach pasted image: {e:#}");
-                            this.composer_error = Some(format!("图片添加失败：{e}").into());
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.save_images(images, window, cx);
         true
     }
 
     fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.attachments.len() {
             let path = self.attachments.remove(ix);
-            if !self.sent_attachments.contains(&path) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.discard_image(&path);
             cx.notify();
         }
     }
@@ -1322,14 +1347,11 @@ impl TimelinePane {
             s.status == SessionStatus::Running || s.status == SessionStatus::WaitingApproval
         });
         let running_turn = self.active_running_turn();
+        let saving = self.saving_here();
         let pane = cx.weak_entity();
         let submit = |mode: SubmitMode| {
             move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
-                let val = this.composer.read(cx).value().to_string();
-                if this.submit_text(val, mode, cx) {
-                    this.composer
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                }
+                this.submit_composer(mode, window, cx)
             }
         };
 
@@ -1340,7 +1362,7 @@ impl TimelinePane {
             .border_color(border)
             // 有背景图片时输入框略微透出一点，但仍以可读为先
             .bg(crate::settings::panel_bg(cx.theme().background, 0.85, cx))
-            .when(!self.attachments.is_empty(), |el| {
+            .when(!self.attachments.is_empty() || saving > 0, |el| {
                 el.child(h_flex().px_3().pt_3().gap_2().flex_wrap().children(
                     self.attachments.iter().enumerate().map(|(ix, path)| {
                         div()
@@ -1367,7 +1389,15 @@ impl TimelinePane {
                                     })),
                             )
                     }),
-                ))
+                ).children((0..saving).map(|_| {
+                    // 先占好位置，存好了换成缩略图
+                    div()
+                        .size(px(56.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .bg(cx.theme().muted)
+                })))
             })
             .children(self.render_unsent(cx))
             .when_some(self.composer_error.clone(), |el, err| {
@@ -1384,8 +1414,8 @@ impl TimelinePane {
                 Self::command_menu_keys(div().px_1().pt_1(), cx).child(
                     Textarea::new(&self.composer)
                         .appearance(false)
-                        .on_paste(move |item, _, cx| {
-                            pane.update(cx, |this, cx| this.handle_paste(item, cx))
+                        .on_paste(move |item, window, cx| {
+                            pane.update(cx, |this, cx| this.handle_paste(item, window, cx))
                                 .unwrap_or(false)
                         }),
                 ),
@@ -1453,6 +1483,8 @@ impl Render for TimelinePane {
         if self.needs_select_sync {
             self.sync_select_states(window, cx);
         }
+        self.restore_draft(window, cx);
+        self.sync_answer_forms(window, cx);
         let composer = self.render_composer(window, cx);
         let root = v_flex().flex_1().min_w_0().h_full();
 
@@ -1533,6 +1565,19 @@ impl Render for TimelinePane {
                         }))
                         .children(content),
                 )
+                // 同一个任务重新加载失败时，原来的内容还在，不用挡住它
+                .children(self.load_error.clone().filter(|_| self.items.is_empty()).map(|reason| {
+                    v_flex()
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("对话没有加载出来")
+                        .child(div().text_xs().child(reason))
+                }))
                 .children(self.render_question_rail(&blocks, cx))
                 .children(jump),
         )

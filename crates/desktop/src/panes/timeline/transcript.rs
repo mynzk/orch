@@ -130,10 +130,11 @@ impl TimelinePane {
             if matches!(self.items[*ix].payload, TimelineItemPayload::AssistantText { .. }))
     }
 
-    fn is_error(&self, block: &Block) -> bool {
+    /// 报错，以及「Agent 不记得前面的对话了」这类提醒
+    fn must_see(&self, block: &Block) -> bool {
         matches!(block, Block::Item(ix)
             if matches!(&self.items[*ix].payload,
-                TimelineItemPayload::SystemNotice { level, .. } if level == "error"))
+                TimelineItemPayload::SystemNotice { level, .. } if level == "error" || level == "warn"))
     }
 
     /// 现在应该显示的内容，从上到下
@@ -209,14 +210,13 @@ impl TimelinePane {
                     _ => None,
                 })
                 .collect();
-            let folds = body[..answer_start].iter().any(|block| !self.is_error(block));
+            let folds = body[..answer_start].iter().any(|block| !self.must_see(block));
             if folds || status != TurnStatus::Completed {
                 blocks.push(Block::Divider { turn, folds });
             }
             let open = self.open_turns.contains(turn_id);
             for (ix, block) in body.into_iter().enumerate() {
-                // 报错不能藏起来
-                if open || ix >= answer_start || self.is_error(&block) {
+                if open || ix >= answer_start || self.must_see(&block) {
                     blocks.push(block);
                 }
             }
@@ -245,6 +245,7 @@ impl TimelinePane {
         let state = match turn.status {
             TurnStatus::Queued => "排队中",
             TurnStatus::Running => "运行中…",
+            TurnStatus::WaitingApproval if self.is_asking(turn) => "等你回答…",
             TurnStatus::WaitingApproval => "等待审批…",
             TurnStatus::Completed => return spent.unwrap_or_else(|| "已完成".into()),
             TurnStatus::Failed => "失败",
@@ -340,8 +341,12 @@ impl TimelinePane {
             return div().into_any_element();
         };
         let border = cx.theme().border;
-        let sess_id = item.session_id.clone();
-        let turn_id = item.turn_id.clone();
+        let queued = self.turns.iter().any(|t| t.id == item.turn_id && t.status == TurnStatus::Queued);
+        let actions = if queued {
+            self.queued_actions(item, text, attachments, cx)
+        } else {
+            vec![self.rewind_button(item, cx)]
+        };
         v_flex()
             .items_end()
             .gap_1p5()
@@ -363,19 +368,7 @@ impl TimelinePane {
                     .gap_1()
                     .items_center()
                     .justify_end()
-                    .child(
-                        Button::new(SharedString::from(format!("rewind-{}", item.id.as_str())))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Undo2)
-                            .tooltip("回退到此轮之前")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(TimelineEvent::RewindToTurn {
-                                    session_id: sess_id.clone(),
-                                    turn_id: turn_id.clone(),
-                                });
-                            })),
-                    )
+                    .children(actions)
                     .child(
                         div()
                             .max_w(relative(0.85))
@@ -388,6 +381,50 @@ impl TimelinePane {
                     ),
             )
             .into_any_element()
+    }
+
+    fn rewind_button(&self, item: &TimelineItem, cx: &mut Context<Self>) -> Button {
+        let (session_id, turn_id) = (item.session_id.clone(), item.turn_id.clone());
+        Button::new(SharedString::from(format!("rewind-{}", item.id.as_str())))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Undo2)
+            .tooltip("回退到此轮之前")
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(TimelineEvent::RewindToTurn { session_id: session_id.clone(), turn_id: turn_id.clone() });
+            }))
+    }
+
+    /// 还没轮到的消息，可以拿回来改，也可以不要了
+    fn queued_actions(
+        &self,
+        item: &TimelineItem,
+        text: &str,
+        attachments: &[String],
+        cx: &mut Context<Self>,
+    ) -> Vec<Button> {
+        let take = |edit: bool| {
+            let (session_id, turn_id) = (item.session_id.clone(), item.turn_id.clone());
+            let (prompt, attachments) = (text.to_string(), attachments.to_vec());
+            cx.listener(move |_, _: &ClickEvent, _, cx| {
+                cx.emit(TimelineEvent::TakeFromQueue {
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    edit: edit.then(|| Message {
+                        prompt: prompt.clone(),
+                        attachments: attachments.clone(),
+                        sent_at: std::time::Instant::now(),
+                    }),
+                });
+            })
+        };
+        let button = |name: &str| {
+            Button::new(SharedString::from(format!("{name}-{}", item.turn_id.as_str()))).ghost().xsmall()
+        };
+        vec![
+            button("edit-queued").icon(Lucide::Pencil).tooltip("放回输入框修改").on_click(take(true)),
+            button("drop-queued").icon(Lucide::Trash).tooltip("不发了").on_click(take(false)),
+        ]
     }
 
     /// 居中的一行字，两边各一条线。有过程可以展开时整行字能点
@@ -718,14 +755,18 @@ impl TimelinePane {
                 .text_sm()
                 .child(Self::markdown(format!("md-{}", item.id.as_str()), text.clone(), cx))
                 .into_any_element(),
-            TimelineItemPayload::ApprovalRequest { approval_id, tool_name, description, .. } => {
-                self.render_approval(approval_id, tool_name, description, cx)
+            TimelineItemPayload::ApprovalRequest { approval_id, tool_name, description, questions, .. } => {
+                if questions.is_empty() {
+                    self.render_approval(approval_id, tool_name, description, cx)
+                } else {
+                    self.render_questions(approval_id, questions, cx)
+                }
             }
             TimelineItemPayload::SystemNotice { level, message } => div()
                 .text_xs()
                 .text_color(match level.as_str() {
                     "error" => cx.theme().danger,
-                    "warn" => cx.theme().warning,
+                    "warn" | "retrying" => cx.theme().warning,
                     _ => cx.theme().muted_foreground,
                 })
                 .child(message.clone())
@@ -749,7 +790,7 @@ impl TimelinePane {
                 .label(label)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let approval_id = approval_id.clone();
-                    cx.emit(TimelineEvent::ResolveApproval { approval_id, decision });
+                    cx.emit(TimelineEvent::ResolveApproval { approval_id, decision, answers: Vec::new() });
                 }))
         };
         v_flex()
@@ -790,6 +831,7 @@ impl TimelinePane {
         let muted_fg = cx.theme().muted_foreground;
         let elapsed = format_duration(now_ms() - self.started_at(turn), "分");
         let label = match turn.status {
+            TurnStatus::WaitingApproval if self.is_asking(turn) => format!("等你回答 · {elapsed}"),
             TurnStatus::WaitingApproval => format!("等待审批 · {elapsed}"),
             _ => format!("工作中 · {elapsed}"),
         };
@@ -1032,6 +1074,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 description: "rm a.txt".into(),
                 decision,
+                questions: vec![],
             },
         )
     }
@@ -1203,6 +1246,22 @@ mod tests {
         ui.click(cx, copy);
         let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(copied.as_deref(), Some("改好了\n\n测试通过"));
+    }
+
+    #[gpui_kit::test]
+    fn a_warning_stays_in_sight_when_the_turn_folds(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let mut turn = finished(turn(&ui.task, "接着做", TurnStatus::Completed), TurnStatus::Completed, 5000);
+        turn.created_at_ms = 0;
+        // 「Agent 不记得前面的对话了」要一直看得到；重试过几次只是过程
+        let items = |levels: &[&str]| {
+            let notices = levels.iter().map(|level| notice(&turn, level));
+            [question(&turn)].into_iter().chain(notices).chain([answer(&turn, "好")]).collect::<Vec<_>>()
+        };
+        ui.load(cx, &[&turn], items(&["warn", "info"]));
+        assert_eq!(ui.outline(cx), ["问 接着做", "线 用时 5 秒 ›", "提示", "答 好", "尾 1"]);
+        ui.load(cx, &[&turn], items(&["warn"]));
+        assert_eq!(ui.outline(cx), ["问 接着做", "提示", "答 好", "尾 1"]);
     }
 
     #[gpui_kit::test]

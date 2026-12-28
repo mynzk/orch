@@ -238,6 +238,32 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Claude 用来向用户提问的工具
+pub const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// Agent 想让用户回答的一个问题
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    /// 几个字的小标题
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    /// 用户的回答；还没答、或者跳过了为 None
+    #[serde(default)]
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineItemPayload {
@@ -268,6 +294,9 @@ pub enum TimelineItemPayload {
         tool_name: String,
         description: String,
         decision: ApprovalDecision,
+        /// 不是要用工具，而是 Agent 有问题想问。为空就是普通的审批
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<Question>,
     },
     SystemNotice {
         level: String,

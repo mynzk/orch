@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_protocol::{
-    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, ServerEvent, Session,
-    SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
+    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, Question, ServerEvent,
+    Session, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
 };
 use anyhow::{bail, Context, Result};
 use tokio::sync::{oneshot, watch, Mutex};
@@ -30,7 +30,17 @@ pub struct PendingApproval {
     pub item_id: ItemId,
     pub tool_name: String,
     pub description: String,
-    pub tx: oneshot::Sender<ApprovalDecision>,
+    /// 不为空时是 Agent 在提问，等的是回答而不是许可
+    pub questions: Vec<Question>,
+    pub tx: oneshot::Sender<Resolution>,
+}
+
+/// 用户的决定
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    pub decision: ApprovalDecision,
+    /// Agent 提问时：同样的问题，填上了回答
+    pub questions: Vec<Question>,
 }
 
 /// 审批挂起与会话级白名单管理中心
@@ -67,7 +77,8 @@ impl ApprovalBroker {
         decision: ApprovalDecision,
     ) -> Option<PendingApproval> {
         let entry = self.pending.lock().await.remove(id)?;
-        if decision == ApprovalDecision::AllowSession {
+        // 每次问的都不一样，回答过一次不等于以后都不用问
+        if decision == ApprovalDecision::AllowSession && entry.questions.is_empty() {
             self.session_allows
                 .lock()
                 .await
@@ -185,6 +196,10 @@ impl TurnRunner {
         .await?;
         Ok(match kept {
             Some((Ok(Kept::Same), id)) => (Some(id), AgentMemory::InSync),
+            // 当时在另一个会话里、现在找不到了：中途换了新会话，新的里面没有之前的对话
+            Some((Ok(Kept::Nothing), id)) if recorded.as_ref().is_some_and(|recorded| *recorded != id) => {
+                (None, AgentMemory::Forgotten)
+            }
             Some((Ok(Kept::Nothing), _)) => (None, AgentMemory::InSync),
             Some((Ok(Kept::Copy(copy)), _)) => (Some(copy), AgentMemory::InSync),
             Some((Err(e), id)) => {
@@ -239,6 +254,7 @@ impl TurnRunner {
         &self,
         approval_id: ApprovalId,
         decision: ApprovalDecision,
+        answers: Vec<String>,
     ) -> Result<()> {
         if decision == ApprovalDecision::Pending {
             bail!("cannot resolve approval with pending decision");
@@ -248,11 +264,17 @@ impl TurnRunner {
             bail!("approval request not found or already resolved");
         };
 
+        let mut questions = entry.questions;
+        for (question, answer) in questions.iter_mut().zip(answers) {
+            let answer = answer.trim();
+            question.answer = (!answer.is_empty()).then(|| answer.to_string());
+        }
         let updated_payload = TimelineItemPayload::ApprovalRequest {
             approval_id,
             tool_name: entry.tool_name,
             description: entry.description,
             decision,
+            questions: questions.clone(),
         };
         self.db
             .update_timeline_payload(entry.item_id.clone(), updated_payload.clone())
@@ -292,7 +314,7 @@ impl TurnRunner {
         }
 
         // 唤醒挂起在 oneshot 上的 Adapter 任务
-        let _ = entry.tx.send(decision);
+        let _ = entry.tx.send(Resolution { decision, questions });
         Ok(())
     }
 
@@ -404,6 +426,8 @@ impl TurnRunner {
 
         let run_res = if *cancel_rx.borrow() {
             Err(anyhow::anyhow!("cancelled before the agent started"))
+        } else if !workdir.is_dir() {
+            Err(anyhow::anyhow!("找不到工作目录 {}。它可能被移动、改名或删除了", workdir.display()))
         } else if let Some(adapter) = self.adapters.get(&session.provider_id) {
             let ctx = AdapterContext {
                 session_id: session_id.clone(),
@@ -469,7 +493,7 @@ impl TurnRunner {
 mod tests {
     use agent_protocol::{
         DiffScope, Project, ProjectId, RpcMethod, RpcResponseData, RpcResult, Session, SubmitMode,
-        DIFF_NO_CHECKPOINT,
+        DIFF_NO_CHECKPOINT, QUESTION_TOOL,
     };
     use async_trait::async_trait;
 
@@ -541,8 +565,19 @@ mod tests {
                         let text = format!("{:?} {:?}", a?, b?);
                         emitter.start_assistant_text(text, false).await?;
                     }
+                    None if line == "提问" => {
+                        let question = |text: &str| Question { question: text.into(), ..Default::default() };
+                        let asked = vec![question("用哪个？"), question("还要什么？")];
+                        let answered = emitter.ask_questions(QUESTION_TOOL, asked, cancel.clone()).await?;
+                        let answers: Vec<_> = answered.iter().map(|q| q.answer.as_deref().unwrap_or("没答")).collect();
+                        emitter.start_assistant_text(answers.join("、"), false).await?;
+                    }
                     None if line == "记得什么" => {
                         emitter.start_assistant_text(heard.join("、"), false).await?;
+                    }
+                    None if line == "正在重试" => {
+                        let mut retries = crate::adapters::RetryNotice::default();
+                        retries.retrying(&emitter, "服务太忙", Some((3, Some(10)))).await?;
                     }
                     None if line == "说到一半" => {
                         let text = emitter.start_assistant_text(String::new(), true).await?;
@@ -681,11 +716,12 @@ mod tests {
         let session = new_session(&before, &base).await;
         let done = submit(&before, &session, "看看就行").await;
         wait_until_idle(&before, &session).await;
-        let running = submit(&before, &session, "说到一半").await;
+        let running = submit(&before, &session, "正在重试\n说到一半").await;
         let queued = submit(&before, &session, "never.txt=1").await;
         wait_for_event(&before, "\"delta\":\"一半\"").await;
         let (_, old_items) = before.db.get_session_timeline(session.id.clone()).await.unwrap();
-        assert_eq!(texts(&old_items, &running), (vec![String::new()], true));
+        let retrying = "服务太忙，正在重试（第 3 次，最多 10 次）".to_string();
+        assert_eq!(texts(&old_items, &running), (vec![retrying, String::new()], true));
         let stuck = before.db.get_session(session.id.clone()).await.unwrap().unwrap();
         assert_eq!(stuck.status, SessionStatus::Running);
         let last_seq = before.db.current_seq().await.unwrap();
@@ -709,8 +745,9 @@ mod tests {
                 (queued.id.clone(), TurnStatus::Cancelled, None),
             ]
         );
-        // 已经输出的半句话还在
-        assert_eq!(texts(&items, &running), (vec!["说到一半".into(), "已中断".into()], false));
+        // 已经输出的半句话还在；不能还说着「正在重试」
+        let left = vec!["服务太忙，重试了 3 次".into(), "说到一半".into(), "已中断".into()];
+        assert_eq!(texts(&items, &running), (left, false));
         assert_eq!(texts(&items, &queued), (vec!["没有执行".into()], false));
         assert_eq!(texts(&items, &done), (vec![], false));
         let closed = after.db.get_session(session.id.clone()).await.unwrap().unwrap();
@@ -725,6 +762,8 @@ mod tests {
         assert!(has(&|e| matches!(e, ServerEvent::SessionUpdated { session } if session.status == SessionStatus::Idle)));
         assert!(has(&|e| matches!(e, ServerEvent::TimelineItemUpdated { item }
             if matches!(&item.payload, TimelineItemPayload::AssistantText { text, .. } if text == "说到一半"))));
+        assert!(has(&|e| matches!(e, ServerEvent::TimelineItemUpdated { item }
+            if matches!(&item.payload, TimelineItemPayload::SystemNotice { level, .. } if level == "info"))));
 
         // 没有可收尾的就什么都不做；排队的那条不会自己跑起来，新消息照常执行
         assert_eq!(after.runner.close_unfinished().await.unwrap(), 0);
@@ -825,7 +864,7 @@ mod tests {
         let ids: Vec<ApprovalId> = state.runner.approvals.pending.lock().await.keys().cloned().collect();
         let answer = |id: &ApprovalId| {
             let decision = ApprovalDecision::AllowOnce;
-            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), decision })
+            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), decision, answers: vec![] })
         };
 
         answer(&ids[0]).await;
@@ -837,6 +876,110 @@ mod tests {
         let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
         assert_eq!(turns[0].status, TurnStatus::Completed);
         assert_eq!(texts(&items, &turn), (vec!["AllowOnce AllowOnce".into()], false));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn answers_reach_the_agent_and_stay_in_the_conversation() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+
+        // 回答一部分；回答成「始终允许」也只管这一次；跳过
+        let cases: [(ApprovalDecision, &[&str], &str); 3] = [
+            (ApprovalDecision::AllowOnce, &["SQLite", " "], "SQLite、没答"),
+            (ApprovalDecision::AllowSession, &["随便", "测试, 文档"], "随便、测试, 文档"),
+            (ApprovalDecision::Deny, &[], "没答、没答"),
+        ];
+        for (decision, answers, heard) in cases {
+            let turn = submit(&state, &session, "提问").await;
+            let approval_id = loop {
+                if let Some(id) = state.runner.approvals.pending.lock().await.keys().next() {
+                    break id.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
+            call(&state, RpcMethod::ResolveApproval { approval_id, decision, answers }).await;
+            wait_until_idle(&state, &session).await;
+
+            let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            assert_eq!(texts(&items, &turn), (vec![heard.into()], false));
+            let kept = items.iter().find_map(|item| match &item.payload {
+                TimelineItemPayload::ApprovalRequest { questions, description, .. } if item.turn_id == turn.id => {
+                    let answers: Vec<_> = questions.iter().map(|q| q.answer.as_deref().unwrap_or("没答")).collect();
+                    Some((description.clone(), answers.join("、")))
+                }
+                _ => None,
+            });
+            assert_eq!(kept, Some(("用哪个？\n还要什么？".into(), heard.into())));
+        }
+
+        // 停止时还没回答：这一轮取消，不会当成跳过让 Agent 接着做
+        let turn = submit(&state, &session, "提问").await;
+        while state.runner.approvals.pending.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let cancel = RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id.clone() };
+        call(&state, cancel).await;
+        wait_until_idle(&state, &session).await;
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert_eq!(turns.last().unwrap().status, TurnStatus::Cancelled);
+        assert_eq!(texts(&items, &turn), (vec![], false));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_can_be_taken_back_until_its_turn_comes() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let running = submit(&state, &session, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        let unwanted = submit(&state, &session, "unwanted.txt=1").await;
+        let wanted = submit(&state, &session, "wanted.txt=1").await;
+
+        let remove = |turn: &Turn, session_id: &SessionId| {
+            let turn_id = turn.id.clone();
+            dispatch(state.clone(), RpcMethod::RemoveQueuedTurn { session_id: session_id.clone(), turn_id })
+        };
+        let refused = |result: RpcResult| match result {
+            RpcResult::Err { error } => assert_eq!(error.message, "这条消息已经不在排队了"),
+            RpcResult::Ok { .. } => panic!("removed"),
+        };
+        // 正在执行的拿不掉，别的任务的也拿不掉
+        refused(remove(&running, &session.id).await);
+        refused(remove(&unwanted, &SessionId::new()).await);
+        assert!(matches!(remove(&unwanted, &session.id).await, RpcResult::Ok { .. }));
+        refused(remove(&unwanted, &session.id).await);
+        wait_for_event(&state, &format!("\"turn_removed\",\"session_id\":\"{}\"", session.id.as_str())).await;
+
+        let cancel = RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: running.id.clone() };
+        call(&state, cancel).await;
+        wait_until_idle(&state, &session).await;
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        let ids: Vec<_> = turns.iter().map(|turn| turn.id.clone()).collect();
+        assert_eq!(ids, [running.id, wanted.id]);
+        assert!(items.iter().all(|item| item.turn_id != unwanted.id));
+        assert!(base.join("wanted.txt").exists() && !base.join("unwanted.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_project_folder_is_named_as_the_reason() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let folder = base.join("project");
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &folder).await;
+        let turn = submit(&state, &session, "a.txt=1").await;
+        wait_until_idle(&state, &session).await;
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert_eq!(turns[0].status, TurnStatus::Failed);
+        let (said, _) = texts(&items, &turn);
+        assert!(said[0].starts_with(&format!("找不到工作目录 {}", folder.display())), "{said:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

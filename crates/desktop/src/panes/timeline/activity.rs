@@ -26,6 +26,7 @@ pub(super) enum ActivityKind {
     Plan,
     Subtask,
     Question,
+    Answer,
     Approval,
     Tool,
 }
@@ -62,6 +63,7 @@ impl ActivityKind {
             Self::Plan => "计划更新",
             Self::Subtask => "子任务",
             Self::Question => "提问",
+            Self::Answer => "回答",
             Self::Approval => "审批",
             Self::Tool => "工具调用",
         }
@@ -80,6 +82,7 @@ impl ActivityKind {
             Self::Plan => "计划",
             Self::Subtask => "子任务",
             Self::Question => "提问",
+            Self::Answer => "回答",
             Self::Approval => "审批",
             Self::Tool => "工具",
         }
@@ -96,7 +99,7 @@ impl ActivityKind {
             Self::SearchWeb | Self::OpenPage => Lucide::Globe,
             Self::Plan => Lucide::ListTodo,
             Self::Subtask => Lucide::Bot,
-            Self::Question => Lucide::MessageCircleQuestionMark,
+            Self::Question | Self::Answer => Lucide::MessageCircleQuestionMark,
             Self::Approval => Lucide::ShieldCheck,
             Self::Tool => Lucide::Wrench,
         }
@@ -147,6 +150,18 @@ impl Activity {
                     subject: one_line(&tool_subject(kind, tool_name, input)),
                 }
             }
+            TimelineItemPayload::ApprovalRequest { decision, questions, .. } if !questions.is_empty() => {
+                let answers: Vec<&str> = questions.iter().filter_map(|q| q.answer.as_deref()).collect();
+                Self {
+                    kind: ActivityKind::Answer,
+                    state: if *decision == ApprovalDecision::Pending { unfinished } else { ActivityState::Done },
+                    subject: match decision {
+                        ApprovalDecision::Pending => "没有回答".into(),
+                        _ if answers.is_empty() => "你跳过了提问".into(),
+                        _ => one_line(&format!("你回答了：{}", answers.join("；"))),
+                    },
+                }
+            }
             TimelineItemPayload::ApprovalRequest { tool_name, decision, .. } => Self {
                 kind: ActivityKind::Approval,
                 state: match decision {
@@ -178,7 +193,7 @@ impl Activity {
                     _ => "已思考".into(),
                 };
             }
-            ActivityKind::Approval => return subject.to_string(),
+            ActivityKind::Approval | ActivityKind::Answer => return subject.to_string(),
             ActivityKind::Question => return "向你提问".into(),
             ActivityKind::Command => [
                 "正在运行命令：{}", "已运行命令：{}", "命令执行失败：{}",
@@ -306,7 +321,7 @@ fn tool_subject(kind: ActivityKind, tool_name: &str, input: &Value) -> String {
                 None => tool_name.to_string(),
             };
         }
-        ActivityKind::Thinking | ActivityKind::Approval => None,
+        ActivityKind::Thinking | ActivityKind::Approval | ActivityKind::Answer => None,
     };
     subject.unwrap_or_default().to_string()
 }
@@ -349,6 +364,24 @@ fn edited_files(input: &Value) -> Vec<(&str, &str)> {
         .flatten()
         .filter_map(|change| Some((str_arg(change, "path")?, str_arg(change, "kind").unwrap_or(""))))
         .collect()
+}
+
+/// 提问的内容：每个问题和它的选项
+fn asked(input: &Value) -> String {
+    let questions = input.get("questions").and_then(Value::as_array);
+    let mut lines = Vec::new();
+    for question in questions.into_iter().flatten() {
+        lines.extend(str_arg(question, "question").map(str::to_string));
+        let options = question.get("options").and_then(Value::as_array);
+        lines.extend(options.into_iter().flatten().filter_map(|option| {
+            let label = str_arg(option, "label")?;
+            Some(match str_arg(option, "description") {
+                Some(description) => format!("- {label}：{description}"),
+                None => format!("- {label}"),
+            })
+        }));
+    }
+    lines.join("\n")
 }
 
 /// 计划里的每一项：(状态, 内容)
@@ -442,6 +475,13 @@ pub(super) fn details(payload: &TimelineItemPayload) -> Vec<Detail> {
         TimelineItemPayload::Thinking { text, .. } if !text.trim().is_empty() => {
             vec![Detail::Markdown(text.clone())]
         }
+        TimelineItemPayload::ApprovalRequest { questions, .. } if !questions.is_empty() => {
+            let answered: Vec<String> = questions
+                .iter()
+                .map(|q| format!("{}\n→ {}", q.question, q.answer.as_deref().unwrap_or("没有回答")))
+                .collect();
+            text("问答", &answered.join("\n\n")).into_iter().collect()
+        }
         TimelineItemPayload::ApprovalRequest { description, .. } => {
             text("内容", description).into_iter().collect()
         }
@@ -452,6 +492,11 @@ pub(super) fn details(payload: &TimelineItemPayload) -> Vec<Detail> {
                 ActivityKind::Command => {
                     (text("命令", str_arg(input, "command").unwrap_or_default()), Some(output))
                 }
+                // 回答另有一行，工具的回复说的是同一件事
+                ActivityKind::Question if input.get("questions").is_some_and(Value::is_array) => (
+                    text("问题", &asked(input)),
+                    (*status == ToolStatus::Failed).then_some(output),
+                ),
                 // 改了什么已经一行行列出来了，工具的回复只在出错时有用
                 ActivityKind::Edit => {
                     let files: Vec<String> = edited_files(input)

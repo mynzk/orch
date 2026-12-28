@@ -18,8 +18,8 @@ use tokio::sync::watch;
 use super::process;
 use super::session_log::SessionLog;
 use super::{
-    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
-    AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
+    capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
+    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryCount, RetryNotice, TurnEmitter,
 };
 
 #[derive(Default)]
@@ -329,128 +329,10 @@ impl AgentAdapter for CodexAdapter {
         &self,
         ctx: AdapterContext,
         emitter: TurnEmitter,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
-        let bin = find_binary("codex")
-            .context("codex binary not found in PATH; install Codex CLI first")?;
-
-        let mut cmd = Command::new(bin);
-        cmd.arg("exec").arg("-C").arg(&ctx.workdir).arg("--json");
-        // 不是 Git 仓库时 Codex 默认拒绝运行，怕误伤没有版本记录的文件。项目是用户自己选的，访问范围也在界面上定
-        cmd.arg("--skip-git-repo-check");
-
-        if !ctx.model.is_empty() && ctx.model != "default" {
-            cmd.arg("-m").arg(&ctx.model);
-        }
-        if !ctx.reasoning_effort.is_empty() && ctx.reasoning_effort != "default" {
-            cmd.arg("-c")
-                .arg(format!("model_reasoning_effort={}", ctx.reasoning_effort));
-        }
-
-        // 访问模式就是 CLI 自己的 --sandbox 取值；为空时沿用 CLI 配置里的默认
-        if !ctx.access_mode.is_empty() {
-            cmd.arg("--sandbox").arg(&ctx.access_mode);
-        }
-
-        if let Some(ref thread_id) = ctx.provider_session_id {
-            cmd.arg("resume").arg(thread_id).arg(&ctx.prompt);
-        } else {
-            cmd.arg(&ctx.prompt);
-        }
-        // -i 是变长参数，必须放在 prompt 之后，否则会把 prompt 当成图片路径吞掉
-        for image in &ctx.attachments {
-            cmd.arg("-i").arg(image);
-        }
-
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().context("failed to spawn codex cli")?;
-        let stdout = child.stdout.take().context("missing codex stdout")?;
-        let stderr = child.stderr.take().context("missing codex stderr")?;
-
-        let stderr_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            let mut buf = String::new();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(&line);
-            }
-            buf
-        });
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut ext_items: HashMap<String, ItemId> = HashMap::new();
-        let mut turn_error: Option<String> = None;
-        let mut rollout = Rollout::default();
-
-        let run: Result<_> = async {
-            loop {
-                tokio::select! {
-                    _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-                    line_res = lines.next_line() => {
-                        match line_res? {
-                            None => break,
-                            Some(line) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                                    continue;
-                                };
-                                if let Some(err) =
-                                    handle_codex_line(&v, &emitter, &mut ext_items).await?
-                                {
-                                    turn_error = Some(err);
-                                }
-                                match v.get("type").and_then(Value::as_str) {
-                                    Some("thread.started") => rollout.open(&v),
-                                    Some("item.completed") => rollout.report(&emitter).await,
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // 不再说话了，但可能还没退出
-            let exit = async {
-                let status = child.wait().await?;
-                Ok((status, stderr_handle.await.unwrap_or_default()))
-            };
-            tokio::select! {
-                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-                exit = exit => exit,
-            }
-        }
-        .await;
-        let (status, stderr_text) = match run {
-            Ok(exit) => exit,
-            // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
-            Err(e) => {
-                process::stop(&mut child).await;
-                return Err(e);
-            }
-        };
-        // 最后一次调用的用量可能在最后一条输出之后才写进文件
-        rollout.report(&emitter).await;
-
-        if let Some(err) = turn_error {
-            bail!("codex turn failed: {err}");
-        }
-        if !status.success() {
-            if stderr_text.trim().is_empty() {
-                bail!("codex exited with status {status}");
-            } else {
-                bail!("codex exited with status {status}: {}", stderr_text.trim());
-            }
-        }
-        Ok(())
+        let bin = find_binary("codex").context("没有检测到 Codex。请先安装它，并确认终端里能运行 codex")?;
+        run_turn_with(&bin, ctx, emitter, cancel_rx).await
     }
 
     fn session_log(&self, provider_session_id: &str) -> Option<SessionLog> {
@@ -459,6 +341,228 @@ impl AgentAdapter for CodexAdapter {
             id_keys: &["session_id", "id"],
         })
     }
+}
+
+/// 一个 CLI 进程跑完之后
+enum Finished {
+    Done,
+    /// 要接着聊的会话已经不在了，这条消息还没有送到 Agent 手里
+    SessionGone,
+}
+
+/// 要接着聊的会话找不到、或者记录坏了读不出来时，CLI 在 stderr 里说的话
+const SESSION_GONE_TEXTS: [&str; 2] = ["no rollout found for thread", "failed to read session metadata"];
+const SESSION_GONE_NOTICE: &str = "Codex 找不到这个任务之前的会话了，已经换成新会话继续。\
+     它不记得上面的对话，需要的背景请再说一遍。";
+
+/// 跑完一轮。要接着聊的会话已经不在了，就换一个新会话把这条消息重新发一遍
+async fn run_turn_with(
+    bin: &Path,
+    ctx: AdapterContext,
+    emitter: TurnEmitter,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if let Finished::Done = run_once(bin, &ctx, &emitter, cancel_rx.clone()).await? {
+        return Ok(());
+    }
+    // 只会报错的话，这个任务以后发什么都会失败
+    emitter.emit_notice("warn", SESSION_GONE_NOTICE).await?;
+    let fresh = AdapterContext { provider_session_id: None, ..ctx };
+    run_once(bin, &fresh, &emitter, cancel_rx).await.map(|_| ())
+}
+
+/// 启动一次 CLI，把它的输出转成对话内容，直到它退出
+async fn run_once(
+    bin: &Path,
+    ctx: &AdapterContext,
+    emitter: &TurnEmitter,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Finished> {
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("exec").arg("-C").arg(&ctx.workdir).arg("--json");
+    // 不是 Git 仓库时 Codex 默认拒绝运行，怕误伤没有版本记录的文件。项目是用户自己选的，访问范围也在界面上定
+    cmd.arg("--skip-git-repo-check");
+
+    if !ctx.model.is_empty() && ctx.model != "default" {
+        cmd.arg("-m").arg(&ctx.model);
+    }
+    if !ctx.reasoning_effort.is_empty() && ctx.reasoning_effort != "default" {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort={}", ctx.reasoning_effort));
+    }
+
+    // 访问模式就是 CLI 自己的 --sandbox 取值；为空时沿用 CLI 配置里的默认
+    if !ctx.access_mode.is_empty() {
+        cmd.arg("--sandbox").arg(&ctx.access_mode);
+    }
+
+    if let Some(ref thread_id) = ctx.provider_session_id {
+        cmd.arg("resume").arg(thread_id).arg(&ctx.prompt);
+    } else {
+        cmd.arg(&ctx.prompt);
+    }
+    // -i 是变长参数，必须放在 prompt 之后，否则会把 prompt 当成图片路径吞掉
+    for image in &ctx.attachments {
+        cmd.arg("-i").arg(image);
+    }
+
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().context("Codex 启动不了")?;
+    let stdout = child.stdout.take().context("missing codex stdout")?;
+    let stderr = child.stderr.take().context("missing codex stderr")?;
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&line);
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ext_items: HashMap<String, ItemId> = HashMap::new();
+    let mut turn_error: Option<String> = None;
+    let mut started = false;
+    let mut retries = RetryNotice::default();
+    let mut rollout = Rollout::default();
+
+    let run: Result<_> = async {
+        loop {
+            tokio::select! {
+                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                line_res = lines.next_line() => {
+                    match line_res? {
+                        None => break,
+                        Some(line) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if let Some(err) =
+                                handle_codex_line(&v, emitter, &mut ext_items, &mut retries).await?
+                            {
+                                turn_error = Some(err);
+                            }
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("thread.started") => {
+                                    started = true;
+                                    rollout.open(&v)
+                                }
+                                Some("item.completed") => rollout.report(emitter).await,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 不再说话了，但可能还没退出
+        let exit = async {
+            let status = child.wait().await?;
+            Ok((status, stderr_handle.await.unwrap_or_default()))
+        };
+        tokio::select! {
+            _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+            exit = exit => exit,
+        }
+    }
+    .await;
+    retries.settle(emitter).await;
+    let (status, stderr_text) = match run {
+        Ok(exit) => exit,
+        // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
+        Err(e) => {
+            process::stop(&mut child).await;
+            return Err(e);
+        }
+    };
+    // 最后一次调用的用量可能在最后一条输出之后才写进文件
+    rollout.report(emitter).await;
+
+    if let Some(err) = turn_error {
+        bail!(explain_error(error_advice(&err), &err));
+    }
+    if !status.success() {
+        let resumed = ctx.provider_session_id.is_some() && !started;
+        if resumed && SESSION_GONE_TEXTS.iter().any(|text| stderr_text.contains(text)) {
+            return Ok(Finished::SessionGone);
+        }
+        let words = own_words(&stderr_text);
+        if let Some(advice) = words.and_then(error_advice) {
+            bail!(explain_error(Some(advice), words.unwrap_or_default()));
+        }
+        bail!(unexpected_exit("Codex", status, words.unwrap_or(&stderr_text)));
+    }
+    Ok(Finished::Done)
+}
+
+/// Codex 的报错只有一句话，没有分类。认得出来的说明该怎么办，认不出来的直接显示原话
+fn error_advice(message: &str) -> Option<&'static str> {
+    let has = |texts: &[&str]| texts.iter().any(|text| message.contains(text));
+    if has(&["401 Unauthorized", "Not logged in", "refresh token"]) {
+        Some("Codex 没有登录，或者登录已经失效。在终端运行 codex login 重新登录后再试；用 API Key 的话，检查它是否正确。")
+    } else if has(&["usage limit"]) {
+        Some("Codex 的额度用完了。")
+    } else if has(&["context window"]) {
+        Some("对话太长，超出了模型一次能处理的长度。请新建一个任务。")
+    } else if has(&["429 Too Many Requests"]) {
+        Some("请求太频繁，过一会儿再试。")
+    } else if has(&["stream disconnected", "error sending request", "Connection refused"]) {
+        Some("和 Codex 的服务断开了，检查网络或代理后再试。")
+    } else {
+        None
+    }
+}
+
+/// 启动时 Codex 总会在 stderr 里说几句无关的话，真正的报错从 `Error:` 开始。没有标明的返回 None
+fn own_words(stderr: &str) -> Option<&str> {
+    let mut offset = 0;
+    for line in stderr.split_inclusive('\n') {
+        if line.to_ascii_lowercase().starts_with("error:") {
+            return Some(&stderr[offset..]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Codex 说它在重试：出了什么错，以及第几次、最多几次。不是在重试的返回 None。
+/// 服务出错时是 `Reconnecting... 2/5 (unexpected status 500 …)`；
+/// 连不上时是 `Reconnecting... waiting for network (…)`，没有次数，会一直试下去
+fn parse_reconnect(message: &str) -> Option<(String, Option<RetryCount>)> {
+    let rest = message.strip_prefix("Reconnecting")?.trim_start_matches('.').trim_start();
+    let (first, others) = rest.split_once(' ').unwrap_or((rest, ""));
+    let count = first
+        .split_once('/')
+        .and_then(|(attempt, limit)| Some((attempt.parse().ok()?, Some(limit.parse().ok()?))));
+    let detail = if count.is_some() { others } else { rest }.trim();
+    if ["waiting for network", "Connection failed", "error sending request", "Connection refused"]
+        .iter()
+        .any(|text| detail.contains(text))
+    {
+        return Some(("连不上 Codex 的服务".into(), count));
+    }
+    let detail = detail.strip_prefix('(').and_then(|detail| detail.strip_suffix(')')).unwrap_or(detail);
+    // 网址对用户没有用，留着只会让提示长得看不清
+    let detail = detail.strip_prefix("unexpected status ").unwrap_or(detail);
+    let detail = detail.split_once(", url: ").map_or(detail, |(detail, _)| detail);
+    let reason = match detail {
+        "" => "和 Codex 的服务断开了".into(),
+        detail => format!("Codex 的服务出错（{detail}）"),
+    };
+    Some((reason, count))
 }
 
 /// Codex 自己的会话记录。`--json` 输出里只有整个会话累计的用量，看不出上下文占了多少；
@@ -547,6 +651,7 @@ async fn handle_codex_line(
     v: &Value,
     emitter: &TurnEmitter,
     ext_items: &mut HashMap<String, ItemId>,
+    retries: &mut RetryNotice,
 ) -> Result<Option<String>> {
     let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
     match ev_type {
@@ -566,6 +671,10 @@ async fn handle_codex_line(
                 .to_string();
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             let is_completed = ev_type == "item.completed";
+            // 又有回应了。重试途中它也会说自己换了连接方式，那不算
+            if kind != "error" {
+                retries.settle(emitter).await;
+            }
 
             match kind {
                 "reasoning" => {
@@ -651,8 +760,16 @@ async fn handle_codex_line(
                         id
                     };
                     if is_completed {
+                        let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+                        let status = if failed { ToolStatus::Failed } else { ToolStatus::Succeeded };
+                        let reason = item.pointer("/error/message").and_then(Value::as_str);
                         emitter
-                            .update_tool_call(&item_id, Some(item.clone()), ToolStatus::Succeeded, None)
+                            .update_tool_call(
+                                &item_id,
+                                Some(item.clone()),
+                                status,
+                                reason.filter(|_| failed).map(str::to_string),
+                            )
                             .await?;
                     }
                 }
@@ -664,7 +781,7 @@ async fn handle_codex_line(
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown codex error")
+                .unwrap_or("Codex 报错了，但没有说明原因。")
                 .to_string();
             return Ok(Some(msg));
         }
@@ -672,11 +789,10 @@ async fn handle_codex_line(
             let msg = v
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("codex stream error");
-            if msg.starts_with("Reconnecting") {
-                emitter.emit_notice("info", msg).await?;
-            } else {
-                return Ok(Some(msg.to_string()));
+                .unwrap_or("Codex 报错了，但没有说明原因。");
+            match parse_reconnect(msg) {
+                Some((reason, count)) => retries.retrying(emitter, &reason, count).await?,
+                None => return Ok(Some(msg.to_string())),
             }
         }
         _ => {}
@@ -686,6 +802,89 @@ async fn handle_codex_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_say_what_to_do_and_leave_out_the_noise() {
+        let login = "unexpected status 401 Unauthorized: Incorrect API key provided, url: http://x/v1/responses";
+        assert!(error_advice(login).unwrap().contains("codex login"));
+        assert!(error_advice("You’ve hit your usage limit. Try again at 3pm.").unwrap().contains("额度"));
+        assert!(error_advice("Codex ran out of room in the model's context window.").unwrap().contains("新建"));
+        assert_eq!(error_advice("something new"), None);
+
+        let retry = |message: &str| parse_reconnect(message).map(|(reason, count)| (reason, count.unwrap_or_default()));
+        let refused = "Codex 的服务出错（401 Unauthorized: Incorrect API key provided）".to_string();
+        assert_eq!(retry(&format!("Reconnecting... 2/5 ({login})")), Some((refused, (2, Some(5)))));
+        assert_eq!(retry("Reconnecting... 1/5"), Some(("和 Codex 的服务断开了".into(), (1, Some(5)))));
+        let offline = "Reconnecting... waiting for network (Connection failed: error sending request)";
+        assert_eq!(retry(offline), Some(("连不上 Codex 的服务".into(), (0, None))));
+        assert_eq!(retry(login), None);
+
+        let stderr = "Reading additional input from stdin...\nWARNING: 无关\nError: 真正的原因\n第二行";
+        assert_eq!(own_words(stderr), Some("Error: 真正的原因\n第二行"));
+        assert_eq!(own_words("没有标明的"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_goes_on_in_a_new_session_when_the_old_one_is_gone() {
+        let cli = r#"#!/bin/sh
+case "$*" in
+  *resume*) echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id old (code -32600)' >&2; exit 1;;
+esac
+echo '{"type":"thread.started","thread_id":"new"}'
+echo '{"type":"error","message":"Reconnecting... 1/5"}'
+echo '{"type":"error","message":"Reconnecting... 2/5"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"好的"}}'
+echo '{"type":"turn.completed"}'
+"#;
+        let turn = crate::adapters::testing::Turn::start(cli, "old").await;
+        let (_cancel, cancel_rx) = watch::channel(false);
+        run_turn_with(&turn.cli, turn.context("接着做"), turn.emitter.clone(), cancel_rx).await.unwrap();
+        let (session, said) = turn.finish().await;
+        assert_eq!(session.as_deref(), Some("new"));
+        assert!(said[0].contains("找不到这个任务之前的会话"), "{said:?}");
+        // 重试了两次，只占一条提示
+        assert_eq!(said[1..], ["和 Codex 的服务断开了，重试了 2 次", "好的"]);
+    }
+
+    /// 用假的 CLI 跑一轮，返回报的错，以及留下的正文和提示
+    #[cfg(unix)]
+    async fn run_fake(cli: &str) -> (Option<String>, Vec<String>) {
+        let turn = crate::adapters::testing::Turn::start(cli, "old").await;
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let ran = run_turn_with(&turn.cli, turn.context("你好"), turn.emitter.clone(), cancel_rx).await;
+        (ran.err().map(|e| format!("{e:#}")), turn.finish().await.1)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_for_the_network_takes_up_one_notice() {
+        // 断网时真的 Codex 就是这样说的：先数着次数重试，换一种连接方式，然后一直等网络
+        let cli = r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"error","message":"Reconnecting... 4/5 (stream disconnected before completion: error sending request for url (https://x/v1))"}'
+echo '{"type":"error","message":"Reconnecting... 5/5 (stream disconnected before completion: error sending request for url (https://x/v1))"}'
+echo '{"type":"item.completed","item":{"id":"i0","type":"error","message":"Falling back from WebSockets to HTTPS transport."}}'
+echo '{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}'
+echo '{"type":"error","message":"Reconnecting... waiting for network (Connection failed: error sending request)"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"好的"}}'
+echo '{"type":"turn.completed"}'
+"#;
+        assert_eq!(run_fake(cli).await, (None, vec!["连不上 Codex 的服务，重试了 7 次".into(), "好的".into()]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_login_is_explained_even_when_codex_never_got_going() {
+        let cli = "#!/bin/sh\necho 'Reading additional input from stdin...' >&2\n\
+            echo 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.' >&2\nexit 1\n";
+        let error = run_fake(cli).await.0.unwrap();
+        assert!(error.starts_with("Codex 没有登录") && error.ends_with("set CODEX_API_KEY."), "{error}");
+        // 没有标明是报错的话只当线索，不能拿来下结论
+        let cli = "#!/bin/sh\necho 'failed to refresh models: error sending request' >&2\nexit 3\n";
+        let error = run_fake(cli).await.0.unwrap();
+        assert_eq!(error, "Codex 意外退出（退出码 3）\nfailed to refresh models: error sending request");
+    }
 
     #[test]
     fn context_usage_is_read_from_the_end_of_the_session_file() {

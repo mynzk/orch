@@ -261,6 +261,24 @@ impl DaemonClient {
         }
     }
 
+    /// 拿掉还在排队的一条消息；它已经开始执行时报错
+    pub async fn remove_queued_turn(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(RpcMethod::RemoveQueuedTurn {
+                session_id,
+                turn_id,
+            })
+            .await?
+        {
+            RpcResponseData::Empty => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn cancel_turn(
         &self,
         session_id: SessionId,
@@ -309,11 +327,13 @@ impl DaemonClient {
         &self,
         approval_id: ApprovalId,
         decision: ApprovalDecision,
+        answers: Vec<String>,
     ) -> Result<(), ClientError> {
         match self
             .request(RpcMethod::ResolveApproval {
                 approval_id,
                 decision,
+                answers,
             })
             .await?
         {

@@ -450,6 +450,11 @@ impl InspectorPane {
         }
     }
 
+    pub fn remove_turn(&mut self, turn_id: &TurnId, cx: &mut Context<Self>) {
+        self.turns.retain(|turn| &turn.id != turn_id);
+        cx.notify();
+    }
+
     /// 现在选的比较范围；取改动时要带上它
     pub fn scope(&self) -> DiffScope {
         self.scope.clone()

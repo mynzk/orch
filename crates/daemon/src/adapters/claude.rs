@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_protocol::{
-    ApprovalDecision, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo,
-    ReasoningEffortInfo, ToolStatus,
+    ApprovalDecision, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo, Question,
+    QuestionOption, ReasoningEffortInfo, ToolStatus, QUESTION_TOOL,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -20,8 +20,8 @@ use tokio::sync::{watch, Mutex};
 use super::process;
 use super::session_log::SessionLog;
 use super::{
-    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
-    AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
+    capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
+    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryNotice, TurnEmitter,
 };
 
 #[derive(Default)]
@@ -82,7 +82,7 @@ impl ControlSession {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .context("failed to spawn claude cli")?;
+            .context("Claude Code 启动不了")?;
         let stdin = child.stdin.take().context("missing claude stdin")?;
         let stdout = child.stdout.take().context("missing claude stdout")?;
         Ok(Self {
@@ -353,6 +353,33 @@ async fn discover_uncached() -> (ProviderInfo, bool) {
     (info, complete)
 }
 
+/// 找不到要接着聊的会话时 CLI 说的话。新版本另外给了原因代码
+const SESSION_GONE_TEXT: &str = "No conversation found with session ID";
+const SESSION_GONE_NOTICE: &str =
+    "Claude 找不到这个任务之前的会话了（它会定期清理旧会话），已经换成新会话继续。\
+     它不记得上面的对话，需要的背景请再说一遍。";
+
+/// 一个 CLI 进程跑完之后
+enum Finished {
+    Done,
+    /// 要接着聊的会话已经不在了，这条消息还没有送到 Agent 手里
+    SessionGone,
+}
+
+/// 一轮里从 CLI 输出攒下来的状态
+#[derive(Default)]
+struct TurnState {
+    active_blocks: HashMap<u64, ActiveBlock>,
+    tool_calls_by_id: HashMap<String, ItemId>,
+    last_call: ModelCall,
+    retries: RetryNotice,
+    /// 最近一次接口报错属于哪一类
+    api_error: Option<String>,
+    /// 这一轮为什么失败
+    error: Option<String>,
+    session_gone: bool,
+}
+
 enum ActiveBlock {
     Thinking(ItemId),
     Text(ItemId),
@@ -385,170 +412,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
         &self,
         ctx: AdapterContext,
         emitter: TurnEmitter,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
-        let bin = find_binary("claude")
-            .context("claude binary not found in PATH; install Claude Code CLI first")?;
-
-        // 会向用户征求许可的模式下，由我们接管权限询问并转成界面上的审批卡片
-        let interactive_hitl = !NON_INTERACTIVE_MODES.contains(&ctx.access_mode.as_str());
-        // 图片只能以 content block 形式经 stdin 送入，命令行参数只能带纯文本
-        let stream_input = interactive_hitl || !ctx.attachments.is_empty();
-
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(&ctx.workdir).arg("-p");
-
-        if stream_input {
-            cmd.arg("--input-format").arg("stream-json");
-        } else {
-            cmd.arg(&ctx.prompt);
-        }
-
-        if interactive_hitl {
-            cmd.arg("--permission-prompt-tool").arg("stdio");
-        }
-        // 访问模式就是 CLI 自己的 --permission-mode 取值；为空时沿用 CLI 的默认
-        if !ctx.access_mode.is_empty() {
-            cmd.arg("--permission-mode").arg(&ctx.access_mode);
-        }
-
-        cmd.arg("--output-format")
-            .arg("stream-json")
-            .arg("--verbose")
-            .arg("--include-partial-messages");
-
-        if !ctx.model.is_empty() && ctx.model != "default" {
-            cmd.arg("--model").arg(&ctx.model);
-        }
-        if !ctx.reasoning_effort.is_empty() && ctx.reasoning_effort != "default" {
-            cmd.arg("--effort").arg(&ctx.reasoning_effort);
-        }
-        if let Some(ref sid) = ctx.provider_session_id {
-            cmd.arg("--resume").arg(sid);
-        }
-
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if stream_input {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().context("failed to spawn claude cli")?;
-        let stdout = child.stdout.take().context("missing claude stdout")?;
-        let stderr = child.stderr.take().context("missing claude stderr")?;
-
-        let stdin_arc: Arc<Mutex<Option<ChildStdin>>> =
-            Arc::new(Mutex::new(child.stdin.take()));
-
-        if stream_input {
-            let mut content = Vec::with_capacity(ctx.attachments.len() + 1);
-            for path in &ctx.attachments {
-                content.push(image_block(path).await?);
-            }
-            content.push(serde_json::json!({ "type": "text", "text": ctx.prompt }));
-            let init_msg = serde_json::json!({
-                "type": "user",
-                "message": { "role": "user", "content": content }
-            });
-            write_stdin_line(&stdin_arc, &init_msg).await?;
-        }
-
-        let stderr_handle = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            let mut buf = String::new();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(&line);
-            }
-            buf
-        });
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut active_blocks: HashMap<u64, ActiveBlock> = HashMap::new();
-        let mut tool_calls_by_id: HashMap<String, ItemId> = HashMap::new();
-        let mut last_call = ModelCall::default();
-        let mut result_error: Option<String> = None;
-
-        let run: Result<_> = async {
-            loop {
-                tokio::select! {
-                    _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-                    line_res = lines.next_line() => {
-                        match line_res? {
-                            None => break,
-                            Some(line) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                                    continue;
-                                };
-
-                                if v.get("type").and_then(Value::as_str) == Some("control_request") {
-                                    spawn_control_handler(
-                                        v,
-                                        emitter.clone(),
-                                        stdin_arc.clone(),
-                                        cancel_rx.clone(),
-                                    );
-                                    continue;
-                                }
-
-                                let is_result = v.get("type").and_then(Value::as_str) == Some("result");
-                                if let Some(err) = handle_claude_line(
-                                    &v,
-                                    &emitter,
-                                    &mut active_blocks,
-                                    &mut tool_calls_by_id,
-                                    &mut last_call,
-                                ).await? {
-                                    result_error = Some(err);
-                                }
-                                if is_result {
-                                    *stdin_arc.lock().await = None;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // 不再说话了，但可能还没退出
-            let exit = async {
-                let status = child.wait().await?;
-                Ok((status, stderr_handle.await.unwrap_or_default()))
-            };
-            tokio::select! {
-                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-                exit = exit => exit,
-            }
-        }
-        .await;
-        let (status, stderr_text) = match run {
-            Ok(exit) => exit,
-            // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
-            Err(e) => {
-                process::stop(&mut child).await;
-                return Err(e);
-            }
-        };
-
-        if let Some(err) = result_error {
-            bail!("claude returned error: {err}");
-        }
-        if !status.success() {
-            if stderr_text.trim().is_empty() {
-                bail!("claude exited with status {status}");
-            } else {
-                bail!("claude exited with status {status}: {}", stderr_text.trim());
-            }
-        }
-        Ok(())
+        let bin = find_binary("claude").context("没有检测到 Claude Code。请先安装它，并确认终端里能运行 claude")?;
+        run_turn_with(&bin, ctx, emitter, cancel_rx).await
     }
 
     fn session_log(&self, provider_session_id: &str) -> Option<SessionLog> {
@@ -557,6 +424,299 @@ impl AgentAdapter for ClaudeCodeAdapter {
             id_keys: &["sessionId"],
         })
     }
+}
+
+/// 跑完一轮。要接着聊的会话已经不在了，就换一个新会话把这条消息重新发一遍
+async fn run_turn_with(
+    bin: &Path,
+    ctx: AdapterContext,
+    emitter: TurnEmitter,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if let Finished::Done = run_once(bin, &ctx, &emitter, cancel_rx.clone()).await? {
+        return Ok(());
+    }
+    // 只会报错的话，这个任务以后发什么都会失败
+    emitter.emit_notice("warn", SESSION_GONE_NOTICE).await?;
+    let fresh = AdapterContext { provider_session_id: None, ..ctx };
+    run_once(bin, &fresh, &emitter, cancel_rx).await.map(|_| ())
+}
+
+/// 启动一次 CLI，把它的输出转成对话内容，直到它退出
+async fn run_once(
+    bin: &Path,
+    ctx: &AdapterContext,
+    emitter: &TurnEmitter,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Finished> {
+
+    // 会向用户征求许可的模式下，由我们接管权限询问并转成界面上的审批卡片
+    let interactive_hitl = !NON_INTERACTIVE_MODES.contains(&ctx.access_mode.as_str());
+    // 图片只能以 content block 形式经 stdin 送入，命令行参数只能带纯文本
+    let stream_input = interactive_hitl || !ctx.attachments.is_empty();
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(&ctx.workdir).arg("-p");
+
+    if stream_input {
+        cmd.arg("--input-format").arg("stream-json");
+    } else {
+        cmd.arg(&ctx.prompt);
+    }
+
+    if interactive_hitl {
+        cmd.arg("--permission-prompt-tool").arg("stdio");
+    }
+    // 访问模式就是 CLI 自己的 --permission-mode 取值；为空时沿用 CLI 的默认
+    if !ctx.access_mode.is_empty() {
+        cmd.arg("--permission-mode").arg(&ctx.access_mode);
+    }
+
+    cmd.arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--include-partial-messages");
+
+    if !ctx.model.is_empty() && ctx.model != "default" {
+        cmd.arg("--model").arg(&ctx.model);
+    }
+    if !ctx.reasoning_effort.is_empty() && ctx.reasoning_effort != "default" {
+        cmd.arg("--effort").arg(&ctx.reasoning_effort);
+    }
+    if let Some(ref sid) = ctx.provider_session_id {
+        cmd.arg("--resume").arg(sid);
+    }
+
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stream_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().context("Claude Code 启动不了")?;
+    let stdout = child.stdout.take().context("missing claude stdout")?;
+    let stderr = child.stderr.take().context("missing claude stderr")?;
+
+    let stdin_arc: Arc<Mutex<Option<ChildStdin>>> =
+        Arc::new(Mutex::new(child.stdin.take()));
+
+    let mut state = TurnState::default();
+    let mut unsent = None;
+    if stream_input {
+        let mut content = Vec::with_capacity(ctx.attachments.len() + 1);
+        for path in &ctx.attachments {
+            content.push(image_block(path).await?);
+        }
+        content.push(serde_json::json!({ "type": "text", "text": ctx.prompt }));
+        let init_msg = serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": content }
+        });
+        // 送不进去说明它已经退出了。为什么退出，看它接下来说了什么
+        if let Err(e) = write_stdin_line(&stdin_arc, &init_msg).await {
+            unsent = Some(format!("消息没能送给 Claude：{e:#}"));
+        }
+    }
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&line);
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    let run: Result<_> = async {
+        loop {
+            tokio::select! {
+                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+                line_res = lines.next_line() => {
+                    match line_res? {
+                        None => break,
+                        Some(line) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+
+                            if v.get("type").and_then(Value::as_str) == Some("control_request") {
+                                spawn_control_handler(
+                                    v,
+                                    emitter.clone(),
+                                    stdin_arc.clone(),
+                                    cancel_rx.clone(),
+                                );
+                                continue;
+                            }
+
+                            let is_result = v.get("type").and_then(Value::as_str) == Some("result");
+                            handle_claude_line(&v, emitter, &mut state).await?;
+                            if is_result {
+                                unsent = None;
+                                *stdin_arc.lock().await = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 不再说话了，但可能还没退出
+        let exit = async {
+            let status = child.wait().await?;
+            Ok((status, stderr_handle.await.unwrap_or_default()))
+        };
+        tokio::select! {
+            _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
+            exit = exit => exit,
+        }
+    }
+    .await;
+    state.retries.settle(emitter).await;
+    let (status, stderr_text) = match run {
+        Ok(exit) => exit,
+        // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
+        Err(e) => {
+            process::stop(&mut child).await;
+            return Err(e);
+        }
+    };
+
+    let resumed = ctx.provider_session_id.is_some();
+    if resumed && !status.success() && (state.session_gone || stderr_text.contains(SESSION_GONE_TEXT)) {
+        return Ok(Finished::SessionGone);
+    }
+    if let Some(error) = state.error {
+        bail!(error);
+    }
+    if !status.success() {
+        let clue = Some(stderr_text).filter(|text| !text.trim().is_empty()).or(unsent);
+        bail!(unexpected_exit("Claude", status, &clue.unwrap_or_default()));
+    }
+    if let Some(unsent) = unsent {
+        bail!(unsent);
+    }
+    Ok(Finished::Done)
+}
+
+/// 接口报错的类别对应的说明。认不出来的返回 None，直接显示 CLI 的原话
+fn api_error_advice(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "authentication_failed" | "oauth_org_not_allowed" => {
+            "Claude 没有登录，或者登录已经失效。在终端运行 claude，输入 /login 重新登录后再试；\
+             用 API Key 的话，检查它是否正确。"
+        }
+        "billing_error" => "Claude 账户的付款或余额有问题，处理好之后再试。",
+        "rate_limit" => "用得太频繁，或者额度已经用完，过一会儿再试。",
+        "overloaded" => "Claude 的服务现在太忙，过一会儿再试。",
+        "server_error" => "Claude 的服务暂时出错了，过一会儿再试。",
+        "model_not_found" => "这个模型用不了，在输入框下方换一个再试。",
+        _ => return None,
+    })
+}
+
+/// 正在重试的是什么错，后面接「，正在重试」
+fn retry_reason(event: &Value) -> String {
+    let status = event.get("error_status").and_then(Value::as_u64);
+    let what = match event.get("error").and_then(Value::as_str).unwrap_or_default() {
+        "authentication_failed" | "oauth_org_not_allowed" => "Claude 登录无效",
+        "rate_limit" => "请求太频繁或额度用完",
+        "overloaded" => "Claude 的服务太忙",
+        _ if status.is_none() => "连不上 Claude 的服务",
+        _ => "Claude 的服务出错",
+    };
+    match status {
+        Some(status) => format!("{what}（{status}）"),
+        None => what.to_string(),
+    }
+}
+
+/// 一轮以失败告终时，说清是什么原因
+fn failure_reason(result: &Value, api_error: Option<&str>) -> String {
+    let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().trim();
+    let mut original = text("result").to_string();
+    if original.is_empty() {
+        let errors = result.get("errors").and_then(Value::as_array);
+        let errors: Vec<&str> = errors.into_iter().flatten().filter_map(Value::as_str).collect();
+        original = errors.join("\n");
+    }
+    let status = result.get("api_error_status").and_then(Value::as_u64);
+    let advice = match (text("terminal_reason"), text("subtype"), api_error) {
+        ("prompt_too_long", ..) => Some(
+            "对话太长，超出了模型一次能处理的长度。发送 /compact 压缩之前的对话，或者新建一个任务。",
+        ),
+        (_, "error_max_turns", _) => Some("连续操作的次数到了上限，Claude 停了下来。可以发消息让它接着做。"),
+        (_, "error_max_budget_usd", _) => Some("花费到了设定的上限，Claude 停了下来。"),
+        // 登录没问题，是请求本身不被允许，CLI 也归在登录失败里。重新登录没有用
+        (_, _, Some("authentication_failed")) if text("api_error") == "request_forbidden" => Some(
+            "Claude 的服务拒绝了这个请求。检查网络或代理的出口地区，以及账号或 API Key 有没有相应的权限。",
+        ),
+        // 根本没连上时没有状态码，CLI 却也归在 server_error 里；太忙的 529 也是
+        (_, _, Some("server_error")) if status.is_none() => {
+            Some("连不上 Claude 的服务，检查网络或代理后再试。")
+        }
+        (_, _, Some("server_error")) if status == Some(529) => api_error_advice("overloaded"),
+        (_, _, Some(kind)) => api_error_advice(kind),
+        _ => None,
+    };
+    match (advice, original.as_str()) {
+        (None, "") => "Claude 报错了，但没有说明原因。".into(),
+        _ => explain_error(advice, &original),
+    }
+}
+
+/// 从 AskUserQuestion 的参数里取出问题。认不出来时返回空
+fn parse_questions(input: &Value) -> Vec<Question> {
+    let text = |value: &Value, key: &str| {
+        value.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
+    };
+    let questions = input.get("questions").and_then(Value::as_array);
+    questions
+        .into_iter()
+        .flatten()
+        .map(|question| Question {
+            question: text(question, "question"),
+            header: text(question, "header"),
+            options: question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|option| QuestionOption { label: text(option, "label"), description: text(option, "description") })
+                .filter(|option| !option.label.is_empty())
+                .collect(),
+            multi_select: question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            answer: None,
+        })
+        .collect()
+}
+
+/// 把回答填进 AskUserQuestion 的参数，CLI 按问题的原文对应。一个都没答时，CLI 会告诉 Agent 用户没有回答
+fn with_answers(mut input: Value, answered: &[Question]) -> Value {
+    let originals = input.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+    let answers: serde_json::Map<String, Value> = originals
+        .iter()
+        .zip(answered)
+        .filter_map(|(original, question)| {
+            let key = original.get("question")?.as_str()?.to_string();
+            Some((key, Value::from(question.answer.clone()?)))
+        })
+        .collect();
+    if let Some(input) = input.as_object_mut() {
+        input.insert("answers".into(), answers.into());
+    }
+    input
 }
 
 /// Claude Code 存放设置和会话记录的目录
@@ -588,11 +748,11 @@ async fn image_block(path: &Path) -> Result<Value> {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        _ => bail!("unsupported image attachment: {}", path.display()),
+        _ => bail!("不支持这种图片：{}", path.display()),
     };
     let bytes = tokio::fs::read(path)
         .await
-        .with_context(|| format!("failed to read image attachment {}", path.display()))?;
+        .with_context(|| format!("图片读不出来：{}", path.display()))?;
     Ok(serde_json::json!({
         "type": "image",
         "source": {
@@ -631,12 +791,19 @@ fn spawn_control_handler(
             .get("input")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        let desc = format!("{tool_name}: {orig_input}");
+        let questions = if tool_name == QUESTION_TOOL { parse_questions(&orig_input) } else { Vec::new() };
 
-        let decision = emitter
-            .request_approval(&tool_name, &desc, cancel_rx.clone())
-            .await
-            .unwrap_or(ApprovalDecision::Deny);
+        let (decision, updated_input) = if questions.is_empty() {
+            let desc = format!("{tool_name}: {orig_input}");
+            let decision = emitter.request_approval(&tool_name, &desc, cancel_rx.clone()).await;
+            (decision.unwrap_or(ApprovalDecision::Deny), orig_input)
+        } else {
+            // 跳过也算「允许」：没有回答的问题 CLI 自己会说明
+            match emitter.ask_questions(&tool_name, questions, cancel_rx.clone()).await {
+                Ok(answered) => (ApprovalDecision::AllowOnce, with_answers(orig_input, &answered)),
+                Err(_) => (ApprovalDecision::Deny, orig_input),
+            }
+        };
         // 用户点了停止：一回答，CLI 就会接着做这条消息里剩下的操作，还会记成是用户拒绝的
         if *cancel_rx.borrow() {
             return;
@@ -650,7 +817,7 @@ fn spawn_control_handler(
                     "request_id": req_id,
                     "response": {
                         "behavior": "allow",
-                        "updatedInput": orig_input
+                        "updatedInput": updated_input
                     }
                 }
             }),
@@ -729,15 +896,16 @@ impl ModelCall {
     }
 }
 
-async fn handle_claude_line(
-    v: &Value,
-    emitter: &TurnEmitter,
-    active_blocks: &mut HashMap<u64, ActiveBlock>,
-    tool_calls_by_id: &mut HashMap<String, ItemId>,
-    last_call: &mut ModelCall,
-) -> Result<Option<String>> {
+async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnState) -> Result<()> {
     let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    // 子任务的消息也混在里面，带着是哪个工具调用发起的
+    let from_subagent = v.get("parent_tool_use_id").is_some_and(|id| !id.is_null());
     match msg_type {
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("api_retry") => {
+            let number = |key: &str| v.get(key).and_then(Value::as_u64);
+            let count = number("attempt").map(|attempt| (attempt, number("max_retries")));
+            state.retries.retrying(emitter, &retry_reason(v), count).await?;
+        }
         "system" => {
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 emitter.set_provider_session_id(sid.to_string()).await?;
@@ -759,17 +927,23 @@ async fn handle_claude_line(
                 .await?;
         }
         "assistant" => {
+            state.retries.settle(emitter).await;
+            if !from_subagent {
+                state.api_error = v.get("error").and_then(Value::as_str).map(str::to_string);
+            }
             if let Some(text) = local_command_output(v) {
                 emitter.start_assistant_text(text, false).await?;
             }
         }
         "stream_event" => {
             let Some(ev) = v.get("event") else {
-                return Ok(None);
+                return Ok(());
             };
+            // 又有回应了
+            state.retries.settle(emitter).await;
             // 子任务有自己的上下文，不算在内
-            if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
-                if let Some(tokens) = last_call.observe(ev) {
+            if !from_subagent {
+                if let Some(tokens) = state.last_call.observe(ev) {
                     emitter.report_context(Some(tokens), None).await;
                 }
             }
@@ -779,16 +953,16 @@ async fn handle_claude_line(
             match ev_type {
                 "content_block_start" => {
                     let Some(cb) = ev.get("content_block") else {
-                        return Ok(None);
+                        return Ok(());
                     };
                     match cb.get("type").and_then(Value::as_str).unwrap_or("") {
                         "thinking" => {
                             let item_id = emitter.start_thinking(String::new(), true).await?;
-                            active_blocks.insert(idx, ActiveBlock::Thinking(item_id));
+                            state.active_blocks.insert(idx, ActiveBlock::Thinking(item_id));
                         }
                         "text" => {
                             let item_id = emitter.start_assistant_text(String::new(), true).await?;
-                            active_blocks.insert(idx, ActiveBlock::Text(item_id));
+                            state.active_blocks.insert(idx, ActiveBlock::Text(item_id));
                         }
                         "tool_use" => {
                             let call_id = cb
@@ -804,8 +978,8 @@ async fn handle_claude_line(
                             let item_id = emitter
                                 .start_tool_call(call_id.clone(), name, serde_json::json!({}))
                                 .await?;
-                            tool_calls_by_id.insert(call_id, item_id.clone());
-                            active_blocks.insert(
+                            state.tool_calls_by_id.insert(call_id, item_id.clone());
+                            state.active_blocks.insert(
                                 idx,
                                 ActiveBlock::ToolUse {
                                     item_id,
@@ -818,10 +992,10 @@ async fn handle_claude_line(
                 }
                 "content_block_delta" => {
                     let Some(delta) = ev.get("delta") else {
-                        return Ok(None);
+                        return Ok(());
                     };
                     let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
-                    match (active_blocks.get_mut(&idx), delta_type) {
+                    match (state.active_blocks.get_mut(&idx), delta_type) {
                         (Some(ActiveBlock::Thinking(item_id)), "thinking_delta") => {
                             if let Some(txt) = delta.get("thinking").and_then(Value::as_str) {
                                 emitter
@@ -845,7 +1019,7 @@ async fn handle_claude_line(
                     }
                 }
                 "content_block_stop" => {
-                    if let Some(block) = active_blocks.remove(&idx) {
+                    if let Some(block) = state.active_blocks.remove(&idx) {
                         match block {
                             ActiveBlock::Thinking(item_id) => {
                                 emitter
@@ -881,7 +1055,7 @@ async fn handle_claude_line(
                             .get("tool_use_id")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if let Some(item_id) = tool_calls_by_id.get(call_id) {
+                        if let Some(item_id) = state.tool_calls_by_id.get(call_id) {
                             let is_error =
                                 block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             let out_text = extract_tool_result_text(block.get("content"));
@@ -903,25 +1077,22 @@ async fn handle_claude_line(
             }
         }
         "result" => {
+            let startup_failure = v.get("startup_failure_reason").and_then(Value::as_str);
+            if startup_failure == Some("resume_target_not_found") {
+                state.session_gone = true;
+            }
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 emitter.set_provider_session_id(sid.to_string()).await?;
             }
-            if let Some(window) = last_call.window(v) {
+            if let Some(window) = state.last_call.window(v) {
                 emitter.report_context(None, Some(window)).await;
             }
             let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-            if is_err {
-                let msg = v
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown claude error")
-                    .to_string();
-                return Ok(Some(msg));
-            }
+            state.error = is_err.then(|| failure_reason(v, state.api_error.as_deref()));
         }
         _ => {}
     }
-    Ok(None)
+    Ok(())
 }
 
 fn extract_tool_result_text(content: Option<&Value>) -> String {
@@ -939,6 +1110,120 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_turn_says_what_went_wrong_and_what_to_do() {
+        let reason = |result: Value, kind: Option<&str>| failure_reason(&result, kind);
+        let api = |status: Value, text: &str| {
+            serde_json::json!({ "subtype": "success", "result": text, "terminal_reason": "api_error", "api_error_status": status })
+        };
+        let login = reason(api(Value::Null, "Not logged in · Please run /login"), Some("authentication_failed"));
+        assert!(login.starts_with("Claude 没有登录") && login.ends_with("\nNot logged in · Please run /login"), "{login}");
+        // 登录没问题、是请求不被允许的，不能让人白白重新登录；登录被撤销的也是 403
+        let refused = |api_error: &str| {
+            let mut result = api(403.into(), "x");
+            result["api_error"] = api_error.into();
+            reason(result, Some("authentication_failed"))
+        };
+        assert!(refused("request_forbidden").starts_with("Claude 的服务拒绝了这个请求"));
+        assert!(refused("token_revoked").starts_with("Claude 没有登录，或者登录已经失效"));
+        let limit = reason(api(429.into(), "resets 3pm"), Some("rate_limit"));
+        assert!(limit.contains("额度") && limit.ends_with("\nresets 3pm"));
+        // 同样归在 server_error 里的三种情况
+        assert!(reason(api(500.into(), "x"), Some("server_error")).starts_with("Claude 的服务暂时出错了"));
+        assert!(reason(api(529.into(), "x"), Some("server_error")).starts_with("Claude 的服务现在太忙"));
+        assert!(reason(api(Value::Null, "x"), Some("server_error")).starts_with("连不上"));
+        let long = serde_json::json!({ "result": "Prompt is too long", "terminal_reason": "prompt_too_long" });
+        assert!(reason(long, Some("invalid_request")).contains("/compact"));
+
+        // 没有归类的原样显示；原因可能在 errors 里；什么都没说也不能是空的
+        assert_eq!(reason(api(400.into(), "bad request"), Some("invalid_request")), "bad request");
+        let errors = serde_json::json!({ "subtype": "error_during_execution", "errors": ["一", "二"] });
+        assert_eq!(reason(errors, None), "一\n二");
+        assert!(!reason(serde_json::json!({ "subtype": "error_during_execution" }), None).is_empty());
+    }
+
+    #[test]
+    fn retries_say_what_is_failing() {
+        let reason = |status: Value, error: &str| {
+            retry_reason(&serde_json::json!({ "error_status": status, "error": error }))
+        };
+        assert_eq!(reason(529.into(), "overloaded"), "Claude 的服务太忙（529）");
+        assert_eq!(reason(500.into(), "server_error"), "Claude 的服务出错（500）");
+        assert_eq!(reason(Value::Null, "unknown"), "连不上 Claude 的服务");
+    }
+
+    #[test]
+    fn answers_go_back_next_to_the_questions_they_belong_to() {
+        let input = serde_json::json!({ "questions": [
+            { "question": "用哪个数据库？", "header": "数据库", "multiSelect": false,
+              "options": [{ "label": "SQLite", "description": "一个文件" }, { "label": "Postgres" }] },
+            { "question": "还要什么？", "multiSelect": true, "options": [{ "label": "测试" }] },
+        ], "metadata": { "source": "x" } });
+        let mut questions = parse_questions(&input);
+        assert_eq!((questions.len(), questions[0].options.len(), questions[1].multi_select), (2, 2, true));
+        assert_eq!(questions[0].options[0].description, "一个文件");
+
+        // 只答了一个：没答的不出现，其余参数原样带回去
+        questions[1].answer = Some("测试, 文档".into());
+        let replied = with_answers(input.clone(), &questions);
+        assert_eq!(replied["answers"], serde_json::json!({ "还要什么？": "测试, 文档" }));
+        assert_eq!((&replied["questions"], &replied["metadata"]), (&input["questions"], &input["metadata"]));
+
+        // 认不出来的参数按普通审批处理
+        assert!(parse_questions(&serde_json::json!({ "question": "?" })).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_reason_for_not_starting_survives_a_message_that_could_not_be_sent() {
+        // 图片比管道的缓冲大，没等送完它就退出了
+        let run = async |cli: &str| {
+            let turn = crate::adapters::testing::Turn::start(cli, "old").await;
+            let image = turn.cli.with_extension("png");
+            std::fs::write(&image, vec![0; 3 << 20]).unwrap();
+            let ctx = AdapterContext { attachments: vec![image], ..turn.context("看图") };
+            let (_cancel, cancel_rx) = watch::channel(false);
+            let ran = run_turn_with(&turn.cli, ctx, turn.emitter.clone(), cancel_rx).await;
+            turn.finish().await;
+            ran.err().map(|e| format!("{e:#}"))
+        };
+        let error = run("#!/bin/sh\necho \"error: argument 'bogus' is invalid\" >&2\nexit 1\n").await.unwrap();
+        assert_eq!(error, "Claude 意外退出（退出码 1）\nerror: argument 'bogus' is invalid");
+        // 什么都没说，至少说明消息没送到
+        for exit in [0, 1] {
+            let error = run(&format!("#!/bin/sh\nexit {exit}\n")).await.unwrap();
+            assert!(error.contains("消息没能送给 Claude"), "{error}");
+        }
+        // 说了结果的以结果为准
+        let done = run(r#"#!/bin/sh
+echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
+"#);
+        assert_eq!(done.await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_task_goes_on_in_a_new_session_when_the_old_one_is_gone() {
+        // 带着会话来的一律说找不到，和真的 CLI 一样；不带的正常回答
+        let cli = r#"#!/bin/sh
+case "$*" in
+  *--resume*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"old","errors":["No conversation found with session ID: old"],"startup_failure_reason":"resume_target_not_found"}'; exit 1;;
+esac
+echo '{"type":"system","subtype":"init","session_id":"new"}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好的"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"new","result":"好的"}'
+"#;
+        let turn = crate::adapters::testing::Turn::start(cli, "old").await;
+        let (_cancel, cancel_rx) = watch::channel(false);
+        run_turn_with(&turn.cli, turn.context("接着做"), turn.emitter.clone(), cancel_rx).await.unwrap();
+        let (session, said) = turn.finish().await;
+        assert_eq!(session.as_deref(), Some("new"));
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("找不到这个任务之前的会话") && said[1] == "好的", "{said:?}");
+    }
 
     #[test]
     fn context_usage_follows_the_last_call_of_the_main_conversation() {

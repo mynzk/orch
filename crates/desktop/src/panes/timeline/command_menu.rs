@@ -154,9 +154,16 @@ impl TimelinePane {
     /// 输入框有任何变化时调用，包括输入法还没上屏的字
     pub(super) fn sync_command_menu(&mut self, cx: &mut Context<Self>) {
         let target = self.command_target();
-        let composer = self.composer.read(cx);
+        // 刚换了任务时，输入框里还是上一个任务的内容
+        let (text, cursor) = match &self.restoring {
+            Some(text) => (text.clone(), text.len()),
+            None => {
+                let composer = self.composer.read(cx);
+                (composer.value().to_string(), composer.cursor())
+            }
+        };
         let triggers = triggers(target.as_ref().map(|t| &t.provider_id));
-        let query = command_query(&composer.value(), composer.cursor(), triggers).map(str::to_string);
+        let query = command_query(&text, cursor, triggers).map(str::to_string);
 
         let menu = &mut self.command_menu;
         if query == menu.query && (query.is_none() || target == menu.target) {

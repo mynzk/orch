@@ -3,8 +3,12 @@ use std::future::Future;
 use std::time::Duration;
 
 use agent_client::{ClientNotification, ConnectionState, DaemonClient};
-use agent_protocol::{DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId};
+use agent_protocol::{
+    DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId, QUESTION_TOOL,
+};
 use tokio::sync::{mpsc, oneshot};
+
+use crate::task_alerts::Alert;
 
 #[derive(Debug, Clone)]
 pub struct CoalescedDelta {
@@ -27,8 +31,10 @@ pub struct UiBatch {
     pub added_items: Vec<TimelineItem>,
     pub updated_items: Vec<TimelineItem>,
     pub deltas: Vec<CoalescedDelta>,
-    /// 哪个任务在等用户允许使用哪个工具
-    pub approvals: Vec<(SessionId, String)>,
+    /// 哪些任务在等用户确认或回答，等的是什么
+    pub approvals: Vec<(SessionId, Alert)>,
+    /// 从队列里拿掉了的轮次
+    pub removed_turns: Vec<(SessionId, TurnId)>,
 }
 
 impl UiBatch {
@@ -41,6 +47,7 @@ impl UiBatch {
             && self.updated_items.is_empty()
             && self.deltas.is_empty()
             && self.approvals.is_empty()
+            && self.removed_turns.is_empty()
     }
 }
 
@@ -184,10 +191,44 @@ fn push_notification(
                 }
                 is_final
             }
-            ServerEvent::ApprovalRequested { session_id, tool_name, .. } => {
-                batch.approvals.push((session_id, tool_name));
+            ServerEvent::ApprovalRequested { session_id, tool_name, description, .. } => {
+                let alert = if tool_name == QUESTION_TOOL {
+                    Alert::NeedsAnswer(description.lines().next().unwrap_or_default().to_string())
+                } else {
+                    Alert::NeedsApproval(tool_name)
+                };
+                batch.approvals.push((session_id, alert));
+                true
+            }
+            ServerEvent::TurnRemoved { session_id, turn_id } => {
+                batch.removed_turns.push((session_id, turn_id));
                 true
             }
         },
+    }
+}
+#[cfg(test)]
+mod tests {
+    use agent_protocol::{ApprovalId, EventEnvelope};
+
+    use super::*;
+
+    #[test]
+    fn a_question_is_announced_by_what_it_asks() {
+        let sess = SessionId::new();
+        let mut batch = UiBatch::default();
+        for (tool, description) in [("Bash", "rm a.txt"), (QUESTION_TOOL, "用哪个数据库？\n还要什么？")] {
+            let event = ServerEvent::ApprovalRequested {
+                approval_id: ApprovalId::new(),
+                session_id: sess.clone(),
+                turn_id: TurnId::new(),
+                tool_name: tool.into(),
+                description: description.into(),
+            };
+            let envelope = EventEnvelope { seq: 1, timestamp_ms: 0, event };
+            assert!(push_notification(&mut batch, &mut HashMap::new(), ClientNotification::Event(envelope)));
+        }
+        let expected = [Alert::NeedsApproval("Bash".into()), Alert::NeedsAnswer("用哪个数据库？".into())];
+        assert_eq!(batch.approvals, expected.map(|alert| (sess.clone(), alert)));
     }
 }

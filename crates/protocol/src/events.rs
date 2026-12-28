@@ -30,6 +30,11 @@ pub enum ServerEvent {
     TurnUpdated {
         turn: Turn,
     },
+    /// 排队中的一轮被拿掉了，它的内容也一起没了
+    TurnRemoved {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
     TimelineItemAdded {
         item: TimelineItem,
     },

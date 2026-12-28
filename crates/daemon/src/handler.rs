@@ -503,13 +503,34 @@ async fn dispatch_inner(
             Ok(RpcResponseData::Empty)
         }
 
+        RpcMethod::RemoveQueuedTurn { session_id, turn_id } => {
+            let removed = state
+                .db
+                .remove_queued_turn(session_id.clone(), turn_id.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            if !removed {
+                return Err(RpcError::invalid_params("这条消息已经不在排队了"));
+            }
+            let _ = state
+                .bus
+                .emit(ServerEvent::TurnRemoved { session_id: session_id.clone(), turn_id })
+                .await;
+            // 任务的标题可能就是取自这条消息
+            if let Ok(Some(session)) = state.db.get_session(session_id).await {
+                let _ = state.bus.emit(ServerEvent::SessionUpdated { session }).await;
+            }
+            Ok(RpcResponseData::Empty)
+        }
+
         RpcMethod::ResolveApproval {
             approval_id,
             decision,
+            answers,
         } => {
             state
                 .runner
-                .resolve_approval(approval_id, decision)
+                .resolve_approval(approval_id, decision, answers)
                 .await
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             Ok(RpcResponseData::Empty)
