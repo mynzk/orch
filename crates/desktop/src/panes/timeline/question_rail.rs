@@ -1,5 +1,6 @@
 //! 对话左边缘的提问导航：每个问题一根短横条。鼠标停上去显示问题和回答的开头，
 //! 点一下跳到那个问题；当前正在看的那个问题颜色更深。
+use super::transcript::Block;
 use super::*;
 
 /// 每根横条占的高度。问题多到放不下时会一起压扁，保证每个都点得到
@@ -42,16 +43,22 @@ fn plain_excerpt(markdown: &str) -> String {
 }
 
 impl TimelinePane {
-    /// 每个问题：在 `items` 里的下标、所属的轮次、问题原文
-    pub(super) fn questions(&self) -> Vec<(usize, &TurnId, &str)> {
-        self.items
+    /// 每个问题：是第几块内容、所属的轮次、问题原文
+    pub(super) fn questions(&self, blocks: &[Block]) -> Vec<(usize, &TurnId, &str)> {
+        blocks
             .iter()
             .enumerate()
-            .filter_map(|(ix, item)| match &item.payload {
-                TimelineItemPayload::UserMessage { text, .. } => {
-                    Some((ix, &item.turn_id, text.as_str()))
+            .filter_map(|(nth, block)| {
+                let Block::Question(ix) = block else {
+                    return None;
+                };
+                let item = &self.items[*ix];
+                match &item.payload {
+                    TimelineItemPayload::UserMessage { text, .. } => {
+                        Some((nth, &item.turn_id, text.as_str()))
+                    }
+                    _ => None,
                 }
-                _ => None,
             })
             .collect()
     }
@@ -69,7 +76,7 @@ impl TimelinePane {
                 }
                 _ => None,
             })
-            .or_else(|| self.turn_label(turn_id))
+            .or_else(|| self.turns.iter().find(|t| &t.id == turn_id).map(|t| self.turn_label(t)))
             .unwrap_or_default()
     }
 
@@ -90,7 +97,7 @@ impl TimelinePane {
             .unwrap_or(0)
     }
 
-    fn jump_to_item(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn jump_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(target) = self.scroll_handle.bounds_for_item(ix) else {
             return;
         };
@@ -104,8 +111,12 @@ impl TimelinePane {
         cx.notify();
     }
 
-    pub(super) fn render_question_rail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let questions = self.questions();
+    pub(super) fn render_question_rail(
+        &self,
+        blocks: &[Block],
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let questions = self.questions(blocks);
         if questions.is_empty() {
             return None;
         }
@@ -117,7 +128,7 @@ impl TimelinePane {
         let ticks: Vec<_> = questions
             .iter()
             .enumerate()
-            .map(|(nth, &(item_ix, turn_id, text))| {
+            .map(|(nth, &(block_ix, turn_id, text))| {
                 let is_hovered = hovered == Some(nth);
                 let color = if is_hovered || nth == current { foreground } else { dimmed };
                 h_flex()
@@ -141,7 +152,7 @@ impl TimelinePane {
                         }
                         cx.notify();
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_item(item_ix, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_block(block_ix, cx)))
                     .child(
                         div()
                             .flex_shrink_0()

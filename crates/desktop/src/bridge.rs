@@ -13,6 +13,8 @@ pub struct CoalescedDelta {
     pub item_id: ItemId,
     pub field: DeltaField,
     pub delta: String,
+    /// `delta` 接在整段文字的第几个字节后面；旧版 daemon 不提供
+    pub offset: Option<usize>,
     pub is_final: bool,
 }
 
@@ -156,6 +158,7 @@ fn push_notification(
                 item_id,
                 field,
                 delta,
+                offset,
                 is_final,
             } => {
                 let key = (item_id.0.clone(), field_key(field));
@@ -172,6 +175,7 @@ fn push_notification(
                         item_id,
                         field,
                         delta,
+                        offset,
                         is_final,
                     });
                 }

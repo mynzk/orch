@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use agent_protocol::{DiffFile, DiffLine, DiffLineKind, DIFF_NOT_A_REPO};
+use agent_protocol::{
+    DiffFile, DiffLine, DiffLineKind, FileChange, TurnChanges, DIFF_NOT_A_REPO, MAX_TURN_FILES,
+};
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 use uuid::Uuid;
 
 async fn run_git(workdir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(workdir).args(args);
+    // 中文等非 ASCII 的文件名原样输出，不转成 \346\226\207 这样的转义
+    cmd.arg("-C").arg(workdir).args(["-c", "core.quotepath=false"]).args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -129,6 +132,54 @@ pub async fn create_checkpoint(workdir: &Path, turn_id: &str) -> Result<Option<S
     let message = format!("agent-orch checkpoint {turn_id}");
     snapshot_worktree(workdir, &index, &ref_name, &message).await?;
     Ok(Some(ref_name))
+}
+
+/// 某一轮结束时的快照挂在哪个引用下
+fn turn_end_ref(turn_id: &str) -> String {
+    format!("refs/agent-orch/turns/{turn_id}")
+}
+
+/// 一轮结束时调用：存下此刻的文件，返回这一轮改动了哪些；没改文件时为 `None`。
+///
+/// 存成快照而不是只记行数，这样以后不管工作区又变成什么样，都还能看到这一轮具体改了什么。
+pub async fn finish_turn(
+    workdir: &Path,
+    checkpoint_ref: &str,
+    turn_id: &str,
+) -> Result<Option<TurnChanges>> {
+    let index = TempIndex::new(workdir).await;
+    let message = format!("agent-orch turn {turn_id}");
+    snapshot_worktree(workdir, &index, &turn_end_ref(turn_id), &message).await?;
+    let (files, _) = get_turn_diff(workdir, checkpoint_ref, turn_id).await?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TurnChanges {
+        file_count: files.len(),
+        additions: files.iter().map(|f| f.additions).sum(),
+        deletions: files.iter().map(|f| f.deletions).sum(),
+        files: files
+            .into_iter()
+            .take(MAX_TURN_FILES)
+            .map(|f| FileChange {
+                path: f.path,
+                additions: f.additions,
+                deletions: f.deletions,
+            })
+            .collect(),
+    }))
+}
+
+/// 某一轮从开始（检查点）到结束之间的改动。那一轮没有存过结束时的快照时报错。
+pub async fn get_turn_diff(
+    workdir: &Path,
+    checkpoint_ref: &str,
+    turn_id: &str,
+) -> Result<(Vec<DiffFile>, String)> {
+    let end = turn_end_ref(turn_id);
+    let args = ["diff", "--unified=3", "--no-color", checkpoint_ref, &end, "--"];
+    let raw_diff = run_git(workdir, &args, &[]).await?;
+    Ok(finish_diff(workdir, &raw_diff, "").await)
 }
 
 /// 回退前、移除 Worktree 前的备份都挂在这个前缀下

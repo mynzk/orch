@@ -1,20 +1,22 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use agent_protocol::{
-    DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo, ReasoningEffortInfo, ToolStatus,
+    CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo, ReasoningEffortInfo,
+    ToolStatus,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
 use super::{
-    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values,
+    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
     AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
 };
 
@@ -33,43 +35,83 @@ const KNOWN_MODES: &[(&str, &str, &str)] = &[
 /// 单次 model/list 最多翻这么多页，防止服务端游标出错时无限循环
 const MAX_MODEL_PAGES: usize = 20;
 
-/// 通过 `codex app-server` 的 JSON-RPC 接口取回当前配置下可用的模型
+/// 一个 `codex app-server` 进程。只用来查询模型、技能这类信息，不产生模型调用；丢弃时进程随之结束
+struct AppServer {
+    _child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+}
+
+impl AppServer {
+    async fn start(bin: &Path, workdir: &Path) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .arg("app-server")
+            .current_dir(workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn codex app-server")?;
+        let stdin = child.stdin.take().context("missing codex stdin")?;
+        let stdout = child.stdout.take().context("missing codex stdout")?;
+        let mut server = Self {
+            _child: child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            next_id: 0,
+        };
+        let client = serde_json::json!({ "clientInfo": {
+            "name": env!("CARGO_PKG_NAME"),
+            "title": env!("CARGO_PKG_NAME"),
+            "version": env!("CARGO_PKG_VERSION"),
+        } });
+        server.call("initialize", client).await?;
+        send_line(&mut server.stdin, &serde_json::json!({ "method": "initialized" })).await?;
+        Ok(server)
+    }
+
+    /// 发出一个请求并等到它的应答；期间穿插的通知一律跳过
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = serde_json::json!({ "id": id, "method": method, "params": params });
+        send_line(&mut self.stdin, &request).await?;
+        while let Some(line) = self.lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if v.get("id").and_then(Value::as_u64) != Some(id) || v.get("method").is_some() {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                bail!("codex app-server error: {err}");
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+        bail!("codex app-server exited before answering")
+    }
+}
+
+async fn with_timeout<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(20), work)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for codex app-server"))?
+}
+
+/// 取回当前配置下可用的模型
 async fn probe_models(bin: &Path) -> Result<Vec<ModelInfo>> {
-    let mut child = Command::new(bin)
-        .arg("app-server")
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn codex app-server")?;
-    let mut stdin = child.stdin.take().context("missing codex stdin")?;
-    let stdout = child.stdout.take().context("missing codex stdout")?;
-
-    let exchange = async {
-        let mut lines = BufReader::new(stdout).lines();
-        let init = serde_json::json!({
-            "id": 0,
-            "method": "initialize",
-            "params": { "clientInfo": {
-                "name": env!("CARGO_PKG_NAME"),
-                "title": env!("CARGO_PKG_NAME"),
-                "version": env!("CARGO_PKG_VERSION"),
-            } }
-        });
-        rpc_call(&mut stdin, &mut lines, 0, &init).await?;
-        send_line(&mut stdin, &serde_json::json!({ "method": "initialized" })).await?;
-
+    with_timeout(async {
+        let mut server = AppServer::start(bin, &std::env::temp_dir()).await?;
         let mut models = Vec::new();
         let mut cursor: Option<String> = None;
-        for page in 1..=MAX_MODEL_PAGES {
+        for _ in 0..MAX_MODEL_PAGES {
             let params = match &cursor {
                 Some(cursor) => serde_json::json!({ "cursor": cursor }),
                 None => serde_json::json!({}),
             };
-            let request = serde_json::json!({ "id": page, "method": "model/list", "params": params });
-            let result = rpc_call(&mut stdin, &mut lines, page as u64, &request).await?;
+            let result = server.call("model/list", params).await?;
             models.extend(parse_models(&result));
             cursor = result
                 .get("nextCursor")
@@ -82,42 +124,81 @@ async fn probe_models(bin: &Path) -> Result<Vec<ModelInfo>> {
         if models.is_empty() {
             bail!("model/list returned no models");
         }
+        // 旧版没有这个查询，那就以模型自己的默认档为准
+        match server.call("config/read", serde_json::json!({})).await {
+            Ok(result) => apply_configured_effort(&mut models, &result["config"]),
+            Err(err) => tracing::warn!("codex config is unknown: {err:#}"),
+        }
         Ok(models)
+    })
+    .await
+}
+
+/// 用户在 `config.toml` 里设了推理强度时，不指定强度的任务用的是它，而不是模型自己的默认档。
+/// 模型不支持那一档时 Codex 会自行换算，换成哪一档它不报告，就不标默认
+fn apply_configured_effort(models: &mut [ModelInfo], config: &Value) {
+    let Some(effort) = config["model_reasoning_effort"].as_str() else {
+        return;
     };
-    let result = tokio::time::timeout(Duration::from_secs(20), exchange)
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for codex app-server"))?;
-    let _ = child.kill().await;
-    result
+    for model in models {
+        let supported = model.reasoning_efforts.iter().any(|e| e.id == effort);
+        model.default_reasoning_effort = supported.then(|| effort.to_string());
+    }
+}
+
+/// 解析 skills/list 的结果。`codex exec` 没有斜杠指令，技能用 `$名字` 提到就会加载
+fn parse_skills(result: &Value) -> Vec<CommandInfo> {
+    let skills: Vec<&Value> = result
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.get("skills")?.as_array())
+        .flatten()
+        .filter(|s| s.get("enabled").and_then(Value::as_bool) != Some(false))
+        .collect();
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+
+    skills
+        .iter()
+        .filter_map(|skill| {
+            let name = text(skill, "name");
+            if name.is_empty() {
+                return None;
+            }
+            // 有重名时 Codex 不知道 `$名字` 指哪个，会当成普通文字；带上路径才能认出来
+            let path = text(skill, "path");
+            let ambiguous = skills.iter().filter(|s| text(s, "name") == name).count() > 1;
+            let insert = if ambiguous && !path.is_empty() {
+                format!("[${name}]({path})")
+            } else {
+                format!("${name}")
+            };
+            let description = [
+                skill.get("interface").map(|i| text(i, "shortDescription")),
+                Some(text(skill, "shortDescription")),
+                Some(text(skill, "description")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|d| !d.is_empty())
+            .unwrap_or_default();
+            Some(CommandInfo {
+                name,
+                insert,
+                aliases: Vec::new(),
+                description: one_line(&description),
+                argument_hint: String::new(),
+                builtin: false,
+            })
+        })
+        .collect()
 }
 
 async fn send_line(stdin: &mut ChildStdin, message: &Value) -> Result<()> {
     stdin.write_all(format!("{message}\n").as_bytes()).await?;
     stdin.flush().await?;
     Ok(())
-}
-
-/// 发出一个请求并等到同 id 的应答；期间穿插的通知一律跳过
-async fn rpc_call(
-    stdin: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
-    id: u64,
-    request: &Value,
-) -> Result<Value> {
-    send_line(stdin, request).await?;
-    while let Some(line) = lines.next_line().await? {
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if v.get("id").and_then(Value::as_u64) != Some(id) || v.get("method").is_some() {
-            continue;
-        }
-        if let Some(err) = v.get("error") {
-            bail!("codex app-server error: {err}");
-        }
-        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-    }
-    bail!("codex app-server exited before answering")
 }
 
 /// 解析一页 model/list 结果
@@ -232,6 +313,16 @@ impl AgentAdapter for CodexAdapter {
         self.discovery.get_or_probe(discover_uncached()).await
     }
 
+    async fn list_commands(&self, workdir: &Path) -> Result<Vec<CommandInfo>> {
+        let bin = find_binary("codex").context("没有检测到 Codex")?;
+        with_timeout(async {
+            let mut server = AppServer::start(&bin, workdir).await?;
+            let params = serde_json::json!({ "cwds": [workdir] });
+            Ok(parse_skills(&server.call("skills/list", params).await?))
+        })
+        .await
+    }
+
     async fn run_turn(
         &self,
         ctx: AdapterContext,
@@ -291,6 +382,7 @@ impl AgentAdapter for CodexAdapter {
         let mut lines = BufReader::new(stdout).lines();
         let mut ext_items: HashMap<String, ItemId> = HashMap::new();
         let mut turn_error: Option<String> = None;
+        let mut rollout = Rollout::default();
 
         loop {
             tokio::select! {
@@ -316,6 +408,11 @@ impl AgentAdapter for CodexAdapter {
                             {
                                 turn_error = Some(err);
                             }
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("thread.started") => rollout.open(&v),
+                                Some("item.completed") => rollout.report(&emitter).await,
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -324,6 +421,8 @@ impl AgentAdapter for CodexAdapter {
 
         let status = child.wait().await?;
         let stderr_text = stderr_handle.await.unwrap_or_default();
+        // 最后一次调用的用量可能在最后一条输出之后才写进文件
+        rollout.report(&emitter).await;
 
         if let Some(err) = turn_error {
             bail!("codex turn failed: {err}");
@@ -337,6 +436,88 @@ impl AgentAdapter for CodexAdapter {
         }
         Ok(())
     }
+}
+
+/// Codex 自己的会话记录。`--json` 输出里只有整个会话累计的用量，看不出上下文占了多少；
+/// 每次模型调用的用量和窗口大小只写在这个文件里
+#[derive(Default)]
+struct Rollout {
+    thread_id: Option<String>,
+    path: Option<PathBuf>,
+}
+
+/// 只读文件末尾这么多。用量每次调用都会写一条，不会离末尾太远
+const ROLLOUT_TAIL: u64 = 512 * 1024;
+
+impl Rollout {
+    fn open(&mut self, thread_started: &Value) {
+        self.thread_id = thread_started.get("thread_id").and_then(Value::as_str).map(str::to_string);
+        self.path = None;
+    }
+
+    /// 读出最近一次的用量并上报。读不到就算了，不影响这一轮
+    async fn report(&mut self, emitter: &TurnEmitter) {
+        let Some(thread_id) = self.thread_id.clone() else {
+            return;
+        };
+        let known = self.path.take();
+        let read = tokio::task::spawn_blocking(move || {
+            let path = known.or_else(|| find_rollout(&codex_home()?.join("sessions"), &thread_id))?;
+            let usage = read_tail(&path).ok().and_then(|tail| last_context_usage(&tail));
+            Some((path, usage))
+        });
+        if let Ok(Some((path, usage))) = read.await {
+            self.path = Some(path);
+            if let Some((tokens, window)) = usage {
+                emitter.report_context(Some(tokens), window).await;
+            }
+        }
+    }
+}
+
+fn codex_home() -> Option<PathBuf> {
+    match std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")),
+    }
+}
+
+/// 会话记录按 `年/月/日/rollout-时间-会话id.jsonl` 存放，从最近的日期找起
+fn find_rollout(dir: &Path, thread_id: &str) -> Option<PathBuf> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).collect();
+    entries.sort_unstable_by(|a, b| b.cmp(a));
+    let suffix = format!("-{thread_id}.jsonl");
+    entries.into_iter().find_map(|path| {
+        if path.is_dir() {
+            return find_rollout(&path, thread_id);
+        }
+        path.file_name()?.to_str()?.ends_with(&suffix).then_some(path)
+    })
+}
+
+fn read_tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(ROLLOUT_TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
+}
+
+/// 最近一次模型调用占用的 token 数，以及窗口大小
+fn last_context_usage(rollout: &str) -> Option<(u64, Option<u64>)> {
+    rollout.lines().rev().filter(|line| line.contains("\"token_count\"")).find_map(|line| {
+        let line: Value = serde_json::from_str(line).ok()?;
+        let payload = line.get("payload")?;
+        if payload.get("type")?.as_str()? != "token_count" {
+            return None;
+        }
+        // 有的记录只更新了账号限额，没有用量
+        let tokens = payload.pointer("/info/last_token_usage/total_tokens")?.as_u64()?;
+        let window = payload.pointer("/info/model_context_window").and_then(Value::as_u64);
+        (tokens > 0).then_some((tokens, window))
+    })
 }
 
 async fn handle_codex_line(
@@ -482,6 +663,95 @@ async fn handle_codex_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_usage_is_read_from_the_end_of_the_session_file() {
+        let dir = std::env::temp_dir().join(format!("orch-codex-{}", ItemId::new().as_str()));
+        let day = |name: &str| dir.join("2026/12").join(name);
+        for (path, id) in [(day("26"), "aaa"), (day("27"), "bbb")] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(format!("rollout-2026-12-27T18-05-13-{id}.jsonl")), "").unwrap();
+        }
+        assert_eq!(find_rollout(&dir, "ccc"), None);
+        let path = find_rollout(&dir, "aaa").unwrap();
+        assert!(path.starts_with(day("26")));
+
+        let count = |total: u64, last: u64| {
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{total}}},"last_token_usage":{{"total_tokens":{last}}},"model_context_window":258400}}}}}}"#
+            )
+        };
+        let limits_only = r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#;
+        let quoted = r#"{"type":"response_item","payload":{"type":"message","text":"\"token_count\""}}"#;
+        // 开头的旧记录长到会从中间截断
+        let old = format!("{}{}", "好".repeat(ROLLOUT_TAIL as usize / 2), count(1, 1));
+        let lines = [old, count(41_000, 16_000), count(58_290, 16_613), limits_only.into(), quoted.into()];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(last_context_usage(&read_tail(&path).unwrap()), Some((16_613, Some(258_400))));
+        assert_eq!(last_context_usage(limits_only), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_effort_in_the_user_config_is_the_real_default() {
+        let result = serde_json::json!({
+            "data": [
+                {
+                    "model": "a", "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "high" }]
+                },
+                {
+                    "model": "b", "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [{ "reasoningEffort": "low" }]
+                }
+            ]
+        });
+        let defaults = |config: Value| {
+            let mut models = parse_models(&result);
+            apply_configured_effort(&mut models, &config);
+            models.into_iter().map(|m| m.default_reasoning_effort).collect::<Vec<_>>()
+        };
+        let some = |effort: &str| Some(effort.to_string());
+        // 没有设置：模型自己的默认档
+        assert_eq!(defaults(serde_json::json!({})), [some("medium"), some("low")]);
+        assert_eq!(
+            defaults(serde_json::json!({ "model_reasoning_effort": null })),
+            [some("medium"), some("low")]
+        );
+        assert_eq!(
+            defaults(serde_json::json!({ "model_reasoning_effort": "high" })),
+            [some("high"), None]
+        );
+    }
+
+    #[test]
+    fn skills_are_inserted_the_way_codex_recognises_them() {
+        let result = serde_json::json!({
+            "data": [{
+                "cwd": "/w",
+                "skills": [
+                    {
+                        "name": "pdf:pdf", "description": "Long\ntext", "path": "/p/SKILL.md",
+                        "interface": { "shortDescription": "Read PDFs" }, "enabled": true
+                    },
+                    { "name": "mine", "description": "My\n  skill", "path": "/m/SKILL.md" },
+                    { "name": "creator", "description": "user", "path": "/u/SKILL.md" },
+                    { "name": "creator", "description": "system", "path": "/s/SKILL.md" },
+                    { "name": "off", "description": "x", "path": "/o/SKILL.md", "enabled": false }
+                ]
+            }]
+        });
+        let skills = parse_skills(&result);
+        let inserts: Vec<_> = skills.iter().map(|s| s.insert.as_str()).collect();
+        assert_eq!(
+            inserts,
+            ["$pdf:pdf", "$mine", "[$creator](/u/SKILL.md)", "[$creator](/s/SKILL.md)"]
+        );
+        assert_eq!(skills[0].description, "Read PDFs");
+        assert_eq!(skills[1].description, "My skill");
+        assert!(parse_skills(&Value::Null).is_empty());
+    }
 
     #[test]
     fn models_come_from_model_list_and_hidden_ones_are_dropped() {

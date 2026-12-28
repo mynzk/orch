@@ -22,6 +22,14 @@ icon_assets!(
         FileDiff,
         FileImage,
         FileArchive,
+        Command,
+        Sparkles,
+        Brain,
+        Terminal,
+        Pencil,
+        ListTodo,
+        MessageCircleQuestionMark,
+        Wrench,
     ]
 );
 

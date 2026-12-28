@@ -42,6 +42,9 @@ pub enum ServerEvent {
         item_id: ItemId,
         field: DeltaField,
         delta: String,
+        /// 这一段接在整段文字的第几个字节后面。中途才取到快照的客户端靠它判断哪些已经有了
+        #[serde(default)]
+        offset: Option<usize>,
         is_final: bool,
     },
     ApprovalRequested {

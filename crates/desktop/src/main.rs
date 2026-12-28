@@ -15,7 +15,8 @@ use tracing_subscriber::EnvFilter;
 use crate::panes::sidebar::CancelRename;
 use crate::settings::{CloseSettings, DesktopSettings};
 use crate::workspace::{
-    CancelActiveTurn, FocusComposer, NewTask, OpenSettings, WorkspaceView, HEADER_HEIGHT,
+    CancelActiveTurn, FocusComposer, NewTask, OpenSettings, ToggleContextPanel, WorkspaceView,
+    HEADER_HEIGHT,
 };
 
 actions!(agent_orch, [Quit, CloseWindow]);
@@ -122,6 +123,25 @@ fn shell_env_to_adopt(
         .collect()
 }
 
+/// 全局快捷键。写法不对时框架会直接崩溃，所以单独放出来让测试先建一遍
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-l", FocusComposer, Some("Workspace")),
+        KeyBinding::new("ctrl-l", FocusComposer, Some("Workspace")),
+        KeyBinding::new("escape", CancelActiveTurn, Some("Workspace")),
+        KeyBinding::new("cmd-n", NewTask, Some("Workspace")),
+        KeyBinding::new("ctrl-n", NewTask, Some("Workspace")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("Workspace")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
+        KeyBinding::new("cmd-u", ToggleContextPanel, Some("Workspace")),
+        KeyBinding::new("ctrl-u", ToggleContextPanel, Some("Workspace")),
+        KeyBinding::new("escape", CloseSettings, Some("Settings")),
+        KeyBinding::new("escape", CancelRename, Some("TaskRename")),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+    ]
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     adopt_login_shell_env();
@@ -157,19 +177,7 @@ fn main() -> anyhow::Result<()> {
             panes::model_picker::init(cx);
             cx.set_global(desktop_settings.clone());
 
-            cx.bind_keys([
-                KeyBinding::new("cmd-l", FocusComposer, Some("Workspace")),
-                KeyBinding::new("ctrl-l", FocusComposer, Some("Workspace")),
-                KeyBinding::new("escape", CancelActiveTurn, Some("Workspace")),
-                KeyBinding::new("cmd-n", NewTask, Some("Workspace")),
-                KeyBinding::new("ctrl-n", NewTask, Some("Workspace")),
-                KeyBinding::new("cmd-,", OpenSettings, Some("Workspace")),
-                KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
-                KeyBinding::new("escape", CloseSettings, Some("Settings")),
-                KeyBinding::new("escape", CancelRename, Some("TaskRename")),
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-w", CloseWindow, None),
-            ]);
+            cx.bind_keys(key_bindings());
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &CloseWindow, cx| close_window(cx));
             // 第一个菜单是应用菜单，系统用应用名作标题
@@ -220,7 +228,12 @@ fn main() -> anyhow::Result<()> {
 }
 #[cfg(all(test, unix))]
 mod tests {
-    use super::shell_env_to_adopt;
+    use super::{key_bindings, shell_env_to_adopt};
+
+    #[test]
+    fn every_shortcut_is_written_in_a_form_the_framework_accepts() {
+        assert!(!key_bindings().is_empty());
+    }
 
     #[test]
     fn login_shell_env_fills_gaps_and_extends_path() {

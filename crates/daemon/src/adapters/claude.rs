@@ -1,23 +1,24 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_protocol::{
-    ApprovalDecision, DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo,
+    ApprovalDecision, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId, ProviderInfo,
     ReasoningEffortInfo, ToolStatus,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
 use super::{
-    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values,
+    capture_stdout, describe_access_modes, fallback_models, find_binary, help_option_values, one_line,
     AdapterContext, AgentAdapter, DiscoveryCache, TurnEmitter,
 };
 
@@ -44,58 +45,221 @@ const FALLBACK_MODES: &[&str] = &["acceptEdits", "plan", "bypassPermissions"];
 /// 这些模式下 CLI 不会来问我们要许可，不需要接管权限询问
 const NON_INTERACTIVE_MODES: &[&str] = &["plan", "dontAsk", "bypassPermissions"];
 
-const INIT_REQUEST_ID: &str = "discover-models";
+/// 不放进指令菜单的：每一轮都是一个新的 CLI 进程，这些只改「当前会话」的设置，下一轮就失效，
+/// 其中模型和强度由界面上的下拉框控制；最后一个是 CLI 内部使用的
+const HIDDEN_COMMANDS: &[&str] = &[
+    "model",
+    "effort",
+    "fast",
+    "color",
+    "focus",
+    "reload-skills",
+    "reload-plugins",
+    "workflow-launch-exec",
+];
 
-/// 通过 stream-json 的初始化握手取回 CLI 当前账号可用的模型。
-/// 握手不产生模型调用，拿到应答后立即结束进程。
-async fn probe_models(bin: &Path) -> Result<Vec<ModelInfo>> {
-    let mut child = Command::new(bin)
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn claude cli")?;
-    // stdin 要一直留到拿到应答：提前关闭会让 CLI 认为输入结束而直接退出
-    let mut stdin = child.stdin.take().context("missing claude stdin")?;
-    let stdout = child.stdout.take().context("missing claude stdout")?;
+/// 一个只用来查询的 `claude` 进程：用 stream-json 的控制请求问它有哪些模型、指令和设置。
+/// 只能用不产生模型调用的控制请求；不留会话记录，也不触发用户的 hooks 和 MCP 服务；丢弃时进程随之结束
+struct ControlSession {
+    _child: Child,
+    /// 要一直留着：提前关闭会让 CLI 认为输入结束而直接退出
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+}
 
-    let request = serde_json::json!({
-        "type": "control_request",
-        "request_id": INIT_REQUEST_ID,
-        "request": { "subtype": "initialize" }
-    });
-    stdin.write_all(format!("{request}\n").as_bytes()).await?;
-    stdin.flush().await?;
+impl ControlSession {
+    fn start(bin: &Path, workdir: &Path) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+            .args(["--no-session-persistence", "--strict-mcp-config"])
+            .args(["--settings", r#"{"disableAllHooks":true}"#])
+            .current_dir(workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn claude cli")?;
+        let stdin = child.stdin.take().context("missing claude stdin")?;
+        let stdout = child.stdout.take().context("missing claude stdout")?;
+        Ok(Self {
+            _child: child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            next_id: 0,
+        })
+    }
 
-    let read = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
+    async fn call(&mut self, request: Value) -> Result<Value> {
+        let id = format!("agent-orch-{}", self.next_id);
+        self.next_id += 1;
+        let message = serde_json::json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": request,
+        });
+        self.stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        self.stdin.flush().await?;
+
+        while let Some(line) = self.lines.next_line().await? {
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            if v.get("type").and_then(Value::as_str) != Some("control_response") {
-                continue;
-            }
             let response = &v["response"];
-            if response["request_id"].as_str() != Some(INIT_REQUEST_ID) {
+            if v["type"] != "control_response" || response["request_id"] != id.as_str() {
                 continue;
             }
-            let models = parse_models(&response["response"]);
-            if models.is_empty() {
-                bail!("initialize response carried no models");
+            if response["subtype"] == "error" {
+                bail!("claude rejected the request: {}", response["error"]);
             }
-            return Ok(models);
+            return Ok(response["response"].clone());
         }
-        bail!("claude exited before answering initialize")
-    };
-    let result = tokio::time::timeout(Duration::from_secs(20), read)
+        bail!("claude exited before answering")
+    }
+
+    async fn initialize(&mut self) -> Result<Value> {
+        self.call(serde_json::json!({ "subtype": "initialize" })).await
+    }
+
+    /// 现在发消息的话实际会用的模型和推理强度，已经算上用户的设置、环境变量和模型自己的默认值
+    async fn applied_settings(&mut self) -> Result<Value> {
+        let settings = self.call(serde_json::json!({ "subtype": "get_settings" })).await?;
+        Ok(settings["applied"].clone())
+    }
+}
+
+async fn with_timeout<T>(secs: u64, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(secs), work)
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for claude initialize"))?;
-    let _ = child.kill().await;
-    result
+        .map_err(|_| anyhow::anyhow!("timed out waiting for claude"))?
+}
+
+async fn probe_models(bin: &Path) -> Result<Vec<ModelInfo>> {
+    with_timeout(20, async {
+        let mut cli = ControlSession::start(bin, &std::env::temp_dir())?;
+        let init = cli.initialize().await?;
+        let mut models = parse_models(&init);
+        if models.is_empty() {
+            bail!("initialize response carried no models");
+        }
+        // 旧版 CLI 不支持这个查询。那样只是标不出默认值，模型列表照常可用
+        if let Err(err) = with_timeout(5, fill_defaults(&mut cli, &init, &mut models)).await {
+            tracing::warn!("claude default settings are unknown: {err:#}");
+        }
+        Ok(models)
+    })
+    .await
+}
+
+/// 查出每个模型在不指定强度时实际用哪一档，以及不指定模型时实际用哪个模型。
+///
+/// 切换模型用 `apply_flag_settings`（相当于启动时带 `--model`），只影响这个查询用的进程，
+/// 不写进用户的设置。不能用 `set_model`：它会向接口发一个真实的请求来验证模型，又慢又占用额度
+async fn fill_defaults(
+    cli: &mut ControlSession,
+    init: &Value,
+    models: &mut [ModelInfo],
+) -> Result<()> {
+    // 还没切换过模型，这时查到的就是不指定模型的情况
+    let unspecified = cli.applied_settings().await?;
+    for model in models {
+        if model.id == "default" {
+            describe_default_model(model, init, &unspecified);
+            set_default_effort(model, &unspecified);
+        } else if !model.reasoning_efforts.is_empty() {
+            cli.call(serde_json::json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "model": model.id },
+            }))
+            .await?;
+            set_default_effort(model, &cli.applied_settings().await?);
+        }
+    }
+    Ok(())
+}
+
+fn set_default_effort(model: &mut ModelInfo, applied: &Value) {
+    model.default_reasoning_effort = applied["effort"]
+        .as_str()
+        .filter(|effort| model.reasoning_efforts.iter().any(|e| e.id == *effort))
+        .map(str::to_string);
+}
+
+/// CLI 把这一项叫 "Default (recommended)"，说明里写的是推荐的模型；
+/// 但用户在设置里指定过模型时，实际用的是用户指定的那个
+fn describe_default_model(model: &mut ModelInfo, init: &Value, applied: &Value) {
+    let Some(id) = applied["model"].as_str() else {
+        return;
+    };
+    let name = init["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["value"] != "default" && m["resolvedModel"] == id)
+        .and_then(|m| m["displayName"].as_str())
+        .unwrap_or(id);
+    model.display_name = format!("默认（{name}）");
+    model.description = format!("不指定模型，跟随 Claude Code 的设置，目前是 {name}");
+}
+
+/// 解析初始化应答里的 `commands` 数组，去掉在这里没有意义的
+fn parse_commands(init: &Value) -> Vec<CommandInfo> {
+    let Some(commands) = init.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    commands
+        .iter()
+        .filter_map(|c| {
+            let text = |key: &str| c.get(key).and_then(Value::as_str).unwrap_or("");
+            let name = text("name");
+            let full = text("description");
+            // 已经移除或改名、只为兼容而留着的，CLI 在说明里这样标注
+            let obsolete = full.starts_with("(removed)") || full.starts_with("Renamed to ");
+            let hidden = name.starts_with("__") || HIDDEN_COMMANDS.contains(&name);
+            if name.is_empty() || obsolete || hidden {
+                return None;
+            }
+            // 有专门给菜单用的短说明就用它；否则去掉说明末尾的来源，如 " (user)"
+            let description = match text("menuDescription") {
+                "" => full.strip_suffix(text("descriptionEnding")).unwrap_or(full),
+                short => short,
+            };
+            let aliases = c
+                .get("aliases")
+                .and_then(Value::as_array)
+                .map(|aliases| {
+                    aliases
+                        .iter()
+                        .filter_map(Value::as_str)
+                        // 「来源:名字」这种别名只是全称，不列出来
+                        .filter(|alias| alias.rsplit(':').next() != Some(name))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(CommandInfo {
+                name: name.into(),
+                insert: format!("/{name}"),
+                aliases,
+                description: one_line(description),
+                argument_hint: one_line(text("argumentHint")),
+                builtin: c.get("builtin").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// `/context`、`/usage` 这类由 CLI 自己处理的指令，结果不是流式输出，
+/// 而是一条完整的 `assistant` 消息。带 `error` 的是请求失败，另有 `result` 报告，不重复显示
+fn local_command_output(v: &Value) -> Option<String> {
+    let message = v.get("message")?;
+    let failed = v.get("error").is_some_and(|e| !e.is_null());
+    if message.get("model")?.as_str()? != "<synthetic>" || failed {
+        return None;
+    }
+    let text = extract_tool_result_text(message.get("content"));
+    Some(text.trim().to_string()).filter(|text| !text.is_empty())
 }
 
 /// 解析初始化应答里的 `models` 数组
@@ -133,7 +297,7 @@ fn parse_models(init: &Value) -> Vec<ModelInfo> {
                 display_name,
                 description: text("description"),
                 reasoning_efforts,
-                // CLI 不报告各模型的默认强度
+                // 这里没有，由 `fill_defaults` 另外查
                 default_reasoning_effort: None,
             })
         })
@@ -204,6 +368,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
     async fn discover(&self) -> ProviderInfo {
         self.discovery.get_or_probe(discover_uncached()).await
+    }
+
+    async fn list_commands(&self, workdir: &Path) -> Result<Vec<CommandInfo>> {
+        let bin = find_binary("claude").context("没有检测到 Claude Code")?;
+        with_timeout(20, async {
+            let init = ControlSession::start(&bin, workdir)?.initialize().await?;
+            Ok(parse_commands(&init))
+        })
+        .await
     }
 
     async fn run_turn(
@@ -296,6 +469,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let mut lines = BufReader::new(stdout).lines();
         let mut active_blocks: HashMap<u64, ActiveBlock> = HashMap::new();
         let mut tool_calls_by_id: HashMap<String, ItemId> = HashMap::new();
+        let mut last_call = ModelCall::default();
         let mut result_error: Option<String> = None;
 
         loop {
@@ -334,6 +508,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
                                 &emitter,
                                 &mut active_blocks,
                                 &mut tool_calls_by_id,
+                                &mut last_call,
                             ).await? {
                                 result_error = Some(err);
                             }
@@ -464,11 +639,59 @@ async fn write_stdin_line(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, val: &Valu
     Ok(())
 }
 
+/// 主对话最近一次模型调用，用来算上下文窗口占用了多少
+#[derive(Default)]
+struct ModelCall {
+    model: String,
+    usage: serde_json::Map<String, Value>,
+}
+
+impl ModelCall {
+    /// 看一条流式事件，用量有更新时返回现在占用的 token 数。
+    /// 开头（`message_start`）带着提示词的用量，结尾（`message_delta`）补上输出的
+    fn observe(&mut self, event: &Value) -> Option<u64> {
+        let usage = match event.get("type")?.as_str()? {
+            "message_start" => {
+                let message = event.get("message")?;
+                self.model = message.get("model")?.as_str()?.to_string();
+                self.usage.clear();
+                message.get("usage")?
+            }
+            "message_delta" => event.get("usage")?,
+            _ => return None,
+        };
+        let known = usage.as_object()?.iter().filter(|(_, value)| !value.is_null());
+        self.usage.extend(known.map(|(key, value)| (key.clone(), value.clone())));
+
+        // 一条消息背后可能调用了好几次模型，外层是它们的总和，最后一次才是现在的占用
+        let last = self.usage.get("iterations").and_then(Value::as_array).and_then(|all| all.last());
+        let count = |key: &str| {
+            last.map_or_else(|| self.usage.get(key), |call| call.get(key)).and_then(Value::as_u64).unwrap_or(0)
+        };
+        let tokens = count("input_tokens")
+            + count("cache_read_input_tokens")
+            + count("cache_creation_input_tokens")
+            + count("output_tokens");
+        (tokens > 0).then_some(tokens)
+    }
+
+    /// 从一轮的 `result` 里找这个模型的窗口大小。子任务可能用了别的模型，也列在里面
+    fn window(&self, result: &Value) -> Option<u64> {
+        let models = result.get("modelUsage")?.as_object()?;
+        let (_, usage) = models.iter().find(|(name, usage)| {
+            **name == self.model
+                || usage.get("canonicalModel").and_then(Value::as_str) == Some(&self.model)
+        })?;
+        usage.get("contextWindow")?.as_u64()
+    }
+}
+
 async fn handle_claude_line(
     v: &Value,
     emitter: &TurnEmitter,
     active_blocks: &mut HashMap<u64, ActiveBlock>,
     tool_calls_by_id: &mut HashMap<String, ItemId>,
+    last_call: &mut ModelCall,
 ) -> Result<Option<String>> {
     let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
     match msg_type {
@@ -476,11 +699,37 @@ async fn handle_claude_line(
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 emitter.set_provider_session_id(sid.to_string()).await?;
             }
+            if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                // 只算了摘要，没算每次都要带上的系统提示词，下次调用模型时会更正
+                let left = v.pointer("/compact_metadata/post_tokens").and_then(Value::as_u64);
+                emitter.report_context(left, None).await;
+                emitter
+                    .emit_notice("info", "已压缩之前的对话，Agent 之后只看得到摘要")
+                    .await?;
+            }
+        }
+        // `/clear`：CLI 换了一个新会话，之后的轮次从新会话继续
+        "conversation_reset" => {
+            emitter.report_context(Some(0), None).await;
+            emitter
+                .emit_notice("info", "已清空上下文，Agent 不再记得上面的对话")
+                .await?;
+        }
+        "assistant" => {
+            if let Some(text) = local_command_output(v) {
+                emitter.start_assistant_text(text, false).await?;
+            }
         }
         "stream_event" => {
             let Some(ev) = v.get("event") else {
                 return Ok(None);
             };
+            // 子任务有自己的上下文，不算在内
+            if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                if let Some(tokens) = last_call.observe(ev) {
+                    emitter.report_context(Some(tokens), None).await;
+                }
+            }
             let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
             let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
 
@@ -614,6 +863,9 @@ async fn handle_claude_line(
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 emitter.set_provider_session_id(sid.to_string()).await?;
             }
+            if let Some(window) = last_call.window(v) {
+                emitter.report_context(None, Some(window)).await;
+            }
             let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             if is_err {
                 let msg = v
@@ -646,6 +898,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_usage_follows_the_last_call_of_the_main_conversation() {
+        let mut call = ModelCall::default();
+        let start = |model: &str, prompt: u64| {
+            serde_json::json!({ "type": "message_start", "message": { "model": model, "usage": {
+                "input_tokens": 3, "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": prompt, "output_tokens": 1
+            }}})
+        };
+        let delta = |usage: Value| serde_json::json!({ "type": "message_delta", "usage": usage });
+
+        // 刚开始就知道提示词占了多少，结束时加上输出
+        assert_eq!(call.observe(&start("claude-opus-5-6", 49_000)), Some(50_004));
+        assert_eq!(call.observe(&serde_json::json!({ "type": "content_block_stop", "index": 0 })), None);
+        assert_eq!(call.observe(&delta(serde_json::json!({ "output_tokens": 97 }))), Some(50_100));
+        let full = serde_json::json!({
+            "input_tokens": null, "cache_read_input_tokens": 90_000, "output_tokens": 600,
+            "iterations": [
+                { "input_tokens": 1, "cache_read_input_tokens": 40_000, "output_tokens": 500 },
+                { "input_tokens": 2, "cache_read_input_tokens": 50_000, "output_tokens": 100 }
+            ]
+        });
+        assert_eq!(call.observe(&delta(full)), Some(50_102));
+        // 下一次调用从头算起
+        assert_eq!(call.observe(&start("claude-opus-5-6", 60_000)), Some(61_004));
+
+        let result = |main: Value| {
+            serde_json::json!({ "type": "result", "modelUsage": {
+                "claude-haiku-5-5": { "contextWindow": 200_000, "canonicalModel": "claude-haiku-5-5" },
+                "claude-opus-5-6[1m]": main
+            }})
+        };
+        let main = serde_json::json!({ "contextWindow": 1_000_000, "canonicalModel": "claude-opus-5-6" });
+        assert_eq!(call.window(&result(main)), Some(1_000_000));
+        // 对不上号时宁可不知道，也不拿子任务的窗口来算
+        assert_eq!(call.window(&result(serde_json::json!({ "contextWindow": 1_000_000 }))), None);
+        assert_eq!(ModelCall::default().window(&Value::Null), None);
+    }
+
+    #[test]
     fn models_come_from_the_initialize_response() {
         let init = serde_json::json!({
             "models": [
@@ -672,6 +963,105 @@ mod tests {
         assert_eq!(models[1].display_name, "Haiku 4.5");
         assert!(!models[1].is_default);
         assert!(models[1].reasoning_efforts.is_empty());
+    }
+
+    #[test]
+    fn the_default_entry_shows_what_the_user_settings_really_select() {
+        let init = serde_json::json!({
+            "models": [
+                {
+                    "value": "default", "resolvedModel": "claude-opus-5-6",
+                    "displayName": "Default (recommended)", "description": "Opus 5.6 · For complex work",
+                    "supportedEffortLevels": ["low", "medium", "high"]
+                },
+                { "value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6" },
+                { "value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable 5.2" }
+            ]
+        });
+        let mut model = parse_models(&init).remove(0);
+
+        // 用户在设置里选了 fable：不是说明里写的 Opus
+        let applied = serde_json::json!({ "model": "claude-fable-5-2", "effort": "high" });
+        describe_default_model(&mut model, &init, &applied);
+        set_default_effort(&mut model, &applied);
+        assert_eq!(model.id, "default");
+        assert_eq!(model.display_name, "默认（Fable 5.2）");
+        assert!(!model.description.contains("Opus"));
+        assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+
+        // 不在列表里的模型显示它的 id；报告了模型不支持的强度就当作不知道
+        let applied = serde_json::json!({ "model": "my-model", "effort": "ultra" });
+        describe_default_model(&mut model, &init, &applied);
+        set_default_effort(&mut model, &applied);
+        assert_eq!(model.display_name, "默认（my-model）");
+        assert_eq!(model.default_reasoning_effort, None);
+
+        // 什么都没查到：保留 CLI 自己的叫法
+        let mut model = parse_models(&init).remove(0);
+        describe_default_model(&mut model, &init, &Value::Null);
+        assert_eq!(model.display_name, "Default (recommended)");
+    }
+
+    #[test]
+    fn commands_come_from_the_initialize_response() {
+        let init = serde_json::json!({
+            "commands": [
+                {
+                    "name": "compact",
+                    "description": "Clear conversation history but keep a summary in context",
+                    "menuDescription": "Free up context",
+                    "argumentHint": "<instructions>",
+                    "builtin": true
+                },
+                {
+                    "name": "find-skills",
+                    "description": "Helps users\n  discover skills. (user)",
+                    "descriptionEnding": " (user)",
+                    "aliases": ["mine:find-skills"],
+                    "source": "user"
+                },
+                { "name": "clear", "description": "Start over", "aliases": ["reset", "new"], "builtin": true },
+                { "name": "agents", "description": "(removed) Ask Claude instead", "builtin": true },
+                { "name": "extra-usage", "description": "Renamed to /usage-credits", "builtin": true },
+                { "name": "__remote-workflow", "description": "internal", "builtin": true },
+                { "name": "model", "description": "Set the AI model", "builtin": true },
+                { "description": "no name, skipped" }
+            ]
+        });
+        let commands = parse_commands(&init);
+        let names: Vec<_> = commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["compact", "find-skills", "clear"]);
+
+        assert_eq!(commands[0].insert, "/compact");
+        assert_eq!(commands[0].description, "Free up context");
+        assert_eq!(commands[0].argument_hint, "<instructions>");
+        assert!(commands[0].builtin);
+
+        assert_eq!(commands[1].description, "Helps users discover skills.");
+        assert!(!commands[1].builtin);
+        assert!(commands[1].aliases.is_empty());
+        assert_eq!(commands[2].aliases, ["reset", "new"]);
+    }
+
+    #[test]
+    fn only_the_output_of_local_commands_is_taken_from_whole_messages() {
+        let message = |model: &str, text: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "model": model, "content": [{ "type": "text", "text": text }] }
+            })
+        };
+        assert_eq!(
+            local_command_output(&message("<synthetic>", "## Context Usage\n")).as_deref(),
+            Some("## Context Usage")
+        );
+        assert_eq!(local_command_output(&message("<synthetic>", "")), None);
+        // 模型的回答已经通过流式事件收到过
+        assert_eq!(local_command_output(&message("claude-opus-5-6", "hi")), None);
+        // 请求失败也是这种消息，由随后的 result 报告
+        let mut failed = message("<synthetic>", "API Error: 401");
+        failed["error"] = "authentication_failed".into();
+        assert_eq!(local_command_output(&failed), None);
     }
 
     #[test]

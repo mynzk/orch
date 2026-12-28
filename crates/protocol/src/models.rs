@@ -82,6 +82,25 @@ pub struct AccessModeInfo {
     pub description: String,
 }
 
+/// 在输入框里打 `/` 能选到的一条指令或技能
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    /// 不带前缀的名字，用于显示和搜索
+    pub name: String,
+    /// 选中后写进输入框的内容，如 `/compact`、`$imagegen`
+    pub insert: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    /// 参数的写法，如 `[auto|<tokens>]`；不带参数的为空
+    #[serde(default)]
+    pub argument_hint: String,
+    /// Agent 自带的指令；否则是用户、项目或插件提供的技能
+    #[serde(default)]
+    pub builtin: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderInfo {
     pub id: ProviderId,
@@ -128,6 +147,27 @@ pub struct Session {
     pub status: SessionStatus,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Agent 还没有调用过模型时为 None
+    #[serde(default)]
+    pub context_usage: Option<ContextUsage>,
+}
+
+/// 上下文窗口占用了多少，以最近一次模型调用为准
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    /// 那次调用的提示词（包括命中缓存的）加上输出
+    pub tokens: u64,
+    /// 模型的窗口有多大。Claude Code 要到一轮结束才报告，在那之前可能不知道
+    #[serde(default)]
+    pub window: Option<u64>,
+}
+
+impl ContextUsage {
+    /// 占用的百分比，0 到 100
+    pub fn percent(&self) -> Option<f32> {
+        let window = self.window.filter(|window| *window > 0)?;
+        Some((self.tokens as f64 * 100. / window as f64).min(100.) as f32)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +195,30 @@ pub struct Turn {
     pub status: TurnStatus,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+    /// 这一轮改动了哪些文件，结束时统计。不是 Git 仓库、或这一轮没改文件时为 None
+    #[serde(default)]
+    pub changes: Option<TurnChanges>,
+}
+
+/// 一轮对话从开始到结束改动的文件
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnChanges {
+    /// 改动的文件，按路径排序。最多只列前 [`MAX_TURN_FILES`] 个
+    pub files: Vec<FileChange>,
+    /// 一共改动了多少个文件，不受上面的上限影响
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// 一轮里最多记下多少个改动的文件
+pub const MAX_TURN_FILES: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +248,9 @@ pub enum TimelineItemPayload {
     Thinking {
         text: String,
         is_streaming: bool,
+        /// 想了多久。只有能看到开始和结束的 Agent 才有
+        #[serde(default)]
+        duration_ms: Option<i64>,
     },
     AssistantText {
         text: String,
@@ -233,7 +300,7 @@ pub struct DiffLine {
 }
 
 /// 查看改动时拿什么做对比
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffScope {
     /// 相对最近一次提交：所有还没提交的改动
@@ -243,6 +310,8 @@ pub enum DiffScope {
     Branch,
     /// 相对最近一轮对话开始时的检查点
     LastTurn,
+    /// 某一轮从开始到结束之间的改动，不含之后的
+    Turn(TurnId),
 }
 
 /// 取改动时，项目目录不是 Git 仓库的摘要

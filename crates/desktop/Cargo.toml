@@ -12,6 +12,8 @@ gpui-kit = { version = "1", features = ["tree-sitter-languages"] }
 jiff = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 serde_json.workspace = true
+# 对话里展开一次文件修改时，算出具体改了哪些行
+similar = "2"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

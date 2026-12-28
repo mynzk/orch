@@ -1,13 +1,20 @@
+mod activity;
+mod command_menu;
+mod context_meter;
 mod question_rail;
+mod transcript;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, DeltaField, ItemId, ModelInfo, Project, ProjectId, ProviderId,
+    ApprovalDecision, ApprovalId, DeltaField, DiffLineKind, ItemId, ModelInfo, Project, ProjectId, ProviderId,
     ProviderInfo, Session, SessionId, SessionStatus, SubmitMode, TimelineItem,
-    TimelineItemPayload, ToolStatus, Turn, TurnId, TurnStatus,
+    TimelineItemPayload, ToolStatus, Turn, TurnChanges, TurnId, TurnStatus,
 };
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
@@ -17,12 +24,16 @@ use gpui_kit::component::{
     searchable_list::{SearchableGroup, SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
     spinner::Spinner,
-    text::TextView,
+    tooltip::Tooltip,
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+pub use self::command_menu::CommandTarget;
+use self::activity::EditDiff;
+use self::command_menu::CommandMenu;
+use self::transcript::{format_duration, now_ms};
 use crate::bridge::CoalescedDelta;
 use crate::panes::model_picker::{ModelEntry, ModelKey, ModelPicker, ModelPickerEvent, NO_AGENT};
 
@@ -52,18 +63,25 @@ impl<V: Clone + PartialEq + 'static> SearchableListItem for Choice<V> {
         v_flex()
             .min_w_0()
             .py_0p5()
+            // 菜单把每行包在一个按内容收缩的容器里，标题短时占不满整行，标记就靠不到右边。
+            // 用一个没有高度的宽元素把它撑满；超出菜单的部分会自动收回
+            .when(self.badge.is_some(), |el| el.child(div().h_0().w(px(2000.))))
             .child(
                 h_flex()
                     .gap_1p5()
                     .items_center()
-                    .child(div().min_w_0().truncate().child(self.title.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(self.title.clone()))
+                    // 标记靠右对齐，紧挨着选中项的勾
                     .when_some(self.badge.clone(), |el, badge| {
                         el.child(
                             div()
                                 .flex_shrink_0()
                                 .px_1()
                                 .rounded_sm()
-                                .bg(cx.theme().muted)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                // 不让边框把这一行撑得比别的行高
+                                .line_height(relative(1.2))
                                 .text_xs()
                                 .text_color(muted_fg)
                                 .child(badge),
@@ -178,27 +196,6 @@ fn column() -> Div {
     v_flex().w_full().max_w(COLUMN_WIDTH).mx_auto().px(COLUMN_PADDING)
 }
 
-fn format_duration(ms: i64) -> String {
-    let secs = (ms.max(0) + 500) / 1000;
-    match (secs / 3600, secs % 3600 / 60, secs % 60) {
-        (0, 0, s) => format!("{s} 秒"),
-        (0, m, s) => format!("{m} 分 {s} 秒"),
-        (h, m, _) => format!("{h} 小时 {m} 分"),
-    }
-}
-
-/// 工具调用的一行摘要：优先显示最能说明意图的参数（命令、路径等），否则退回原始 JSON
-fn tool_input_summary(input: &serde_json::Value) -> String {
-    const KEYS: [&str; 6] = ["command", "file_path", "path", "pattern", "query", "url"];
-    KEYS.iter()
-        .find_map(|key| input.get(key)?.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| match input {
-            serde_json::Value::Object(map) if map.is_empty() => String::new(),
-            other => other.to_string(),
-        })
-}
-
 /// 单张图片的原始字节上限：base64 之后仍低于模型 API 的 5MB 单图限制
 const MAX_IMAGE_BYTES: usize = 3_500_000;
 /// 超限图片重新编码时的最长边
@@ -231,6 +228,13 @@ fn is_image_path(path: &Path) -> bool {
         passthrough_ext(ext).is_some()
             || matches!(ext.to_ascii_lowercase().as_str(), "bmp" | "tif" | "tiff")
     })
+}
+
+/// 把一段增量接到 `text` 后面。整段内容可能是在输出途中取到的，已经包含了这段增量的一部分或全部，
+/// 那一部分不再重复接上
+fn append_delta(text: &mut String, delta: &CoalescedDelta) {
+    let seen = delta.offset.map_or(0, |offset| text.len().saturating_sub(offset));
+    text.push_str(delta.delta.get(seen..).unwrap_or_default());
 }
 
 /// 把粘贴的图片写入附件目录，返回落盘路径
@@ -324,6 +328,10 @@ pub enum TimelineEvent {
         approval_id: ApprovalId,
         decision: ApprovalDecision,
     },
+    /// 打开了指令菜单，需要当前 Agent 的指令列表
+    ListCommands(CommandTarget),
+    /// 在审阅面板里查看某一轮的改动
+    ReviewTurn(TurnId),
 }
 
 pub struct TimelinePane {
@@ -332,13 +340,30 @@ pub struct TimelinePane {
     turns: Vec<Turn>,
     items: Vec<TimelineItem>,
     item_index: HashMap<ItemId, usize>,
-    /// 它的第 n 个子元素就是 `items` 里的第 n 项
+    /// 它的第 n 个子元素就是 `blocks()` 里的第 n 块
     scroll_handle: ScrollHandle,
     /// 有新内容时是否跟着滚到底。往上翻或跳到某个问题后停止，回到底部时恢复
     follow_bottom: bool,
+    /// 在这之前即使看起来在底部，也不恢复跟随
+    hold_until: Option<Instant>,
+    /// 用户点过的活动组（以组里第一项为准）和其中的单步：展开还是收起。没点过的按默认
+    toggled: HashMap<ItemId, bool>,
+    row_toggled: HashMap<ItemId, bool>,
+    /// 展开了过程的轮次；列出了全部改动文件的轮次
+    open_turns: HashSet<TurnId>,
+    open_changes: HashSet<TurnId>,
+    /// 展开的详情各自滚到哪里
+    detail_scrolls: RefCell<HashMap<ItemId, ScrollHandle>>,
+    /// 算过的文件修改。参数里没有具体内容的记为 None
+    edit_diffs: RefCell<HashMap<ItemId, Option<Rc<EditDiff>>>>,
+    /// 有任务在进行时每秒重画一次，让「工作中」的计时走起来
+    clock: Option<Task<()>>,
     /// 鼠标停在左侧第几个问题的横条上
     hovered_question: Option<usize>,
+    /// 上下文窗口的用量面板是否打开
+    context_open: bool,
     composer: Entity<TextareaState>,
+    command_menu: CommandMenu,
     /// 已粘贴、尚未随指令发出的图片
     attachments: Vec<PathBuf>,
     /// 输入框上方的一行错误提示（图片保存失败、未选项目等）
@@ -372,7 +397,7 @@ impl TimelinePane {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
-                .placeholder("描述你想让 Agent 做的事…")
+                .placeholder("描述你想让 Agent 做的事，输入 / 选择指令…")
                 .submit_on_enter(true)
         });
 
@@ -398,6 +423,9 @@ impl TimelinePane {
                 }
             }
         });
+
+        // 输入法还没上屏的字不会发出 Change 事件，所以观察整个输入框
+        let sub_composer = cx.observe(&composer, |this, _, cx| this.sync_command_menu(cx));
 
         let sub_model = cx.subscribe_in(
             &model_picker,
@@ -437,8 +465,18 @@ impl TimelinePane {
             item_index: HashMap::new(),
             scroll_handle: ScrollHandle::new(),
             follow_bottom: true,
+            hold_until: None,
+            toggled: HashMap::new(),
+            row_toggled: HashMap::new(),
+            open_turns: HashSet::new(),
+            open_changes: HashSet::new(),
+            detail_scrolls: RefCell::default(),
+            edit_diffs: RefCell::default(),
+            clock: None,
             hovered_question: None,
+            context_open: false,
             composer,
+            command_menu: CommandMenu::default(),
             attachments: Vec::new(),
             composer_error: None,
             attachments_dir,
@@ -455,7 +493,7 @@ impl TimelinePane {
             access_select,
             show_effort: false,
             needs_select_sync: false,
-            _subscriptions: vec![sub_enter, sub_model, sub_effort, sub_access],
+            _subscriptions: vec![sub_enter, sub_composer, sub_model, sub_effort, sub_access],
         }
     }
 
@@ -483,6 +521,7 @@ impl TimelinePane {
         }
         self.normalize_draft();
         self.needs_select_sync = true;
+        self.sync_command_menu(cx);
         cx.notify();
     }
 
@@ -622,6 +661,16 @@ impl TimelinePane {
         items: Vec<TimelineItem>,
         cx: &mut Context<Self>,
     ) {
+        // 换了任务才忘掉展开过什么；同一个任务只是重新加载时保持原样
+        if self.session.as_ref().map(|s| &s.id) != session.as_ref().map(|s| &s.id) {
+            self.toggled.clear();
+            self.row_toggled.clear();
+            self.open_turns.clear();
+            self.open_changes.clear();
+            self.detail_scrolls.get_mut().clear();
+        }
+        self.edit_diffs.get_mut().clear();
+        self.hold_until = None;
         self.session = session;
         self.turns = turns;
         self.items = items;
@@ -629,6 +678,7 @@ impl TimelinePane {
         self.needs_select_sync = true;
         self.hovered_question = None;
         self.follow_bottom = true;
+        self.sync_command_menu(cx);
         cx.notify();
     }
 
@@ -644,6 +694,7 @@ impl TimelinePane {
         let Some(active_id) = self.session.as_ref().map(|s| s.id.clone()) else {
             return;
         };
+        let auto_open = (!self.follow_bottom).then(|| self.auto_open());
         let mut changed = false;
         for t in turns {
             if t.session_id != active_id {
@@ -657,6 +708,9 @@ impl TimelinePane {
             changed = true;
         }
         if changed {
+            if let Some(before) = auto_open {
+                self.keep_open(before);
+            }
             cx.notify();
         }
     }
@@ -671,6 +725,7 @@ impl TimelinePane {
         let Some(active_id) = self.session.as_ref().map(|s| s.id.clone()) else {
             return;
         };
+        let auto_open = (!self.follow_bottom).then(|| self.auto_open());
         let mut dirty = false;
 
         for item in added {
@@ -680,6 +735,7 @@ impl TimelinePane {
             // 刚发出一个问题：不管之前翻到了哪里，都回到底部看它
             if matches!(item.payload, TimelineItemPayload::UserMessage { .. }) {
                 self.follow_bottom = true;
+                self.hold_until = None;
             }
             let idx = self.items.len();
             self.item_index.insert(item.id.clone(), idx);
@@ -692,6 +748,7 @@ impl TimelinePane {
                 continue;
             }
             if let Some(&idx) = self.item_index.get(&item.id) {
+                self.edit_diffs.get_mut().remove(&item.id);
                 self.items[idx] = item;
                 dirty = true;
             }
@@ -705,14 +762,16 @@ impl TimelinePane {
                 continue;
             };
             let item = &mut self.items[idx];
+            let started_at_ms = item.created_at_ms;
             match (&mut item.payload, d.field) {
                 (
-                    TimelineItemPayload::Thinking { text, is_streaming },
+                    TimelineItemPayload::Thinking { text, is_streaming, duration_ms },
                     DeltaField::ThinkingText,
                 ) => {
-                    text.push_str(&d.delta);
+                    append_delta(text, &d);
                     if d.is_final {
                         *is_streaming = false;
+                        *duration_ms = Some(now_ms() - started_at_ms);
                     }
                     dirty = true;
                 }
@@ -720,14 +779,14 @@ impl TimelinePane {
                     TimelineItemPayload::AssistantText { text, is_streaming },
                     DeltaField::AssistantText,
                 ) => {
-                    text.push_str(&d.delta);
+                    append_delta(text, &d);
                     if d.is_final {
                         *is_streaming = false;
                     }
                     dirty = true;
                 }
                 (TimelineItemPayload::ToolCall { output, .. }, DeltaField::ToolOutput) => {
-                    output.get_or_insert_with(String::new).push_str(&d.delta);
+                    append_delta(output.get_or_insert_with(String::new), &d);
                     dirty = true;
                 }
                 _ => {}
@@ -735,6 +794,9 @@ impl TimelinePane {
         }
 
         if dirty {
+            if let Some(before) = auto_open {
+                self.keep_open(before);
+            }
             cx.notify();
         }
     }
@@ -962,299 +1024,6 @@ impl TimelinePane {
         }
     }
 
-    /// 一轮的状态或耗时
-    fn turn_label(&self, turn_id: &TurnId) -> Option<String> {
-        let turn = self.turns.iter().find(|t| &t.id == turn_id)?;
-        let elapsed = turn
-            .finished_at_ms
-            .map(|end| format_duration(end - turn.created_at_ms));
-        Some(match (turn.status, elapsed) {
-            (TurnStatus::Queued, _) => "排队中".to_string(),
-            (TurnStatus::Running, _) => "运行中…".to_string(),
-            (TurnStatus::WaitingApproval, _) => "等待审批…".to_string(),
-            (TurnStatus::Completed, Some(t)) => format!("用时 {t}"),
-            (TurnStatus::Completed, None) => "已完成".to_string(),
-            (TurnStatus::Failed, Some(t)) => format!("失败 · 用时 {t}"),
-            (TurnStatus::Failed, None) => "失败".to_string(),
-            (TurnStatus::Cancelled, _) => "已取消".to_string(),
-        })
-    }
-
-    /// 用户消息之后的分隔线：显示这一轮的状态或耗时
-    fn render_turn_status(&self, turn_id: &TurnId, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let label = self.turn_label(turn_id)?;
-        let line = || div().flex_1().h(px(1.)).bg(cx.theme().border);
-        Some(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(line())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(line())
-                .into_any_element(),
-        )
-    }
-
-    fn render_item(&self, item: &TimelineItem, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted;
-        let muted_fg = cx.theme().muted_foreground;
-
-        match &item.payload {
-            TimelineItemPayload::UserMessage { text, attachments } => {
-                let sess_id = item.session_id.clone();
-                let turn_id = item.turn_id.clone();
-                v_flex()
-                    .items_end()
-                    .gap_1p5()
-                    .when(!attachments.is_empty(), |el| {
-                        el.child(h_flex().gap_2().flex_wrap().justify_end().children(
-                            attachments.iter().enumerate().map(|(ix, raw)| {
-                                let path = PathBuf::from(raw);
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "att-{}-{ix}",
-                                        item.id.as_str()
-                                    )))
-                                    .cursor_pointer()
-                                    .child(thumbnail(&path, 96., border))
-                                    .on_click(move |_, _, cx| cx.open_with_system(&path))
-                            }),
-                        ))
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_center()
-                            .justify_end()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "rewind-{}",
-                                    item.id.as_str()
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Undo2)
-                                .tooltip("回退到此轮之前")
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(TimelineEvent::RewindToTurn {
-                                        session_id: sess_id.clone(),
-                                        turn_id: turn_id.clone(),
-                                    });
-                                })),
-                            )
-                            .child(
-                                div()
-                                    .max_w(relative(0.85))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .bg(muted)
-                                    .text_sm()
-                                    .child(text.clone()),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            TimelineItemPayload::Thinking { text, is_streaming } => v_flex()
-                .pl_3()
-                .gap_0p5()
-                .border_l_2()
-                .border_color(border)
-                .text_xs()
-                .text_color(muted_fg)
-                .when(*is_streaming, |el| el.child("思考中…"))
-                .child(text.clone())
-                .into_any_element(),
-            TimelineItemPayload::AssistantText { text, .. } => div()
-                .text_sm()
-                .child(
-                    TextView::markdown(
-                        SharedString::from(format!("md-{}", item.id.as_str())),
-                        text.clone(),
-                    )
-                    .selectable(true),
-                )
-                .into_any_element(),
-            TimelineItemPayload::ToolCall {
-                tool_name,
-                input,
-                status,
-                output,
-                ..
-            } => {
-                let status_color = match status {
-                    ToolStatus::Running => cx.theme().warning,
-                    ToolStatus::Succeeded => cx.theme().success,
-                    ToolStatus::Failed => cx.theme().danger,
-                };
-                let summary: String = tool_input_summary(input).chars().take(200).collect();
-                let preview = output
-                    .as_deref()
-                    .map(|s| s.trim().chars().take(300).collect::<String>())
-                    .unwrap_or_default();
-
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(status_color),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(tool_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(muted_fg)
-                                    .child(summary),
-                            ),
-                    )
-                    .when(!preview.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .ml_3p5()
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .bg(muted)
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(preview),
-                        )
-                    })
-                    .into_any_element()
-            }
-            TimelineItemPayload::ApprovalRequest {
-                approval_id,
-                tool_name,
-                description,
-                decision,
-            } => {
-                let aid1 = approval_id.clone();
-                let aid2 = approval_id.clone();
-                let aid3 = approval_id.clone();
-                let status_label = match decision {
-                    ApprovalDecision::Pending => None,
-                    ApprovalDecision::AllowOnce => Some(("已允许本次", cx.theme().success)),
-                    ApprovalDecision::AllowSession => {
-                        Some(("本会话始终允许", cx.theme().success))
-                    }
-                    ApprovalDecision::Deny => Some(("已拒绝", cx.theme().danger)),
-                };
-
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(if *decision == ApprovalDecision::Pending {
-                        cx.theme().info
-                    } else {
-                        border
-                    })
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(Icon::new(Lucide::ShieldCheck).small())
-                                    .child(format!("请求使用工具：{tool_name}")),
-                            )
-                            .when_some(status_label, |el, (lbl, color)| {
-                                el.child(div().text_xs().text_color(color).child(lbl))
-                            }),
-                    )
-                    .child(div().text_xs().text_color(muted_fg).child(description.clone()))
-                    .when(*decision == ApprovalDecision::Pending, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "allow-once-{}",
-                                        approval_id.as_str()
-                                    )))
-                                    .primary()
-                                    .xsmall()
-                                    .label("允许本次")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(TimelineEvent::ResolveApproval {
-                                            approval_id: aid1.clone(),
-                                            decision: ApprovalDecision::AllowOnce,
-                                        });
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "allow-sess-{}",
-                                        approval_id.as_str()
-                                    )))
-                                    .secondary()
-                                    .xsmall()
-                                    .label("始终允许")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(TimelineEvent::ResolveApproval {
-                                            approval_id: aid2.clone(),
-                                            decision: ApprovalDecision::AllowSession,
-                                        });
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deny-{}",
-                                        approval_id.as_str()
-                                    )))
-                                    .danger()
-                                    .xsmall()
-                                    .label("拒绝")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(TimelineEvent::ResolveApproval {
-                                            approval_id: aid3.clone(),
-                                            decision: ApprovalDecision::Deny,
-                                        });
-                                    })),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
-            TimelineItemPayload::SystemNotice { level, message } => div()
-                .text_xs()
-                .text_color(match level.as_str() {
-                    "error" => cx.theme().danger,
-                    "warn" => cx.theme().warning,
-                    _ => muted_fg,
-                })
-                .child(message.clone())
-                .into_any_element(),
-        }
-    }
-
     /// 输入卡片下方的一个小选项：新建任务页用来选项目、Agent 等
     fn chip(id: impl Into<ElementId>, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let muted = cx.theme().muted;
@@ -1414,12 +1183,13 @@ impl TimelinePane {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().truncate().child(hint))
-                    .when(is_running, |el| el.child(Spinner::new().xsmall())),
+                    .when(is_running, |el| el.child(Spinner::new().xsmall()))
+                    .child(self.render_context_meter(sess.context_usage, cx)),
             )
     }
 
     /// 输入区：圆角卡片（附件 + 文本框 + 控件行）加一行页脚
-    fn render_composer(&self, cx: &mut Context<Self>) -> Div {
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let border = cx.theme().border;
         let is_running = self.session.as_ref().is_some_and(|s| {
             s.status == SessionStatus::Running || s.status == SessionStatus::WaitingApproval
@@ -1483,7 +1253,7 @@ impl TimelinePane {
                 )
             })
             .child(
-                div().px_1().pt_1().child(
+                Self::command_menu_keys(div().px_1().pt_1(), cx).child(
                     Textarea::new(&self.composer)
                         .appearance(false)
                         .on_paste(move |item, _, cx| {
@@ -1545,7 +1315,7 @@ impl TimelinePane {
         column()
             .pb_3()
             .gap_2()
-            .child(card)
+            .child(self.with_command_menu(card, window, cx))
             .child(self.render_footer(is_running, cx))
     }
 }
@@ -1555,7 +1325,7 @@ impl Render for TimelinePane {
         if self.needs_select_sync {
             self.sync_select_states(window, cx);
         }
-        let composer = self.render_composer(cx);
+        let composer = self.render_composer(window, cx);
         let root = v_flex().flex_1().min_w_0().h_full();
 
         // 新建任务页：没有对话内容，输入区连同标题整体垂直居中
@@ -1581,8 +1351,23 @@ impl Render for TimelinePane {
             .child(composer);
         }
 
+        // 有任务在进行：计时要一直走，即使暂时没有新内容
+        if self.active_running_turn().is_none() {
+            self.clock = None;
+        } else if self.clock.is_none() {
+            self.clock = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
         let at_bottom = -self.scroll_handle.offset().y >= self.scroll_handle.max_offset().y - px(1.);
-        if at_bottom {
+        let holding = self.hold_until.is_some_and(|until| Instant::now() < until);
+        if at_bottom && !holding {
             self.follow_bottom = true;
         }
         // 每次渲染都贴住底部，而不是只在收到新内容时滚一次：
@@ -1591,20 +1376,12 @@ impl Render for TimelinePane {
             self.scroll_handle.scroll_to_bottom();
         }
 
-        let messages: Vec<_> = self
-            .items
+        let blocks = self.blocks();
+        let content: Vec<_> = blocks
             .iter()
-            .map(|item| {
-                let status = matches!(item.payload, TimelineItemPayload::UserMessage { .. })
-                    .then(|| self.render_turn_status(&item.turn_id, cx))
-                    .flatten();
-                column()
-                    .flex_shrink_0()
-                    .gap_4()
-                    .child(self.render_item(item, cx))
-                    .children(status)
-            })
+            .map(|block| column().flex_shrink_0().child(self.render_block(block, window, cx)))
             .collect();
+        let jump = (!at_bottom && !self.follow_bottom).then(|| self.render_jump_to_bottom(cx));
 
         root.child(
             div()
@@ -1624,10 +1401,12 @@ impl Render for TimelinePane {
                             if ev.delta.pixel_delta(window.line_height()).y > px(0.) {
                                 this.follow_bottom = false;
                             }
+                            this.hold_until = None;
                         }))
-                        .children(messages),
+                        .children(content),
                 )
-                .children(self.render_question_rail(cx)),
+                .children(self.render_question_rail(&blocks, cx))
+                .children(jump),
         )
         .child(composer)
     }
@@ -1652,11 +1431,11 @@ mod tests {
         out.into_inner()
     }
 
-    fn scratch_dir() -> PathBuf {
+    pub(super) fn scratch_dir() -> PathBuf {
         std::env::temp_dir().join(format!("agent-orch-test-{}", uuid::Uuid::new_v4()))
     }
 
-    fn session() -> Session {
+    pub(super) fn session() -> Session {
         Session {
             id: SessionId::new(),
             project_id: ProjectId::new(),
@@ -1670,6 +1449,7 @@ mod tests {
             status: SessionStatus::Idle,
             created_at_ms: 0,
             updated_at_ms: 0,
+            context_usage: None,
         }
     }
 
@@ -2004,7 +1784,7 @@ mod tests {
         }
     }
 
-    fn message(turn: &Turn, payload: TimelineItemPayload) -> TimelineItem {
+    pub(super) fn message(turn: &Turn, payload: TimelineItemPayload) -> TimelineItem {
         TimelineItem {
             id: ItemId::new(),
             session_id: turn.session_id.clone(),
@@ -2014,16 +1794,16 @@ mod tests {
         }
     }
 
-    fn question(turn: &Turn) -> TimelineItem {
+    pub(super) fn question(turn: &Turn) -> TimelineItem {
         let text = turn.user_prompt.clone();
         message(turn, TimelineItemPayload::UserMessage { text, attachments: vec![] })
     }
 
-    fn answer(turn: &Turn, text: impl Into<String>) -> TimelineItem {
+    pub(super) fn answer(turn: &Turn, text: impl Into<String>) -> TimelineItem {
         message(turn, TimelineItemPayload::AssistantText { text: text.into(), is_streaming: false })
     }
 
-    fn turn(task: &Session, prompt: &str, status: TurnStatus) -> Turn {
+    pub(super) fn turn(task: &Session, prompt: &str, status: TurnStatus) -> Turn {
         Turn {
             id: TurnId::new(),
             session_id: task.id.clone(),
@@ -2034,6 +1814,7 @@ mod tests {
             status,
             created_at_ms: 0,
             finished_at_ms: None,
+            changes: None,
         }
     }
 
@@ -2052,11 +1833,12 @@ mod tests {
             cx.run_until_parked();
             cx.update_window(window.into(), |_, window, cx| window.render_frame(cx)).unwrap();
         };
-        // 第 ix 项的顶部离可视区顶部多远
-        let top_of = |cx: &mut TestAppContext, ix: usize| {
+        // 第 nth 个问题的顶部离可视区顶部多远
+        let top_of = |cx: &mut TestAppContext, nth: usize| {
             pane.read_with(cx, |pane, _| {
                 let scroll = &pane.scroll_handle;
-                let item = scroll.bounds_for_item(ix).unwrap().top();
+                let block = pane.questions(&pane.blocks())[nth].0;
+                let item = scroll.bounds_for_item(block).unwrap().top();
                 f32::from(item + scroll.offset().y - scroll.bounds().top()).round()
             })
         };
@@ -2067,7 +1849,7 @@ mod tests {
             })
         };
         let current = |cx: &mut TestAppContext| {
-            pane.read_with(cx, |pane, _| pane.current_question(&pane.questions()))
+            pane.read_with(cx, |pane, _| pane.current_question(&pane.questions(&pane.blocks())))
         };
 
         let task = session();
@@ -2090,6 +1872,7 @@ mod tests {
                 item_id: last_answer.id.clone(),
                 field: DeltaField::AssistantText,
                 delta: format!("\n\n{}", long("新输出")),
+                offset: None,
                 is_final: false,
             };
             pane.update(cx, |pane, cx| pane.apply_stream_updates(vec![], vec![], vec![delta], cx));
@@ -2116,16 +1899,16 @@ mod tests {
         });
 
         // 点一下，那个问题就到可视区顶部
-        for (nth, item) in [(1usize, 2), (0, 0)] {
+        for nth in [1usize, 0] {
             run(cx, &mut |window, cx| window.click(("question-tick", nth), cx));
-            assert_eq!(top_of(cx, item), 16.);
+            assert_eq!(top_of(cx, nth), 16.);
             assert_eq!(current(cx), nth);
         }
 
         // 任务继续输出时留在原处，不被拉回底部
         run(cx, &mut |window, cx| window.click(("question-tick", 1usize), cx));
         stream(cx);
-        assert_eq!(top_of(cx, 2), 16.);
+        assert_eq!(top_of(cx, 1), 16.);
 
         // 自己滚回底部后恢复跟随
         let wheel = |cx: &mut TestAppContext, y: f32| {
@@ -2216,17 +1999,6 @@ mod tests {
         // 不支持调节：没有菜单
         assert!(effort_choices(Some(&model("c", &[], None, false))).is_empty());
         assert!(effort_choices(None).is_empty());
-    }
-
-    #[test]
-    fn tool_calls_are_summarised_by_their_most_telling_argument() {
-        let summary = |v: serde_json::Value| tool_input_summary(&v);
-        assert_eq!(summary(serde_json::json!({"command": "ls", "timeout": 5})), "ls");
-        assert_eq!(summary(serde_json::json!({"file_path": "/a/b.rs"})), "/a/b.rs");
-        assert_eq!(summary(serde_json::json!({})), "");
-        assert_eq!(summary(serde_json::json!({"n": 1})), r#"{"n":1}"#);
-        assert_eq!(format_duration(538_000), "8 分 58 秒");
-        assert_eq!(format_duration(900), "1 秒");
     }
 
     #[test]

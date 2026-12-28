@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, RpcMethod, RpcResponseData, Session, SessionId, SubmitMode, TimelineItem, Turn,
     TurnId,
 };
@@ -107,6 +107,25 @@ impl DaemonClient {
     pub async fn discover_providers(&self) -> Result<Vec<ProviderInfo>, ClientError> {
         match self.request(RpcMethod::DiscoverProviders).await? {
             RpcResponseData::Providers { providers } => Ok(providers),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_commands(
+        &self,
+        provider_id: ProviderId,
+        project_id: Option<ProjectId>,
+        session_id: Option<SessionId>,
+    ) -> Result<Vec<CommandInfo>, ClientError> {
+        match self
+            .request(RpcMethod::ListCommands {
+                provider_id,
+                project_id,
+                session_id,
+            })
+            .await?
+        {
+            RpcResponseData::Commands { commands } => Ok(commands),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

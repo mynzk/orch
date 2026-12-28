@@ -19,10 +19,10 @@ use gpui_kit::*;
 use crate::bridge::{run_on_tokio, spawn_stream_pump, UiBatch};
 use crate::panes::inspector::{InspectorEvent, InspectorPane};
 use crate::panes::sidebar::{SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
-use crate::panes::timeline::{TimelineEvent, TimelinePane};
+use crate::panes::timeline::{CommandTarget, TimelineEvent, TimelinePane};
 use crate::settings::{panel_bg, DesktopSettings, SettingsEvent, SettingsView};
 
-actions!(agent_orch, [FocusComposer, CancelActiveTurn, NewTask, OpenSettings]);
+actions!(agent_orch, [FocusComposer, CancelActiveTurn, NewTask, OpenSettings, ToggleContextPanel]);
 
 /// 自绘标题栏（侧边栏顶部与主区域顶部）的统一高度
 pub const HEADER_HEIGHT: Pixels = px(44.);
@@ -34,6 +34,10 @@ pub struct WorkspaceView {
     connection_state: ConnectionState,
     /// None 表示正处于「新建任务」草稿页
     active_session_id: Option<SessionId>,
+    /// 正在加载任务的对话：第几次加载，以及这期间收到、要等加载完再应用的更新
+    loading: Option<(usize, Vec<UiBatch>)>,
+    /// 一共加载过几次。连续切换任务时，只认最后一次的结果
+    loads: usize,
     projects: Vec<Project>,
     sessions_cache: HashMap<SessionId, Session>,
     /// 已移除的任务。移除前发出、移除后才送到的更新事件不能把它们再加回列表
@@ -136,6 +140,30 @@ impl WorkspaceView {
                 attachments.clone(),
                 cx,
             ),
+            TimelineEvent::ListCommands(target) => {
+                let client = this.client.clone();
+                let rt = this.tokio_rt.clone();
+                let target = target.clone();
+                cx.spawn(async move |this, cx| {
+                    let CommandTarget { provider_id, project_id, session_id } = target.clone();
+                    let result = run_on_tokio(&rt, async move {
+                        client.list_commands(provider_id, project_id, session_id).await
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.timeline
+                            .update(cx, |pane, cx| pane.set_commands(&target, result, cx))
+                    });
+                })
+                .detach();
+            }
+            TimelineEvent::ReviewTurn(turn_id) => {
+                this.inspector_open = true;
+                this.inspector
+                    .update(cx, |pane, cx| pane.review_turn(turn_id.clone(), cx));
+                cx.notify();
+            }
             TimelineEvent::OpenFolder => this.open_folder_dialog(cx),
             TimelineEvent::DeleteProject(pid) => this.delete_project(pid.clone(), window, cx),
             TimelineEvent::CancelTurn {
@@ -236,6 +264,8 @@ impl WorkspaceView {
             focus_handle: cx.focus_handle(),
             connection_state,
             active_session_id: None,
+            loading: None,
+            loads: 0,
             projects: Vec::new(),
             sessions_cache: HashMap::new(),
             removed_sessions: HashSet::new(),
@@ -284,8 +314,8 @@ impl WorkspaceView {
             .update(cx, |sb, cx| sb.set_connection(color, text, cx));
     }
 
-    fn apply_batch(&mut self, batch: UiBatch, cx: &mut Context<Self>) {
-        if let Some(st) = batch.connection_state {
+    fn apply_batch(&mut self, mut batch: UiBatch, cx: &mut Context<Self>) {
+        if let Some(st) = batch.connection_state.take() {
             let just_connected = matches!(st, ConnectionState::Connected { .. })
                 && !matches!(self.connection_state, ConnectionState::Connected { .. });
             self.connection_state = st;
@@ -306,7 +336,14 @@ impl WorkspaceView {
         for sess in &batch.updated_sessions {
             self.apply_session_update(sess.clone(), cx);
         }
+        match &mut self.loading {
+            Some((_, pending)) => pending.push(batch),
+            None => self.apply_conversation(batch, cx),
+        }
+    }
 
+    /// 把一批更新应用到当前打开的对话上
+    fn apply_conversation(&mut self, batch: UiBatch, cx: &mut Context<Self>) {
         if !batch.updated_turns.is_empty() {
             let turns = batch.updated_turns.clone();
             let should_refresh_diff = self.active_session_id.as_ref().is_some_and(|active| {
@@ -505,27 +542,35 @@ impl WorkspaceView {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
         let sid_diff = session_id.clone();
+        self.loads += 1;
+        let load = self.loads;
+        self.loading = Some((load, Vec::new()));
 
         cx.spawn(async move |this, cx| {
-            let Ok((turns, items)) = run_on_tokio(&rt, async move {
+            let loaded = run_on_tokio(&rt, async move {
                 client.get_session_timeline(session_id).await
             })
-            .await
-            else {
-                return;
-            };
+            .await;
 
             let _ = this.update(cx, |ws, cx| {
                 // 加载期间用户可能已切到别的任务
+                let Some((_, pending)) = ws.loading.take_if(|(current, _)| *current == load) else {
+                    return;
+                };
                 if ws.active_session_id.as_ref() != Some(&sid_diff) {
                     return;
                 }
-                ws.timeline.update(cx, |tl, cx| {
-                    tl.set_session_snapshot(sess_meta.clone(), turns.clone(), items, cx)
-                });
-                ws.inspector
-                    .update(cx, |ins, cx| ins.set_snapshot(sess_meta, turns, cx));
-                ws.refresh_diff(sid_diff, cx);
+                if let Ok((turns, items)) = loaded {
+                    ws.timeline.update(cx, |tl, cx| {
+                        tl.set_session_snapshot(sess_meta.clone(), turns.clone(), items, cx)
+                    });
+                    ws.inspector
+                        .update(cx, |ins, cx| ins.set_snapshot(sess_meta, turns, cx));
+                    ws.refresh_diff(sid_diff, cx);
+                }
+                for batch in pending {
+                    ws.apply_conversation(batch, cx);
+                }
             });
         })
         .detach();
@@ -570,9 +615,9 @@ impl WorkspaceView {
         // 审阅面板里选的比较范围（未提交 / 分支改动 / 上一轮改动）
         let scope = self.inspector.read(cx).scope();
         cx.spawn(async move |this, cx| {
-            let sid = session_id.clone();
+            let (sid, requested) = (session_id.clone(), scope.clone());
             if let Ok((files, summary)) = run_on_tokio(&rt, async move {
-                client.get_session_diff(sid, scope).await
+                client.get_session_diff(sid, requested).await
             })
             .await
             {
@@ -886,6 +931,13 @@ impl WorkspaceView {
             .update(cx, |tl, cx| tl.focus_composer(window, cx));
     }
 
+    fn on_toggle_context_panel(&mut self, _: &ToggleContextPanel, _: &mut Window, cx: &mut Context<Self>) {
+        // 设置页盖住了主界面，这时打开也看不见
+        if !self.settings_open {
+            self.timeline.update(cx, |tl, cx| tl.toggle_context_panel(cx));
+        }
+    }
+
     fn on_new_task(&mut self, _: &NewTask, window: &mut Window, cx: &mut Context<Self>) {
         self.start_new_task(window, cx);
     }
@@ -1065,6 +1117,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_cancel_active))
             .on_action(cx.listener(Self::on_new_task))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_context_panel))
             .relative()
             .size_full()
             .bg(background)

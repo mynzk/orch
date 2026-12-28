@@ -531,6 +531,7 @@ mod tests {
             status: SessionStatus::Idle,
             created_at_ms: updated_at_ms,
             updated_at_ms,
+            context_usage: None,
         }
     }
 

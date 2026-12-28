@@ -12,9 +12,8 @@ use tracing::{error, info, warn};
 use crate::db::Database;
 use crate::handler::{dispatch, AppState};
 
-pub async fn run(addr: SocketAddr, state: Arc<AppState>) -> Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    info!("agent-daemon listening on ws://{addr}");
+pub async fn run(listener: TcpListener, state: Arc<AppState>) -> Result<()> {
+    info!("agent-daemon listening on ws://{}", listener.local_addr()?);
 
     loop {
         let (stream, peer) = listener.accept().await?;

@@ -3,16 +3,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_protocol::{
-    EventEnvelope, ItemId, Project, ProjectId, ProviderId, ServerEvent, Session,
-    SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
+    ContextUsage, DeltaField, EventEnvelope, ItemId, Project, ProjectId, ProviderId, ServerEvent, Session,
+    SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnChanges, TurnId, TurnStatus,
 };
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const SESSION_COLS: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms";
 /// 读取会话时多带一列：第一条带文字的提问，用来给没有显式标题的任务生成标题
-const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1)";
-const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_session_id, status_json, created_at_ms, finished_at_ms, attachments_json";
+const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, context_tokens, context_window, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1)";
+const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_session_id, status_json, created_at_ms, finished_at_ms, attachments_json, changes_json";
+
+/// 后台退出时正在进行的那一轮
+const INTERRUPTED: &str = "已中断：后台服务在这一轮做完之前退出了。已有的改动都还在，可以发消息让它接着做。";
+/// 后台退出时还没轮到的消息
+const NEVER_STARTED: &str = "没有执行：后台服务退出时这条还在排队。需要的话请重新发送。";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -55,7 +60,9 @@ impl Database {
                 provider_session_id TEXT,
                 status_json TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                context_tokens INTEGER,
+                context_window INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS turns (
@@ -67,7 +74,8 @@ impl Database {
                 status_json TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
                 finished_at_ms INTEGER,
-                attachments_json TEXT
+                attachments_json TEXT,
+                changes_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS timeline_items (
@@ -92,7 +100,10 @@ impl Database {
         // 无损兼容旧版 state.db 的增量列迁移
         ensure_column(&conn, "turns", "provider_session_id", "TEXT")?;
         ensure_column(&conn, "turns", "attachments_json", "TEXT")?;
+        ensure_column(&conn, "turns", "changes_json", "TEXT")?;
         ensure_column(&conn, "sessions", "reasoning_effort", "TEXT DEFAULT ''")?;
+        ensure_column(&conn, "sessions", "context_tokens", "INTEGER")?;
+        ensure_column(&conn, "sessions", "context_window", "INTEGER")?;
         // 旧版给没起名的任务存了占位标题；清空后读取时会改用第一个问题
         conn.execute("UPDATE sessions SET title = '' WHERE title = 'New Agent Task'", [])?;
         // 旧版内置的模拟 Agent 已移除。用它建的任务改记为自定义 Agent，仍然可以查看和移除；
@@ -335,6 +346,45 @@ impl Database {
         .await
     }
 
+    /// 更新上下文窗口的占用，没给的那一项保持不变。没有变化时返回 None。
+    ///
+    /// 新任务的第一轮还不知道窗口多大，先沿用同一个模型在别的任务里报告过的。
+    pub async fn update_session_context(
+        &self,
+        session_id: SessionId,
+        tokens: Option<u64>,
+        window: Option<u64>,
+    ) -> Result<Option<Session>> {
+        self.run_blocking(move |conn| {
+            let changed = conn.execute(
+                "WITH next AS (
+                     SELECT coalesce(?2, s.context_tokens) AS tokens,
+                            coalesce(?3, s.context_window, (
+                                SELECT o.context_window FROM sessions o
+                                WHERE o.provider_json = s.provider_json AND o.model = s.model
+                                  AND o.context_window IS NOT NULL
+                                ORDER BY o.updated_at_ms DESC LIMIT 1
+                            )) AS window
+                     FROM sessions s WHERE s.id = ?1
+                 )
+                 UPDATE sessions
+                 SET context_tokens = (SELECT tokens FROM next), context_window = (SELECT window FROM next)
+                 WHERE id = ?1 AND (context_tokens IS NOT (SELECT tokens FROM next)
+                                    OR context_window IS NOT (SELECT window FROM next))",
+                params![
+                    session_id.as_str(),
+                    tokens.map(|tokens| tokens as i64),
+                    window.map(|window| window as i64)
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            query_session_by_id(conn, &session_id)
+        })
+        .await
+    }
+
     pub async fn update_session_config(
         &self,
         session_id: SessionId,
@@ -346,7 +396,14 @@ impl Database {
         self.run_blocking(move |conn| {
             if let Some(m) = model {
                 conn.execute(
-                    "UPDATE sessions SET model = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    // 不同模型的窗口大小可能不同，换了就重新认
+                    "UPDATE sessions SET model = ?1, updated_at_ms = ?2, context_window = CASE
+                         WHEN model = ?1 THEN context_window
+                         ELSE (SELECT o.context_window FROM sessions o
+                               WHERE o.provider_json = sessions.provider_json AND o.model = ?1
+                                 AND o.context_window IS NOT NULL
+                               ORDER BY o.updated_at_ms DESC LIMIT 1)
+                     END WHERE id = ?3",
                     params![m, ts, session_id.as_str()],
                 )?;
             }
@@ -429,7 +486,7 @@ impl Database {
             conn.execute(
                 &format!(
                     "INSERT INTO turns ({TURN_COLS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
                 ),
                 params![
                     t.id.as_str(),
@@ -440,7 +497,8 @@ impl Database {
                     serde_json::to_string(&t.status)?,
                     t.created_at_ms,
                     t.finished_at_ms,
-                    serde_json::to_string(&t.attachments)?
+                    serde_json::to_string(&t.attachments)?,
+                    t.changes.as_ref().map(serde_json::to_string).transpose()?
                 ],
             )?;
             Ok(t)
@@ -507,6 +565,97 @@ impl Database {
         .await
     }
 
+    /// 记下这一轮改动了哪些文件
+    pub async fn update_turn_changes(&self, turn_id: TurnId, changes: TurnChanges) -> Result<()> {
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "UPDATE turns SET changes_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&changes)?, turn_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 上一个 daemon 退出时没做完的轮次，不会再有谁来推进它们，这里统一收尾。返回要通知客户端的变化。
+    ///
+    /// 排队的消息只标记为没有执行，不替用户接着跑：离上次可能已经过了很久，
+    /// 前一轮又没做完，这时自己动手改文件会让人意外。
+    pub async fn close_unfinished(&self) -> Result<Vec<ServerEvent>> {
+        self.run_blocking(|conn| {
+            let tx = conn.transaction()?;
+            let mut events = Vec::new();
+
+            let unfinished = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {TURN_COLS} FROM turns WHERE status_json IN (?1, ?2, ?3)
+                     ORDER BY created_at_ms, rowid"
+                ))?;
+                let statuses = params![
+                    serde_json::to_string(&TurnStatus::Queued)?,
+                    serde_json::to_string(&TurnStatus::Running)?,
+                    serde_json::to_string(&TurnStatus::WaitingApproval)?
+                ];
+                let rows = stmt.query_map(statuses, parse_turn_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for mut turn in unfinished {
+                let message = if turn.status == TurnStatus::Queued {
+                    turn.status = TurnStatus::Cancelled;
+                    NEVER_STARTED
+                } else {
+                    let (last_seen_ms, items) = recover_streamed_text(&tx, &turn)?;
+                    events.extend(items.into_iter().map(|item| ServerEvent::TimelineItemUpdated { item }));
+                    turn.status = TurnStatus::Failed;
+                    // 退出的确切时间没人记下，以这一轮最后一次有动静为准，不能算到现在
+                    turn.finished_at_ms = Some(last_seen_ms);
+                    INTERRUPTED
+                };
+                tx.execute(
+                    "UPDATE turns SET status_json = ?1, finished_at_ms = ?2 WHERE id = ?3",
+                    params![serde_json::to_string(&turn.status)?, turn.finished_at_ms, turn.id.as_str()],
+                )?;
+                let item = TimelineItem {
+                    id: ItemId::new(),
+                    session_id: turn.session_id.clone(),
+                    turn_id: turn.id.clone(),
+                    payload: TimelineItemPayload::SystemNotice {
+                        level: "error".into(),
+                        message: message.into(),
+                    },
+                    created_at_ms: now_ms(),
+                };
+                insert_item_row(&tx, &item)?;
+                events.push(ServerEvent::TimelineItemAdded { item });
+                events.push(ServerEvent::TurnUpdated { turn });
+            }
+
+            let idle = serde_json::to_string(&SessionStatus::Idle)?;
+            let busy = params![
+                serde_json::to_string(&SessionStatus::Running)?,
+                serde_json::to_string(&SessionStatus::WaitingApproval)?
+            ];
+            let stuck = tx
+                .prepare("SELECT id FROM sessions WHERE status_json IN (?1, ?2)")?
+                .query_map(busy, |row| row.get(0).map(SessionId))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in stuck {
+                // 不更新活动时间：任务没有新进展，不该在列表里跳到最前面
+                tx.execute(
+                    "UPDATE sessions SET status_json = ?1 WHERE id = ?2",
+                    params![idle, id.as_str()],
+                )?;
+                if let Some(session) = query_session_by_id(&tx, &id)? {
+                    events.push(ServerEvent::SessionUpdated { session });
+                }
+            }
+
+            tx.commit()?;
+            Ok(events)
+        })
+        .await
+    }
+
     /// Rewind 时删除目标 Turn 及之后的轮次（级联删除对应的 timeline_items），并还原 provider_session_id
     pub async fn rewind_session_to_turn(
         &self,
@@ -520,7 +669,10 @@ impl Database {
                 params![session_id.as_str(), target_turn.created_at_ms],
             )?;
             conn.execute(
-                "UPDATE sessions SET provider_session_id = ?1, status_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                // 换回了更早的 Agent 会话，现在的占用就不作数了，等它下次调用模型再说
+                "UPDATE sessions SET provider_session_id = ?1, status_json = ?2, updated_at_ms = ?3,
+                     context_tokens = CASE WHEN provider_session_id IS ?1 THEN context_tokens END
+                 WHERE id = ?4",
                 params![
                     target_turn.provider_session_id,
                     serde_json::to_string(&SessionStatus::Idle)?,
@@ -538,17 +690,7 @@ impl Database {
     pub async fn insert_timeline_item(&self, item: TimelineItem) -> Result<TimelineItem> {
         let it = item.clone();
         self.run_blocking(move |conn| {
-            conn.execute(
-                "INSERT INTO timeline_items (id, session_id, turn_id, payload_json, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    it.id.as_str(),
-                    it.session_id.as_str(),
-                    it.turn_id.as_str(),
-                    serde_json::to_string(&it.payload)?,
-                    it.created_at_ms
-                ],
-            )?;
+            insert_item_row(conn, &it)?;
             Ok(it)
         })
         .await
@@ -586,24 +728,7 @@ impl Database {
                  FROM timeline_items WHERE session_id = ?1 ORDER BY created_at_ms ASC",
             )?;
             let items = i_stmt
-                .query_map(params![session_id.as_str()], |row| {
-                    let payload_json: String = row.get(3)?;
-                    let payload: TimelineItemPayload = serde_json::from_str(&payload_json)
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                3,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-                    Ok(TimelineItem {
-                        id: ItemId(row.get(0)?),
-                        session_id: SessionId(row.get(1)?),
-                        turn_id: TurnId(row.get(2)?),
-                        payload,
-                        created_at_ms: row.get(4)?,
-                    })
-                })?
+                .query_map(params![session_id.as_str()], parse_item_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             Ok((turns, items))
@@ -644,6 +769,75 @@ fn query_turn_by_id(conn: &Connection, turn_id: &TurnId) -> Result<Option<Turn>>
         .map_err(Into::into)
 }
 
+fn insert_item_row(conn: &Connection, item: &TimelineItem) -> Result<()> {
+    conn.execute(
+        "INSERT INTO timeline_items (id, session_id, turn_id, payload_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            item.id.as_str(),
+            item.session_id.as_str(),
+            item.turn_id.as_str(),
+            serde_json::to_string(&item.payload)?,
+            item.created_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// 正文和思考要等一段输出完才整段落盘，中途退出时库里只有开头。
+/// 已经输出的部分在事件日志里都有，从那里补回来。
+/// 返回这一轮最后一次有动静的时间，以及补全了的条目。
+fn recover_streamed_text(conn: &Connection, turn: &Turn) -> Result<(i64, Vec<TimelineItem>)> {
+    let mut open = conn
+        .prepare(
+            "SELECT id, session_id, turn_id, payload_json, created_at_ms
+             FROM timeline_items WHERE turn_id = ?1 ORDER BY created_at_ms, rowid",
+        )?
+        .query_map(params![turn.id.as_str()], parse_item_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    open.retain(|item| crate::adapters::is_open_text(&item.payload));
+
+    let mut last_seen_ms = turn.created_at_ms;
+    let mut stmt = conn.prepare(
+        "SELECT timestamp_ms, event_json FROM event_log WHERE instr(event_json, ?1) > 0 ORDER BY seq",
+    )?;
+    let mut rows = stmt.query(params![turn.id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        last_seen_ms = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let Ok(ServerEvent::TimelineItemDelta { item_id, field, delta, .. }) = serde_json::from_str(&raw)
+        else {
+            continue;
+        };
+        let Some(item) = open.iter_mut().find(|item| item.id == item_id) else {
+            continue;
+        };
+        match (&mut item.payload, field) {
+            (TimelineItemPayload::Thinking { text, .. }, DeltaField::ThinkingText)
+            | (TimelineItemPayload::AssistantText { text, .. }, DeltaField::AssistantText) => {
+                text.push_str(&delta)
+            }
+            _ => {}
+        }
+    }
+
+    for item in &mut open {
+        match &mut item.payload {
+            TimelineItemPayload::Thinking { is_streaming, duration_ms, .. } => {
+                *is_streaming = false;
+                *duration_ms = Some(last_seen_ms - item.created_at_ms);
+            }
+            TimelineItemPayload::AssistantText { is_streaming, .. } => *is_streaming = false,
+            _ => {}
+        }
+        conn.execute(
+            "UPDATE timeline_items SET payload_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&item.payload)?, item.id.as_str()],
+        )?;
+    }
+    Ok((last_seen_ms, open))
+}
+
 fn from_json_col<T: serde::de::DeserializeOwned>(idx: usize, raw: String) -> rusqlite::Result<T> {
     serde_json::from_str(&raw).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
@@ -660,7 +854,7 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     let mut title: String = row.get(2)?;
     if title.trim().is_empty() {
         title = row
-            .get::<_, Option<String>>(12)?
+            .get::<_, Option<String>>(14)?
             .map(|prompt| agent_protocol::title_from_prompt(&prompt))
             .unwrap_or_default();
     }
@@ -677,6 +871,23 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         status,
         created_at_ms: row.get(10)?,
         updated_at_ms: row.get(11)?,
+        context_usage: match row.get::<_, Option<i64>>(12)? {
+            Some(tokens) => Some(ContextUsage {
+                tokens: tokens.max(0) as u64,
+                window: row.get::<_, Option<i64>>(13)?.map(|window| window.max(0) as u64),
+            }),
+            None => None,
+        },
+    })
+}
+
+fn parse_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineItem> {
+    Ok(TimelineItem {
+        id: ItemId(row.get(0)?),
+        session_id: SessionId(row.get(1)?),
+        turn_id: TurnId(row.get(2)?),
+        payload: from_json_col(3, row.get(3)?)?,
+        created_at_ms: row.get(4)?,
     })
 }
 
@@ -687,6 +898,10 @@ fn parse_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         Some(raw) => from_json_col(8, raw)?,
         None => Vec::new(),
     };
+    let changes = row
+        .get::<_, Option<String>>(9)?
+        .map(|raw| from_json_col(9, raw))
+        .transpose()?;
     Ok(Turn {
         id: TurnId(row.get(0)?),
         session_id: SessionId(row.get(1)?),
@@ -697,8 +912,10 @@ fn parse_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         status,
         created_at_ms: row.get(6)?,
         finished_at_ms: row.get(7)?,
+        changes,
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +939,7 @@ mod tests {
             status: SessionStatus::Idle,
             created_at_ms: 1,
             updated_at_ms: 1,
+            context_usage: None,
         }
     }
 
@@ -736,6 +954,7 @@ mod tests {
             status: TurnStatus::Queued,
             created_at_ms,
             finished_at_ms: None,
+            changes: None,
         }
     }
 
@@ -785,6 +1004,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(title_of(&untitled.id).await, "");
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn context_usage_is_merged_and_forgotten_when_it_no_longer_applies() {
+        let (db, path) = temp_db();
+        let project = Project {
+            id: ProjectId::new(),
+            name: "p".into(),
+            root_path: "/tmp/p".into(),
+            created_at_ms: 1,
+        };
+        db.insert_project(project.clone()).await.unwrap();
+        let known = db.insert_session(session(&project.id, "旧任务")).await.unwrap();
+        let sess = db.insert_session(session(&project.id, "新任务")).await.unwrap();
+        let other_agent = Session { provider_id: ProviderId::Codex, ..session(&project.id, "别的 Agent") };
+        db.insert_session(other_agent.clone()).await.unwrap();
+        assert_eq!(sess.context_usage, None);
+        let usage = |tokens, window| Some(ContextUsage { tokens, window });
+        let report = |id: &SessionId, tokens, window| {
+            let (db, id) = (db.clone(), id.clone());
+            async move { db.update_session_context(id, tokens, window).await.unwrap() }
+        };
+
+        // 两项分开报告，后来的不会冲掉先来的；没有变化就不用通知界面
+        assert_eq!(report(&known.id, Some(5000), None).await.unwrap().context_usage, usage(5000, None));
+        let updated = report(&known.id, None, Some(1_000_000)).await.unwrap();
+        assert_eq!(updated.context_usage, usage(5000, Some(1_000_000)));
+        assert_eq!(updated.updated_at_ms, known.updated_at_ms);
+        assert!(report(&known.id, Some(5000), Some(1_000_000)).await.is_none());
+
+        // 同一个 Agent 的同一个模型，窗口大小是一样的
+        assert_eq!(report(&sess.id, Some(100), None).await.unwrap().context_usage, usage(100, Some(1_000_000)));
+        assert_eq!(report(&other_agent.id, Some(100), None).await.unwrap().context_usage, usage(100, None));
+
+        // 换成没见过的模型：占用不变，窗口大小要重新认；换回来又知道了
+        let switch = |model: &str| db.update_session_config(sess.id.clone(), Some(model.into()), None, None);
+        assert_eq!(switch("haiku").await.unwrap().unwrap().context_usage, usage(100, None));
+        assert_eq!(switch("opus").await.unwrap().unwrap().context_usage, usage(100, Some(1_000_000)));
+
+        // 回退后还是同一个 Agent 会话，占用没变；换回更早的会话就不知道了
+        db.update_session_provider_session_id(sess.id.clone(), "s2".into()).await.unwrap();
+        let mut target = turn(&sess.id, "问题", 10);
+        target.provider_session_id = Some("s2".into());
+        let rewound = db.rewind_session_to_turn(sess.id.clone(), target.clone()).await.unwrap().unwrap();
+        assert_eq!(rewound.context_usage, usage(100, Some(1_000_000)));
+        target.provider_session_id = None;
+        let rewound = db.rewind_session_to_turn(sess.id.clone(), target).await.unwrap().unwrap();
+        assert_eq!(rewound.context_usage, None);
 
         drop(db);
         let _ = std::fs::remove_file(path);

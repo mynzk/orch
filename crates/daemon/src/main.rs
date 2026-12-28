@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use tracing::info;
+use tokio::net::TcpListener;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -58,7 +59,16 @@ async fn main() -> Result<()> {
     info!("data dir: {}", data_dir.display());
     info!("auth token ready at {}/daemon.token", data_dir.display());
 
-    server::run(addr, state).await
+    // 先占住端口再收尾：端口被占说明已经有一个 daemon 在跑，它手上的任务不能动。
+    // 这期间连上来的客户端会排着，等收完尾再处理
+    let listener = TcpListener::bind(addr).await?;
+    match state.runner.close_unfinished().await {
+        Ok(0) => {}
+        Ok(turns) => info!("closed {turns} turns left unfinished by the previous daemon"),
+        // 只是旧任务的状态不对，不影响使用
+        Err(e) => warn!("could not close turns left unfinished by the previous daemon: {e:#}"),
+    }
+    server::run(listener, state).await
 }
 
 fn resolve_data_dir() -> Result<PathBuf> {

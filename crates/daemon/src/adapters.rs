@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_protocol::{
-    AccessModeInfo, ApprovalDecision, ApprovalId, DeltaField, ItemId, ModelInfo, ProviderId,
+    AccessModeInfo, ApprovalDecision, ApprovalId, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId,
     ProviderInfo, ServerEvent, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, ToolStatus, TurnId,
     TurnStatus,
 };
@@ -39,6 +39,8 @@ pub struct AdapterContext {
 pub trait AgentAdapter: Send + Sync {
     fn id(&self) -> ProviderId;
     async fn discover(&self) -> ProviderInfo;
+    /// 在 `workdir` 里可用的指令和技能。每次都重新读取，新加的技能立即可见；不产生模型调用
+    async fn list_commands(&self, workdir: &Path) -> Result<Vec<CommandInfo>>;
     async fn run_turn(
         &self,
         ctx: AdapterContext,
@@ -90,10 +92,19 @@ impl TurnEmitter {
         Ok(())
     }
 
+    /// 上下文窗口的占用变了；不知道的那一项传 None
+    pub async fn report_context(&self, tokens: Option<u64>, window: Option<u64>) {
+        let updated = self.db.update_session_context(self.session_id.clone(), tokens, window).await;
+        if let Ok(Some(session)) = updated {
+            let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
+        }
+    }
+
     pub async fn start_thinking(&self, initial_text: String, is_streaming: bool) -> Result<ItemId> {
         self.insert_item(TimelineItemPayload::Thinking {
             text: initial_text,
             is_streaming,
+            duration_ms: None,
         })
         .await
     }
@@ -163,20 +174,25 @@ impl TurnEmitter {
         let Some(item) = guard.get_mut(item_id) else {
             return Ok(());
         };
+        let started_at_ms = item.created_at_ms;
+        let mut offset = None;
         match (&mut item.payload, field) {
             (
-                TimelineItemPayload::Thinking { text, is_streaming },
+                TimelineItemPayload::Thinking { text, is_streaming, duration_ms },
                 DeltaField::ThinkingText,
             ) => {
+                offset = Some(text.len());
                 text.push_str(&delta);
                 if is_final {
                     *is_streaming = false;
+                    *duration_ms = Some(now_ms() - started_at_ms);
                 }
             }
             (
                 TimelineItemPayload::AssistantText { text, is_streaming },
                 DeltaField::AssistantText,
             ) => {
+                offset = Some(text.len());
                 text.push_str(&delta);
                 if is_final {
                     *is_streaming = false;
@@ -184,6 +200,7 @@ impl TurnEmitter {
             }
             (TimelineItemPayload::ToolCall { output, .. }, DeltaField::ToolOutput) => {
                 let buf = output.get_or_insert_with(String::new);
+                offset = Some(buf.len());
                 buf.push_str(&delta);
             }
             _ => {}
@@ -205,6 +222,7 @@ impl TurnEmitter {
                 item_id: item_id.clone(),
                 field,
                 delta,
+                offset,
                 is_final,
             })
             .await;
@@ -213,6 +231,34 @@ impl TurnEmitter {
 
     pub async fn finalize_text_item(&self, item_id: &ItemId, field: DeltaField) -> Result<()> {
         self.append_delta(item_id, field, String::new(), true).await
+    }
+
+    /// 正在输出的文字要等一段结束才落盘。给刚从库里读出来的条目换上此刻的完整内容
+    pub async fn fill_open_text(&self, items: &mut [TimelineItem]) {
+        let live = self.items.lock().await;
+        for item in items.iter_mut().filter(|item| is_open_text(&item.payload)) {
+            if let Some(current) = live.get(&item.id) {
+                item.payload = current.payload.clone();
+            }
+        }
+    }
+
+    /// 一轮结束时调用。被停止或中途出错时，正输出到一半的文字还没有落盘，到此为止存下来
+    pub async fn finalize_open_text(&self) {
+        let open: Vec<_> = self
+            .items
+            .lock()
+            .await
+            .values()
+            .filter(|item| is_open_text(&item.payload))
+            .map(|item| match item.payload {
+                TimelineItemPayload::Thinking { .. } => (item.id.clone(), DeltaField::ThinkingText),
+                _ => (item.id.clone(), DeltaField::AssistantText),
+            })
+            .collect();
+        for (id, field) in open {
+            let _ = self.finalize_text_item(&id, field).await;
+        }
     }
 
     pub async fn update_tool_call(
@@ -344,6 +390,15 @@ impl TurnEmitter {
     }
 }
 
+/// 还在输出的正文或思考
+pub fn is_open_text(payload: &TimelineItemPayload) -> bool {
+    matches!(
+        payload,
+        TimelineItemPayload::Thinking { is_streaming: true, .. }
+            | TimelineItemPayload::AssistantText { is_streaming: true, .. }
+    )
+}
+
 /// 探测结果的有效期：CLI 升级、登录状态或可用模型变化后最迟这么久生效
 const DISCOVERY_TTL: Duration = Duration::from_secs(600);
 
@@ -370,6 +425,13 @@ impl DiscoveryCache {
         *guard = complete.then(|| (Instant::now(), info.clone()));
         info
     }
+}
+
+/// 菜单里每条说明只占一行，把换行并成空格，过长的截掉
+pub fn one_line(text: &str) -> String {
+    const MAX_CHARS: usize = 300;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.chars().take(MAX_CHARS).collect()
 }
 
 /// 探测不到模型列表时的兜底：只提供「不指定模型」这一项，由 CLI 自己选

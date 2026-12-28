@@ -55,6 +55,33 @@ async fn remove_worktrees(project: &Project, sessions: &[Session]) {
     }
 }
 
+/// 在哪个目录里列指令：任务实际工作的目录，没有任务时是项目目录。
+/// 目录已经不在了就用临时目录，这样至少能列出与项目无关的那些
+async fn commands_workdir(
+    state: &AppState,
+    project_id: Option<ProjectId>,
+    session_id: Option<SessionId>,
+) -> std::result::Result<PathBuf, RpcError> {
+    let internal = |e: anyhow::Error| RpcError::internal(e.to_string());
+    let session = match session_id {
+        Some(id) => state.db.get_session(id).await.map_err(internal)?,
+        None => None,
+    };
+    let worktree = session.as_ref().and_then(|s| s.worktree_path.clone());
+    let dir = match (worktree, session.map(|s| s.project_id).or(project_id)) {
+        (Some(worktree), _) => Some(worktree),
+        (None, Some(id)) => {
+            let project = state.db.get_project(id).await.map_err(internal)?;
+            project.map(|p| p.root_path)
+        }
+        (None, None) => None,
+    };
+    Ok(dir
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir))
+}
+
 async fn dispatch_inner(
     state: Arc<AppState>,
     method: RpcMethod,
@@ -63,6 +90,20 @@ async fn dispatch_inner(
         RpcMethod::DiscoverProviders => {
             let providers = state.runner.discover_providers().await;
             Ok(RpcResponseData::Providers { providers })
+        }
+
+        RpcMethod::ListCommands {
+            provider_id,
+            project_id,
+            session_id,
+        } => {
+            let workdir = commands_workdir(&state, project_id, session_id).await?;
+            let commands = state
+                .runner
+                .list_commands(&provider_id, &workdir)
+                .await
+                .map_err(|e| RpcError::internal(format!("{e:#}")))?;
+            Ok(RpcResponseData::Commands { commands })
         }
 
         RpcMethod::CreateProject { name, root_path } => {
@@ -171,6 +212,7 @@ async fn dispatch_inner(
                 worktree_path,
                 provider_session_id: None,
                 status: SessionStatus::Idle,
+                context_usage: None,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
@@ -269,8 +311,8 @@ async fn dispatch_inner(
 
         RpcMethod::GetSessionTimeline { session_id } => {
             let (turns, items) = state
-                .db
-                .get_session_timeline(session_id)
+                .runner
+                .session_timeline(session_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(RpcResponseData::Timeline {
@@ -328,6 +370,23 @@ async fn dispatch_inner(
                         None => Ok((Vec::new(), DIFF_NOT_A_REPO.into())),
                     }
                 }
+                DiffScope::Turn(turn_id) => {
+                    let turn = state
+                        .db
+                        .get_turn(turn_id.clone())
+                        .await
+                        .map_err(|e| RpcError::internal(e.to_string()))?
+                        .filter(|turn| turn.session_id == session_id);
+                    match turn.and_then(|turn| turn.checkpoint_ref) {
+                        // 快照被清掉了，和没有检查点一样处理
+                        Some(checkpoint) => {
+                            git::get_turn_diff(&workdir, &checkpoint, turn_id.as_str())
+                                .await
+                                .or_else(|_| Ok((Vec::new(), DIFF_NO_CHECKPOINT.into())))
+                        }
+                        None => Ok((Vec::new(), DIFF_NO_CHECKPOINT.into())),
+                    }
+                }
             };
             let (files, summary) = diff.map_err(|e: anyhow::Error| RpcError::internal(e.to_string()))?;
             Ok(RpcResponseData::SessionDiff { files, summary })
@@ -363,6 +422,7 @@ async fn dispatch_inner(
                 status: TurnStatus::Queued,
                 created_at_ms: now,
                 finished_at_ms: None,
+                changes: None,
             };
             let saved_turn = state
                 .db
@@ -599,6 +659,24 @@ mod tests {
 
     async fn task_count(state: &AppState) -> usize {
         state.db.list_sessions(None).await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn commands_are_listed_where_the_agent_will_actually_run() {
+        let (base, state, repo, project_id) = setup().await;
+        let (task, worktree) = worktree_task(&state, &project_id).await;
+        let project = Some(project_id);
+
+        let dir = commands_workdir(&state, project.clone(), Some(task)).await.unwrap();
+        assert_eq!(dir, worktree);
+        let dir = commands_workdir(&state, project.clone(), None).await.unwrap();
+        assert_eq!(dir, repo);
+        assert_eq!(commands_workdir(&state, None, None).await.unwrap(), std::env::temp_dir());
+
+        // 项目目录被移走了，仍然能列出与项目无关的
+        std::fs::remove_dir_all(&base).unwrap();
+        let dir = commands_workdir(&state, project, None).await.unwrap();
+        assert_eq!(dir, std::env::temp_dir());
     }
 
     #[tokio::test]

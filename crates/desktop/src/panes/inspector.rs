@@ -74,14 +74,6 @@ const SCOPES: [DiffScope; 3] = [
     DiffScope::LastTurn,
 ];
 
-fn scope_label(scope: DiffScope) -> &'static str {
-    match scope {
-        DiffScope::Uncommitted => "未提交",
-        DiffScope::Branch => "分支改动",
-        DiffScope::LastTurn => "上一轮改动",
-    }
-}
-
 /// 一行代码里各段的着色：字节范围（相对这一行）和样式
 type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
 
@@ -415,6 +407,10 @@ impl InspectorPane {
         self.loading = session.is_some();
         self.session = session;
         self.turns = turns;
+        // 换了任务，或者那一轮已经被回退掉了
+        if matches!(&self.scope, DiffScope::Turn(id) if !self.turns.iter().any(|t| &t.id == id)) {
+            self.scope = DiffScope::default();
+        }
         self.files.clear();
         self.highlights.borrow_mut().files.clear();
         self.not_git = false;
@@ -456,7 +452,25 @@ impl InspectorPane {
 
     /// 现在选的比较范围；取改动时要带上它
     pub fn scope(&self) -> DiffScope {
-        self.scope
+        self.scope.clone()
+    }
+
+    fn scope_label(&self, scope: &DiffScope) -> String {
+        match scope {
+            DiffScope::Uncommitted => "未提交".into(),
+            DiffScope::Branch => "分支改动".into(),
+            DiffScope::LastTurn => "上一轮改动".into(),
+            DiffScope::Turn(id) => match self.turns.iter().position(|t| &t.id == id) {
+                Some(ix) => format!("第 {} 轮改动", ix + 1),
+                None => "某一轮改动".into(),
+            },
+        }
+    }
+
+    /// 查看某一轮的改动
+    pub fn review_turn(&mut self, turn_id: TurnId, cx: &mut Context<Self>) {
+        self.open_tab(Tab::Review, cx);
+        self.select_scope(DiffScope::Turn(turn_id), cx);
     }
 
     /// `scope` 是这份改动对应的比较范围；如果中途又换了范围，过时的结果直接丢掉
@@ -883,21 +897,26 @@ impl InspectorPane {
                     .ghost()
                     .small()
                     .compact()
-                    .label(scope_label(self.scope))
+                    .label(self.scope_label(&self.scope))
                     .dropdown_caret(true)
                     .text_color(muted_fg)
                     .dropdown_menu({
                         let pane = pane.clone();
-                        let current = self.scope;
+                        // 从对话里点「审阅」来看某一轮时，菜单里多出这一项
+                        let choices: Vec<_> = SCOPES
+                            .into_iter()
+                            .chain(matches!(self.scope, DiffScope::Turn(_)).then(|| self.scope()))
+                            .map(|scope| (self.scope_label(&scope), scope == self.scope, scope))
+                            .collect();
                         move |menu, _, _| {
-                            SCOPES.into_iter().fold(menu, |menu, scope| {
-                                let pane = pane.clone();
+                            choices.iter().fold(menu, |menu, (label, current, scope)| {
+                                let (pane, scope) = (pane.clone(), scope.clone());
                                 menu.item(
-                                    PopupMenuItem::new(scope_label(scope))
-                                        .checked(scope == current)
+                                    PopupMenuItem::new(label.clone())
+                                        .checked(*current)
                                         .on_click(move |_, _, cx| {
                                             let _ = pane.update(cx, |pane, cx| {
-                                                pane.select_scope(scope, cx)
+                                                pane.select_scope(scope.clone(), cx)
                                             });
                                         }),
                                 )
@@ -932,14 +951,18 @@ impl InspectorPane {
         let empty = if self.not_git {
             Some("这个项目不是 Git 仓库，无法显示改动")
         } else if self.no_checkpoint {
-            Some("这个任务还没有检查点，跑完一轮之后再来看")
+            Some(match &self.scope {
+                DiffScope::Turn(_) => "这一轮的快照已经不在了，看不到当时的改动",
+                _ => "这个任务还没有检查点，跑完一轮之后再来看",
+            })
         } else if self.files.is_empty() && self.loading {
             Some("正在读取改动…")
         } else if self.files.is_empty() {
-            Some(match self.scope {
+            Some(match &self.scope {
                 DiffScope::Uncommitted => "没有未提交的改动",
                 DiffScope::Branch => "这个分支相对主分支没有改动",
                 DiffScope::LastTurn => "上一轮开始之后没有改动文件",
+                DiffScope::Turn(_) => "这一轮没有改动文件",
             })
         } else {
             None
@@ -1484,6 +1507,7 @@ mod tests {
             status: agent_protocol::SessionStatus::Idle,
             created_at_ms: 0,
             updated_at_ms: 0,
+            context_usage: None,
         };
         let refresh = format!("RefreshDiff({:?})", session.id);
         let files = vec![file("a.rs", &[(DiffLineKind::Added, "+one")])];

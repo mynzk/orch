@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::EventEnvelope;
 use crate::models::{
-    ApprovalDecision, ApprovalId, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, Session, SessionId, TimelineItem, Turn, TurnId,
 };
 
@@ -60,6 +60,13 @@ pub enum SubmitMode {
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RpcMethod {
     DiscoverProviders,
+    /// 某个 Agent 在某个目录里可用的指令和技能。任务优先（独立 Worktree 里可能有自己的技能），
+    /// 其次是项目；都没有时只列出与目录无关的
+    ListCommands {
+        provider_id: ProviderId,
+        project_id: Option<ProjectId>,
+        session_id: Option<SessionId>,
+    },
     CreateProject {
         name: String,
         root_path: String,
@@ -137,6 +144,9 @@ pub enum RpcResponseData {
     Empty,
     Providers {
         providers: Vec<ProviderInfo>,
+    },
+    Commands {
+        commands: Vec<CommandInfo>,
     },
     Project {
         project: Project,
