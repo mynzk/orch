@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::watch;
 
 use super::process;
@@ -21,6 +21,7 @@ use super::{
     capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
     one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryCount, RetryNotice, TurnEmitter, TurnEnd,
 };
+use crate::user_env;
 
 #[derive(Default)]
 pub struct CodexAdapter {
@@ -47,7 +48,8 @@ struct AppServer {
 
 impl AppServer {
     async fn start(bin: &Path, workdir: &Path) -> Result<Self> {
-        let mut child = Command::new(bin)
+        let mut child = user_env::command(bin)
+            .await
             .arg("app-server")
             .current_dir(workdir)
             .stdin(Stdio::piped())
@@ -259,7 +261,7 @@ fn parse_models(result: &Value) -> Vec<ModelInfo> {
 }
 
 async fn discover_uncached() -> (ProviderInfo, bool) {
-    let bin = find_binary("codex");
+    let bin = find_binary("codex").await;
     let mut complete = bin.is_some();
 
     let (models, mode_ids) = match &bin {
@@ -316,7 +318,7 @@ impl AgentAdapter for CodexAdapter {
     }
 
     async fn list_commands(&self, workdir: &Path) -> Result<Vec<CommandInfo>> {
-        let bin = find_binary("codex").context("没有检测到 Codex")?;
+        let bin = find_binary("codex").await.context("没有检测到 Codex")?;
         with_timeout(async {
             let mut server = AppServer::start(&bin, workdir).await?;
             let params = serde_json::json!({ "cwds": [workdir] });
@@ -331,7 +333,7 @@ impl AgentAdapter for CodexAdapter {
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnEnd> {
-        let bin = find_binary("codex").context("没有检测到 Codex。请先安装它，并确认终端里能运行 codex")?;
+        let bin = find_binary("codex").await.context("没有检测到 Codex。请先安装它，并确认终端里能运行 codex")?;
         // 它的命令都随它一起结束，没有要留在后台的
         run_turn_with(&bin, ctx, emitter, cancel_rx).await.map(|()| TurnEnd::default())
     }
@@ -380,7 +382,7 @@ async fn run_once(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<Finished> {
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = user_env::command(bin).await;
     cmd.arg("exec").arg("-C").arg(&ctx.workdir).arg("--json");
     // 不是 Git 仓库时 Codex 默认拒绝运行，怕误伤没有版本记录的文件。项目是用户自己选的，访问范围也在界面上定
     cmd.arg("--skip-git-repo-check");
@@ -603,8 +605,9 @@ impl Rollout {
     }
 }
 
+/// Codex 存放设置和会话记录的目录。在 `spawn_blocking` 里调用
 fn codex_home() -> Option<PathBuf> {
-    match std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()) {
+    match user_env::var_blocking("CODEX_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => Some(dir.into()),
         None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")),
     }

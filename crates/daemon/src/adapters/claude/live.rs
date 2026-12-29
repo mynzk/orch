@@ -75,7 +75,7 @@ pub(super) async fn run_once(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<Finished> {
     let message = user_message(ctx).await?;
-    let cli = Box::new(LiveCli::start(bin, ctx)?);
+    let cli = Box::new(LiveCli::start(bin, ctx).await?);
     // 送不进去说明它已经退出了。为什么退出，看它接下来说了什么
     let sent = cli.write(&message).await;
     let unsent = sent.err().map(|e| format!("消息没能送给 Claude：{e:#}"));
@@ -83,10 +83,10 @@ pub(super) async fn run_once(
 }
 
 impl LiveCli {
-    fn start(bin: &Path, ctx: &AdapterContext) -> Result<Self> {
+    async fn start(bin: &Path, ctx: &AdapterContext) -> Result<Self> {
         // 会向用户征求许可的模式下，由我们接管权限询问并转成界面上的审批卡片
         let asks = asks_for_permission(&ctx.access_mode);
-        let mut cmd = Command::new(bin);
+        let mut cmd = user_env::command(bin).await;
         cmd.current_dir(&ctx.workdir).arg("-p").args(["--input-format", "stream-json"]);
         if asks {
             cmd.arg("--permission-prompt-tool").arg("stdio");

@@ -682,8 +682,19 @@ impl WorkspaceView {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let providers =
-                run_on_tokio(&rt, async move { client.discover_providers().await }).await;
+            // 第一次还要等用户的 shell 启动完，慢的话会超时；daemon 那边没有停，再问就是接着等。
+            // 断线不用管，重新连上之后会再来一遍
+            let providers = run_on_tokio(&rt, async move {
+                let mut providers = client.discover_providers().await;
+                for _ in 0..3 {
+                    if !matches!(providers, Err(ClientError::Timeout)) {
+                        break;
+                    }
+                    providers = client.discover_providers().await;
+                }
+                providers
+            })
+            .await;
             match providers {
                 Ok(providers) => {
                     let _ = this.update(cx, |ws, cx| {

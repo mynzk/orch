@@ -5,6 +5,7 @@ mod git;
 mod handler;
 mod runner;
 mod server;
+mod user_env;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -32,6 +33,9 @@ async fn main() -> Result<()> {
     let build = std::env::current_exe()
         .ok()
         .and_then(|exe| agent_protocol::binary_fingerprint(&exe).ok());
+
+    // 可能要好几秒，先问起来，要用的时候多半已经有了
+    tokio::spawn(user_env::vars());
 
     let data_dir = resolve_data_dir()?;
     std::fs::create_dir_all(&data_dir)?;

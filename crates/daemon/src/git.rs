@@ -8,7 +8,6 @@ use agent_protocol::{
 };
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
 use uuid::Uuid;
 
 async fn run_git(workdir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
@@ -21,7 +20,8 @@ async fn run_git_with_input(
     extra_env: &[(&str, &str)],
     input: &str,
 ) -> Result<String> {
-    let mut cmd = Command::new("git");
+    // 用户的过滤器、hooks（比如 git-lfs）也要能找到
+    let mut cmd = crate::user_env::command("git").await;
     // 中文等非 ASCII 的文件名原样输出，不转成 \346\226\207 这样的转义
     cmd.arg("-C").arg(workdir).args(["-c", "core.quotepath=false"]).args(args);
     for (k, v) in extra_env {

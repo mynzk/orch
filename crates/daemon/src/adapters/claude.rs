@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{watch, Mutex};
 
 use self::live::Finished;
@@ -26,6 +26,7 @@ use super::{
     capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
     one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryNotice, TurnEmitter, TurnEnd,
 };
+use crate::user_env;
 
 #[derive(Default)]
 pub struct ClaudeCodeAdapter {
@@ -74,8 +75,9 @@ struct ControlSession {
 }
 
 impl ControlSession {
-    fn start(bin: &Path, workdir: &Path) -> Result<Self> {
-        let mut child = Command::new(bin)
+    async fn start(bin: &Path, workdir: &Path) -> Result<Self> {
+        let mut child = user_env::command(bin)
+            .await
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .args(["--no-session-persistence", "--strict-mcp-config"])
             .args(["--settings", r#"{"disableAllHooks":true}"#])
@@ -142,7 +144,7 @@ async fn with_timeout<T>(secs: u64, work: impl Future<Output = Result<T>>) -> Re
 
 async fn probe_models(bin: &Path) -> Result<Vec<ModelInfo>> {
     with_timeout(20, async {
-        let mut cli = ControlSession::start(bin, &std::env::temp_dir())?;
+        let mut cli = ControlSession::start(bin, &std::env::temp_dir()).await?;
         let init = cli.initialize().await?;
         let mut models = parse_models(&init);
         if models.is_empty() {
@@ -310,7 +312,7 @@ fn parse_models(init: &Value) -> Vec<ModelInfo> {
 }
 
 async fn discover_uncached() -> (ProviderInfo, bool) {
-    let bin = find_binary("claude");
+    let bin = find_binary("claude").await;
     let mut complete = bin.is_some();
 
     let (models, mode_ids) = match &bin {
@@ -398,9 +400,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     async fn list_commands(&self, workdir: &Path) -> Result<Vec<CommandInfo>> {
-        let bin = find_binary("claude").context("没有检测到 Claude Code")?;
+        let bin = find_binary("claude").await.context("没有检测到 Claude Code")?;
         with_timeout(20, async {
-            let init = ControlSession::start(&bin, workdir)?.initialize().await?;
+            let init = ControlSession::start(&bin, workdir).await?.initialize().await?;
             Ok(parse_commands(&init))
         })
         .await
@@ -412,7 +414,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnEnd> {
-        let bin = find_binary("claude").context("没有检测到 Claude Code。请先安装它，并确认终端里能运行 claude")?;
+        let bin = find_binary("claude").await.context("没有检测到 Claude Code。请先安装它，并确认终端里能运行 claude")?;
         run_turn_with(&bin, ctx, emitter, cancel_rx).await
     }
 
@@ -552,9 +554,9 @@ fn with_answers(mut input: Value, answered: &[Question]) -> Value {
     input
 }
 
-/// Claude Code 存放设置和会话记录的目录
+/// Claude Code 存放设置和会话记录的目录。在 `spawn_blocking` 里调用
 fn claude_home() -> Option<PathBuf> {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+    match user_env::var_blocking("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => Some(dir.into()),
         None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")),
     }

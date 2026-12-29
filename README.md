@@ -159,6 +159,9 @@ scripts/build-app.sh --open
 | `AGENT_DAEMON_PORT` | daemon 端口 | `17890` |
 | `RUST_LOG` | 日志级别 | `info` |
 
+这几个变量要在启动应用时给出，写在 `.zshrc` 里对从访达打开的应用不起作用。可以这样打开：`open --env AGENT_DAEMON_PORT=17891 "dist/Agent Orch.app"`。
+其他变量（`PATH`、代理等）写在 shell 配置里就行，daemon 启动后会向登录 shell 要一份，运行 Agent 时带上。
+
 ## 开发
 
 ```bash

@@ -22,6 +22,7 @@ use self::session_log::SessionLog;
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
 use crate::runner::{ApprovalBroker, PendingApproval, Request, Resolution};
+use crate::user_env;
 
 #[derive(Clone)]
 pub struct AdapterContext {
@@ -93,7 +94,8 @@ pub trait AgentAdapter: Send + Sync {
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<TurnEnd>;
-    /// 这个会话的记录存在哪里，回退时要靠它让 Agent 忘掉后面的对话。找不到时返回 None
+    /// 这个会话的记录存在哪里，回退时要靠它让 Agent 忘掉后面的对话。找不到时返回 None。
+    /// 要读磁盘，在 `spawn_blocking` 里调用
     fn session_log(&self, provider_session_id: &str) -> Option<SessionLog>;
 }
 
@@ -712,7 +714,8 @@ pub fn help_option_values(help: &str, option: &str, open: &str, close: &str) -> 
 
 /// 运行 `<bin> <args>` 并取回标准输出，用于解析 --help 里列出的可选值
 pub async fn capture_stdout(bin: &Path, args: &[&str]) -> Result<String> {
-    let run = tokio::process::Command::new(bin)
+    let run = user_env::command(bin)
+        .await
         .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -723,8 +726,8 @@ pub async fn capture_stdout(bin: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub fn find_binary(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+pub async fn find_binary(name: &str) -> Option<PathBuf> {
+    let path_var = user_env::var("PATH").await?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {

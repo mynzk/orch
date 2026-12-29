@@ -1,0 +1,248 @@
+//! 用户在终端里用的环境变量。
+//!
+//! 从访达 / Dock 打开的应用拿不到它们：PATH 只有系统目录，找不到装在用户目录下的 claude、codex，
+//! 也没有在 shell 配置里设置的代理等变量。daemon 由应用拉起，也是这样，所以启动后向登录 shell 要一份，
+//! 之后启动的程序都带上它。有的 shell 配置要好几秒（比如加载 nvm），放在这里等，应用的窗口不用跟着等。
+use std::ffi::OsStr;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::time::{timeout, Instant};
+use tracing::{info, warn};
+
+type Vars = Arc<Vec<(String, String)>>;
+
+/// 这么久还没要到，就先用猜的，不让用户一直等。要比客户端等一个请求的时间短
+const PATIENCE: Duration = Duration::from_secs(20);
+/// 之后再等这么久。还没有答复就当它卡死了
+const LIMIT: Duration = Duration::from_secs(300);
+const MARK: &str = "__AGENT_ORCH_ENV__";
+
+/// 要给启动的程序补上的变量。shell 答复之前会等着
+pub async fn vars() -> Vars {
+    static ANSWER: OnceLock<watch::Receiver<Option<Vars>>> = OnceLock::new();
+    // 从终端启动时环境本来就是完整的，不去动它
+    let in_bundle =
+        std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if !in_bundle {
+        return Vars::default();
+    }
+    let answer = ANSWER.get_or_init(|| {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        look_up(shell, PATIENCE, LIMIT, |name| std::env::var(name).ok())
+    });
+    latest(answer.clone()).await
+}
+
+/// 用户环境里的一个变量
+pub async fn var(name: &str) -> Option<String> {
+    let vars = vars().await;
+    let added = vars.iter().find(|(added, _)| added == name).map(|(_, value)| value.clone());
+    added.or_else(|| std::env::var(name).ok())
+}
+
+/// 同上，给 `spawn_blocking` 里的代码用
+pub fn var_blocking(name: &str) -> Option<String> {
+    tokio::runtime::Handle::current().block_on(var(name))
+}
+
+/// 在用户的环境里启动一个程序
+pub async fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.envs(vars().await.iter().map(|(name, value)| (name, value)));
+    command
+}
+
+async fn latest(mut answer: watch::Receiver<Option<Vars>>) -> Vars {
+    match answer.wait_for(Option::is_some).await {
+        Ok(vars) => vars.clone().unwrap_or_default(),
+        Err(_) => Vars::default(),
+    }
+}
+
+/// 去问 shell。等得太久就先给出猜的，它答复之后再换成真的
+fn look_up(
+    shell: String,
+    patience: Duration,
+    limit: Duration,
+    current: impl Fn(&str) -> Option<String> + Send + 'static,
+) -> watch::Receiver<Option<Vars>> {
+    let (known, answer) = watch::channel(None);
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let asking = ask(&shell);
+        tokio::pin!(asking);
+        let printed = match timeout(patience, &mut asking).await {
+            Ok(printed) => printed,
+            Err(_) => {
+                warn!("{shell} is taking long to start, guessing its environment for now");
+                known.send_replace(Some(Arc::new(usual_places(&current))));
+                timeout(limit, asking).await.context("it never finished starting").flatten()
+            }
+        };
+        match printed {
+            Ok(printed) => {
+                info!("got the environment from {shell} in {:.1?}", started.elapsed());
+                known.send_replace(Some(Arc::new(vars_to_add(&printed, &current))));
+            }
+            Err(e) => {
+                warn!("could not get the environment from {shell}: {e:#}");
+                known.send_replace(Some(Arc::new(usual_places(&current))));
+            }
+        }
+    });
+    answer
+}
+
+/// 让登录 shell 把它的环境打印出来
+async fn ask(shell: &str) -> Result<String> {
+    // -i 让 shell 读交互式配置（很多人的 PATH 写在 .zshrc 里）；配置文件可能往标准输出打印别的
+    // 内容，所以用标记把环境包起来。`env -0` 以 NUL 分隔，变量值里有换行也不会解析错。
+    let script = format!("echo {MARK}; /usr/bin/env -0; echo {MARK}");
+    let mut child = Command::new(shell)
+        .args(["-ilc", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child.stdout.take().context("missing shell stdout")?;
+    let mut printed = Vec::new();
+    // 看到后一个标记就够了。配置文件拉起的后台进程可能一直占着管道，等不到它关闭
+    loop {
+        let text = String::from_utf8_lossy(&printed);
+        if text.matches(MARK).count() >= 2 {
+            return Ok(text.into_owned());
+        }
+        if stdout.read_buf(&mut printed).await? == 0 {
+            bail!("it exited without printing its environment");
+        }
+    }
+}
+
+/// 从登录 shell 打印的内容里挑出要补上的变量。
+/// 已经有值的保持不变（启动方显式传入的优先）；PATH 例外，要合并
+fn vars_to_add(printed: &str, current: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    // 这些变量描述的是那个临时 shell 自己，不属于用户环境
+    const SKIP: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
+    let Some(body) = printed.split(MARK).nth(1) else {
+        return Vec::new();
+    };
+    body.split('\0')
+        .filter_map(|entry| entry.trim_start_matches('\n').split_once('='))
+        .filter(|(name, _)| !name.is_empty() && !SKIP.contains(name))
+        .filter_map(|(name, value)| match (name, current(name)) {
+            ("PATH", Some(existing)) => {
+                let merged = join_paths(value, &existing);
+                (merged != existing).then(|| (name.to_string(), merged))
+            }
+            (_, Some(_)) => None,
+            (_, None) => Some((name.to_string(), value.to_string())),
+        })
+        .collect()
+}
+
+/// 没要到的时候，至少到通常装命令行工具的几个地方去找
+fn usual_places(current: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let home = current("HOME").unwrap_or_default();
+    let places = format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin");
+    vec![("PATH".into(), join_paths(&places, &current("PATH").unwrap_or_default()))]
+}
+
+/// `first` 里的目录在前，`then` 里多出来的接在后面
+fn join_paths(first: &str, then: &str) -> String {
+    let mut dirs: Vec<&str> = Vec::new();
+    for dir in first.split(':').chain(then.split(':')) {
+        if !dir.is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn current(name: &str) -> Option<String> {
+        match name {
+            "PATH" => Some("/usr/bin:/bin:/custom".into()),
+            "HOME" => Some("/Users/me".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_shell_fills_gaps_and_extends_the_path() {
+        // 配置文件在标记前后都打印了杂项；变量值里带换行
+        let printed = format!(
+            "motd line\n{MARK}\nPATH=/Users/me/.local/bin:/usr/bin\0HTTP_PROXY=http://127.0.0.1:7890\0\
+             HOME=/Users/other\0MULTI=a\nb\0PWD=/Users/me\0SHLVL=2\0{MARK}\nbye\n"
+        );
+        let mut vars = vars_to_add(&printed, current);
+        vars.sort();
+        let expected = [
+            ("HTTP_PROXY", "http://127.0.0.1:7890"),
+            ("MULTI", "a\nb"),
+            // shell 的目录在前，当前环境里多出来的接在后面，不重复
+            ("PATH", "/Users/me/.local/bin:/usr/bin:/bin:/custom"),
+        ];
+        assert_eq!(vars, expected.map(|(name, value)| (name.to_string(), value.to_string())));
+
+        // PATH 已经包含 shell 的全部目录且顺序一致：不重复设置
+        let same = format!("{MARK}\nPATH=/usr/bin:/bin\0{MARK}");
+        assert_eq!(vars_to_add(&same, |_| Some("/usr/bin:/bin".into())), []);
+
+        // 没要到：到通常的地方去找
+        let usual = "/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/custom";
+        assert_eq!(usual_places(current), [("PATH".to_string(), usual.to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_shell_is_waited_for_but_does_not_hold_everything_up() {
+        let dir = std::env::temp_dir().join(format!("orch-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 收到的参数是 -ilc 和要执行的脚本
+        let shell = |name: &str, config: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{config}\neval \"$2\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let long = Duration::from_secs(20);
+        let short = Duration::from_millis(100);
+        let from_config = ("FROM_CONFIG".to_string(), "1".to_string());
+        let guess = usual_places(current);
+
+        // 启动慢，还留下一个占着管道不放的后台进程
+        let config = "echo hi; sleep 0.5; export FROM_CONFIG=1; sleep 30 & echo $! > \"$0.pid\"";
+        let started = Instant::now();
+        let vars = latest(look_up(shell("slow", config), long, long, current)).await;
+        assert!(vars.contains(&from_config));
+        assert!(started.elapsed() < long, "waited for the background process");
+        let left = std::fs::read_to_string(dir.join("slow.pid")).unwrap();
+        let _ = std::process::Command::new("kill").arg(left.trim()).status();
+
+        // 太慢了：先用猜的，答复之后换成真的
+        let slower = shell("slower", "sleep 1; export FROM_CONFIG=1");
+        let mut answer = look_up(slower, short, long, current);
+        assert_eq!(*latest(answer.clone()).await, guess);
+        let real = |vars: &Option<Vars>| vars.as_ref().is_some_and(|vars| vars.contains(&from_config));
+        assert!(answer.wait_for(real).await.is_ok());
+
+        // 卡死的、什么也没说就退出的、根本不存在的：一直用猜的
+        for shell in [shell("stuck", "exec sleep 30"), shell("broken", "exit 1"), "/no/such/shell".into()] {
+            let mut answer = look_up(shell, short, short, current);
+            while answer.changed().await.is_ok() {}
+            assert_eq!(*latest(answer).await, guess);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
