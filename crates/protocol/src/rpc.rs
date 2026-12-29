@@ -117,9 +117,14 @@ pub enum RpcMethod {
         attachments: Vec<String>,
         mode: SubmitMode,
     },
+    /// 停下这一轮。排在它后面的消息也先停住，等 [`Self::ResumeQueue`] 或下一次提交
     CancelTurn {
         session_id: SessionId,
         turn_id: TurnId,
+    },
+    /// 接着执行停住的队列
+    ResumeQueue {
+        session_id: SessionId,
     },
     /// 把还在排队的一条消息拿掉，不留记录。已经开始执行的会报错
     RemoveQueuedTurn {

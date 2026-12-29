@@ -1,5 +1,5 @@
 //! 方案做好之后的卡片：看完批准，或者写下哪里要改再退回去。
-//! 还有输入框上方那一行：Agent 留在后台、还没结束的事情。
+//! 还有输入框上方那几行：Agent 留在后台、还没结束的事情，和停止之后没有执行的消息。
 use agent_protocol::{ApprovalReply, BackgroundKind, Plan};
 use gpui_kit::component::Disableable as _;
 
@@ -127,7 +127,7 @@ impl TimelinePane {
             .child(if plan.text.is_empty() {
                 div().text_sm().text_color(muted_fg).child("Agent 没有把方案单独写下来，看看它上面说的。")
             } else {
-                div().text_sm().child(Self::markdown(format!("plan-{}", id.as_str()), plan.text.clone(), cx))
+                div().text_sm().child(self.markdown(id.as_str(), &plan.text, cx))
             })
             .child(Textarea::new(&form.feedback).small())
             .child(
@@ -149,6 +149,36 @@ impl TimelinePane {
                     }),
             )
             .into_any_element()
+    }
+
+    /// 用户点过停止，排队的消息都停住了。这一轮还没停好时不算
+    pub(super) fn queue_held(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.queue_held && s.status == SessionStatus::Idle)
+    }
+
+    /// 停住的消息有几条，以及让它们接着执行的按钮
+    pub(super) fn render_held_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session_id = self.session.as_ref().filter(|_| self.queue_held())?.id.clone();
+        let count = self.turns.iter().filter(|turn| turn.status == TurnStatus::Queued).count();
+        let text = format!("排队的 {count} 条消息已暂停，点继续或发新消息后按顺序执行");
+        (count > 0).then(|| {
+            h_flex()
+                .id("held-queue")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .px_1()
+                .gap_1p5()
+                .items_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(Lucide::Pause).xsmall().flex_shrink_0())
+                .child(div().min_w_0().truncate().child(text))
+                .child(Button::new("resume-queue").ghost().xsmall().label("继续").on_click(cx.listener(
+                    move |_, _, _, cx| cx.emit(TimelineEvent::ResumeQueue(session_id.clone())),
+                )))
+                .into_any_element()
+        })
     }
 
     /// 停止后台命令的请求有结果了，不管成没成，按钮恢复原样
@@ -461,5 +491,52 @@ mod tests {
         update(cx, &Session { status: SessionStatus::Running, background: vec![server, agent], ..task.clone() });
         assert_eq!(ui.label(cx, "background").unwrap(), "后台还在运行：开发服务器、子任务「查资料」");
         assert!(ui.run(cx, |window, _| window.try_find("stop-background").is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn messages_held_by_a_stop_wait_for_the_user_to_go_on(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let task = session();
+        let turns = [
+            turn(&task, "停掉的", TurnStatus::Cancelled),
+            turn(&task, "排队一", TurnStatus::Queued),
+            turn(&task, "排队二", TurnStatus::Queued),
+        ];
+        let items = turns.iter().map(question).collect();
+        ui.pane.update(cx, |pane, cx| {
+            pane.set_session_snapshot(Some(task.clone()), turns.to_vec(), items, cx)
+        });
+        let update = |cx: &mut TestAppContext, status: SessionStatus, queue_held: bool| {
+            ui.pane.update(cx, |pane, cx| {
+                pane.update_session_meta(Session { status, queue_held, ..task.clone() }, cx)
+            });
+        };
+        let label = |cx: &mut TestAppContext| ui.pane.read_with(cx, |pane, _| pane.turn_label(&turns[1]));
+
+        // 平常排队、以及这一轮还没停好的时候，都不用说
+        for (status, held) in [(SessionStatus::Running, false), (SessionStatus::Idle, false), (SessionStatus::Running, true)] {
+            update(cx, status, held);
+            assert_eq!((ui.label(cx, "held-queue"), label(cx).as_str()), (None, "排队中"));
+        }
+
+        update(cx, SessionStatus::Idle, true);
+        assert_eq!(label(cx), "已暂停");
+        assert!(ui.label(cx, "held-queue").unwrap().starts_with("排队的 2 条消息已暂停"));
+        ui.click(cx, "resume-queue");
+        let resumed = |ev: &TimelineEvent| matches!(ev, TimelineEvent::ResumeQueue(id) if *id == task.id);
+        assert!(ui.events.borrow_mut().drain(..).any(|ev| resumed(&ev)));
+
+        // 用时从轮到它执行时算起，停住的那段不算
+        let done = Turn {
+            status: TurnStatus::Completed,
+            started_at_ms: Some(turns[1].created_at_ms + 3_600_000),
+            finished_at_ms: Some(turns[1].created_at_ms + 3_605_000),
+            ..turns[1].clone()
+        };
+        assert!(ui.pane.read_with(cx, |pane, _| pane.turn_label(&done)).contains("用时 5 秒"));
+
+        // 都拿走了就没有什么要继续的
+        ui.pane.update(cx, |pane, cx| turns[1..].iter().for_each(|turn| pane.remove_turn(&turn.id, cx)));
+        assert_eq!(ui.label(cx, "held-queue"), None);
     }
 }

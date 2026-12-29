@@ -108,6 +108,8 @@ pub struct TurnEmitter {
     session_id: SessionId,
     turn_id: TurnId,
     items: Arc<Mutex<HashMap<ItemId, TimelineItem>>>,
+    /// 正在问用户的这件事，Agent 是不是已经不问了
+    withdrawn: Option<watch::Receiver<bool>>,
 }
 
 impl TurnEmitter {
@@ -125,6 +127,7 @@ impl TurnEmitter {
             session_id,
             turn_id,
             items: Arc::new(Mutex::new(HashMap::new())),
+            withdrawn: None,
         }
     }
 
@@ -419,70 +422,95 @@ impl TurnEmitter {
         if *cancel_rx.borrow() {
             bail!("cancelled before approval");
         }
-
         let approval_id = ApprovalId::new();
         let item_id = self
             .insert_item(request.payload(approval_id.clone(), ApprovalDecision::Pending))
             .await?;
-        let (tool_name, description) = (request.tool_name.clone(), request.description.clone());
 
-        let (tx, rx) = oneshot::channel();
-        self.approvals
-            .register(
-                approval_id.clone(),
-                PendingApproval {
-                    session_id: self.session_id.clone(),
-                    turn_id: self.turn_id.clone(),
-                    item_id,
-                    request,
-                    tx,
-                },
-            )
-            .await;
-
-        if let Ok(Some(sess)) = self
-            .db
-            .update_session_status(self.session_id.clone(), SessionStatus::WaitingApproval)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::SessionUpdated { session: sess })
-                .await;
+        let (tx, mut rx) = oneshot::channel();
+        let entry = PendingApproval {
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            item_id: item_id.clone(),
+            request: request.clone(),
+            tx,
+        };
+        if !self.approvals.register(approval_id.clone(), entry).await {
+            let decision = ApprovalDecision::AllowSession;
+            self.replace_item(&item_id, request.payload(approval_id, decision)).await?;
+            return Ok(Resolution { decision, questions: Vec::new(), feedback: None, access_mode: None });
         }
-        if let Ok(Some(turn)) = self
-            .db
-            .update_turn_status(self.turn_id.clone(), TurnStatus::WaitingApproval, None)
-            .await
-        {
+
+        let waiting = SessionStatus::WaitingApproval;
+        if let Ok(Some(session)) = self.db.update_session_status(self.session_id.clone(), waiting).await {
+            let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
+        }
+        let waiting = TurnStatus::WaitingApproval;
+        if let Ok(Some(turn)) = self.db.update_turn_status(self.turn_id.clone(), waiting, None).await {
             let _ = self.bus.emit(ServerEvent::TurnUpdated { turn }).await;
         }
-
         let _ = self
             .bus
             .emit(ServerEvent::ApprovalRequested {
                 session_id: self.session_id.clone(),
                 turn_id: self.turn_id.clone(),
                 approval_id: approval_id.clone(),
-                tool_name,
-                description,
+                tool_name: request.tool_name.clone(),
+                description: request.description,
             })
             .await;
 
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-                changed = cancel_rx.changed() => {
-                    if changed.is_err() || *cancel_rx.borrow() {
-                        self.approvals.remove(&approval_id).await;
-                        bail!("cancelled while waiting for approval");
-                    }
+        let mut withdrawn = self.withdrawn.clone();
+        let given_up = async {
+            match &mut withdrawn {
+                Some(withdrawn) => process::cancelled(withdrawn).await,
+                None => std::future::pending().await,
+            }
+        };
+        // 这一轮已经不在了也一样
+        let stopped = async {
+            let _ = cancel_rx.wait_for(|cancelled| *cancelled).await;
+        };
+        let answered = |answer: std::result::Result<Resolution, _>| {
+            answer.map_err(|_| anyhow::anyhow!("approval channel dropped"))
+        };
+        tokio::select! {
+            biased;
+            answer = &mut rx => answered(answer),
+            _ = stopped => {
+                self.approvals.remove(&approval_id).await;
+                bail!("cancelled while waiting for approval");
+            }
+            _ = given_up => {
+                // 用户正好同时答复了的，以答复为准
+                if !self.approvals.remove(&approval_id).await {
+                    return answered(rx.await);
                 }
-                res = &mut rx => {
-                    return res.map_err(|_| anyhow::anyhow!("approval channel dropped"));
-                }
+                let message = format!("不再需要确认：{}", request.tool_name);
+                self.replace_item(&item_id, TimelineItemPayload::SystemNotice { level: "info".into(), message }).await?;
+                self.approvals.resume_if_answered(&self.db, &self.bus, &self.session_id, &self.turn_id).await;
+                bail!("the agent no longer needs an answer");
             }
         }
+    }
+
+    async fn replace_item(&self, item_id: &ItemId, payload: TimelineItemPayload) -> Result<()> {
+        let updated = {
+            let mut items = self.items.lock().await;
+            let Some(item) = items.get_mut(item_id) else {
+                return Ok(());
+            };
+            item.payload = payload.clone();
+            item.clone()
+        };
+        self.db.update_timeline_payload(item_id.clone(), payload).await?;
+        let _ = self.bus.emit(ServerEvent::TimelineItemUpdated { item: updated }).await;
+        Ok(())
+    }
+
+    /// 只用来问一件事：`withdrawn` 变成 true 时就不用等答复了
+    pub fn for_request(&self, withdrawn: watch::Receiver<bool>) -> Self {
+        Self { withdrawn: Some(withdrawn), ..self.clone() }
     }
 }
 
@@ -792,12 +820,14 @@ pub mod testing {
                 reasoning_effort: String::new(),
                 access_mode: String::new(),
                 worktree_path: None,
+                worktree_subdir: None,
                 provider_session_id: Some(resumes.into()),
                 status: SessionStatus::Running,
                 created_at_ms: 0,
                 updated_at_ms: 0,
                 context_usage: None,
                 background: Vec::new(),
+                queue_held: false,
             };
             db.insert_session(session).await.unwrap();
             let turn = TurnRecord {
@@ -809,6 +839,7 @@ pub mod testing {
                 provider_session_id: None,
                 status: TurnStatus::Running,
                 created_at_ms: 0,
+                started_at_ms: None,
                 finished_at_ms: None,
                 changes: None,
             };
@@ -840,6 +871,12 @@ pub mod testing {
         /// 记着还有哪些留在后台
         pub async fn background(&self) -> Vec<String> {
             self.session().await.background.into_iter().map(|task| task.description).collect()
+        }
+
+        /// 这一轮留下的全部内容
+        pub async fn items(&self) -> Vec<TimelineItemPayload> {
+            let (_, items) = self.db.get_session_timeline(self.session_id.clone()).await.unwrap();
+            items.into_iter().map(|item| item.payload).collect()
         }
 
         /// 任务现在用的是哪个会话，以及这一轮留下的正文和提示

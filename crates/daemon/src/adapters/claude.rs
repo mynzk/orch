@@ -1,6 +1,6 @@
 mod live;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -368,6 +368,8 @@ const SESSION_GONE_NOTICE: &str =
 #[derive(Default)]
 struct TurnState {
     active_blocks: HashMap<u64, ActiveBlock>,
+    /// 已经一段一段收到过的消息
+    streamed: HashSet<String>,
     tool_calls_by_id: HashMap<String, ItemId>,
     last_call: ModelCall,
     retries: RetryNotice,
@@ -682,6 +684,8 @@ async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnSt
             }
             if let Some(text) = local_command_output(v) {
                 emitter.start_assistant_text(text, false).await?;
+            } else if let Some(message) = unstreamed_reply(v, state) {
+                show_whole_reply(message, emitter, state).await?;
             }
         }
         "stream_event" => {
@@ -692,6 +696,9 @@ async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnSt
             state.retries.settle(emitter).await;
             // 子任务有自己的上下文，不算在内
             if !from_subagent {
+                if let Some(id) = ev.pointer("/message/id").and_then(Value::as_str) {
+                    state.streamed.insert(id.to_string());
+                }
                 if let Some(tokens) = state.last_call.observe(ev) {
                     emitter.report_context(Some(tokens), None).await;
                 }
@@ -845,6 +852,48 @@ async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnSt
     Ok(())
 }
 
+/// 流式请求失败时 CLI 会改用普通请求再问一次，那样的回答没有流式事件，只有这一条完整的消息
+fn unstreamed_reply<'a>(v: &'a Value, state: &TurnState) -> Option<&'a Value> {
+    let message = v.get("message")?;
+    let id = message.get("id")?.as_str()?;
+    let failed = v.get("error").is_some_and(|e| !e.is_null());
+    let skip = live::from_subagent(v) || failed || message["model"] == "<synthetic>" || state.streamed.contains(id);
+    (!skip).then_some(message)
+}
+
+async fn show_whole_reply(message: &Value, emitter: &TurnEmitter, state: &mut TurnState) -> Result<()> {
+    // 之前流式输出到一半的不会再有下文了
+    for (_, block) in state.active_blocks.drain() {
+        if let ActiveBlock::ToolUse { item_id, .. } = block {
+            let reason = "连接中断，没有执行".to_string();
+            emitter.update_tool_call(&item_id, None, ToolStatus::Failed, Some(reason)).await?;
+        }
+    }
+    emitter.finalize_open_text().await;
+
+    let start = serde_json::json!({ "type": "message_start", "message": message });
+    if let Some(tokens) = state.last_call.observe(&start) {
+        emitter.report_context(Some(tokens), None).await;
+    }
+    for block in message["content"].as_array().into_iter().flatten() {
+        let text = |key: &str| block[key].as_str().unwrap_or_default().to_string();
+        match block["type"].as_str() {
+            Some("text") if !text("text").trim().is_empty() => {
+                emitter.start_assistant_text(text("text"), false).await?;
+            }
+            Some("thinking") if !text("thinking").trim().is_empty() => {
+                emitter.start_thinking(text("thinking"), false).await?;
+            }
+            Some("tool_use") => {
+                let item_id = emitter.start_tool_call(text("id"), text("name"), block["input"].clone()).await?;
+                state.tool_calls_by_id.insert(text("id"), item_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn extract_tool_result_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -922,6 +971,48 @@ mod tests {
 
         // 认不出来的参数按普通审批处理
         assert!(parse_questions(&serde_json::json!({ "question": "?" })).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_that_was_not_streamed_is_still_shown() {
+        // 第一条正常流式输出；第二条说到一半连接断了，改用普通请求整个重来；第三条是子 Agent 的
+        let cli = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+stream() { say '{"type":"stream_event","event":'"$1"'}'; }
+say '{"type":"system","subtype":"init","session_id":"s1"}'
+stream '{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":1}}}'
+stream '{"type":"content_block_start","index":0,"content_block":{"type":"text"}}'
+stream '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"看一下"}}'
+say '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"看一下"}]}}'
+stream '{"type":"content_block_stop","index":0}'
+stream '{"type":"message_start","message":{"id":"m2","usage":{"input_tokens":1}}}'
+stream '{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"lost","name":"Read"}}'
+say '{"type":"assistant","message":{"id":"m3","usage":{"input_tokens":40,"output_tokens":2},"content":[{"type":"thinking","thinking":"想想"},{"type":"text","text":"整段回答"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}'
+say '{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"还有一句"}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}'
+say '{"type":"assistant","parent_tool_use_id":"t9","message":{"id":"m4","content":[{"type":"text","text":"子任务里的话"}]}}'
+say '{"type":"assistant","error":"rate_limit","message":{"id":"m5","model":"<synthetic>","content":[{"type":"text","text":"出错了"}]}}'
+say '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
+"#;
+        let turn = crate::adapters::testing::Turn::start(cli, "s1").await;
+        let (_cancel, cancel_rx) = watch::channel(false);
+        run_turn_with(&turn.cli, turn.context("看看"), turn.emitter.clone(), cancel_rx).await.unwrap();
+        let tools: Vec<_> = turn
+            .items()
+            .await
+            .into_iter()
+            .filter_map(|item| match item {
+                agent_protocol::TimelineItemPayload::ToolCall { tool_name, status, output, .. } => Some((tool_name, status, output)),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("Read".to_string(), ToolStatus::Failed, Some("连接中断，没有执行".to_string())),
+            ("Bash".to_string(), ToolStatus::Succeeded, Some("a.txt".to_string())),
+        ];
+        assert_eq!(tools, expected);
+        assert_eq!(turn.finish().await.1, ["看一下", "整段回答", "还有一句"]);
     }
 
     #[cfg(unix)]

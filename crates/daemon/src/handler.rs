@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_protocol::{
     AgentMemory, DiffScope, ItemId, Project, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT, ProjectId, RpcError, RpcMethod, RpcResponseData, RpcResult, ServerEvent,
@@ -94,6 +95,83 @@ async fn remove_worktrees(project: &Project, sessions: &[Session]) {
     }
 }
 
+/// 任务移除后还留在别处的东西：仓库里的快照、粘贴的图片、事件记录里的对话
+struct Traces {
+    repo: PathBuf,
+    sessions: Vec<SessionId>,
+    turns: Vec<Turn>,
+}
+
+impl Traces {
+    /// 任务删掉之后就查不到了，要在那之前记下
+    async fn of(state: &AppState, project: &Project, sessions: &[Session]) -> Self {
+        let sessions: Vec<SessionId> = sessions.iter().map(|session| session.id.clone()).collect();
+        let turns = state.db.turns_of(sessions.clone()).await.unwrap_or_default();
+        Self { repo: PathBuf::from(&project.root_path), sessions, turns }
+    }
+
+    /// 清不掉也不影响使用，记一笔就行
+    async fn wipe(self, state: Arc<AppState>) {
+        forget_snapshots(&self.repo, &self.turns).await;
+        let images = self.turns.iter().flat_map(|turn| &turn.attachments).map(PathBuf::from).collect();
+        remove_unused_images(&state, images).await;
+        if let Err(e) = state.db.forget_events(self.sessions).await {
+            tracing::warn!("could not remove the events of removed tasks: {e:#}");
+        }
+    }
+}
+
+async fn forget_snapshots(repo: &Path, turns: &[Turn]) {
+    let checkpointed = turns.iter().filter(|turn| turn.checkpoint_ref.is_some());
+    if let Err(e) = git::forget_turns(repo, checkpointed.map(|turn| turn.id.as_str())).await {
+        tracing::warn!("could not remove the snapshots of removed turns in {}: {e:#}", repo.display());
+    }
+}
+
+/// 删掉没有消息用到的图片。只动粘贴时存进数据目录的，用户自己的文件不碰
+async fn remove_unused_images(state: &AppState, images: Vec<PathBuf>) {
+    let Ok(dir) = state.data_dir.join("attachments").canonicalize() else {
+        return;
+    };
+    let ours = |image: &PathBuf| image.parent().and_then(|dir| dir.canonicalize().ok()).is_some_and(|parent| parent == dir);
+    let images = images.into_iter().filter(ours).collect();
+    match state.db.unused_attachments(images).await {
+        Ok(unused) => {
+            for image in unused {
+                let _ = std::fs::remove_file(image);
+            }
+        }
+        Err(e) => tracing::warn!("could not look for unused images: {e:#}"),
+    }
+}
+
+/// 草稿里的图片还没有消息用到，要过这么久才当它没人要了
+const UNUSED_IMAGE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// 一直开着的后台服务定期收拾：用不上的旧事件，以及没有消息用到的图片
+pub async fn keep_tidy(state: Arc<AppState>) {
+    let mut first = true;
+    loop {
+        match state.db.trim_events().await {
+            Ok(0) => {}
+            Ok(events) => tracing::info!("removed {events} old events"),
+            Err(e) => tracing::warn!("could not remove old events: {e:#}"),
+        }
+        if std::mem::take(&mut first) {
+            if let Err(e) = state.db.shrink().await {
+                tracing::warn!("could not shrink the database: {e:#}");
+            }
+        }
+        let old = |image: &PathBuf| {
+            let age = image.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok());
+            age.is_some_and(|age| age > UNUSED_IMAGE_AGE)
+        };
+        let images = std::fs::read_dir(state.data_dir.join("attachments")).into_iter().flatten().flatten();
+        remove_unused_images(&state, images.map(|entry| entry.path()).filter(old).collect()).await;
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 /// 在哪个目录里列指令：任务实际工作的目录，没有任务时是项目目录。
 /// 目录已经不在了就用临时目录，这样至少能列出与项目无关的那些
 async fn commands_workdir(
@@ -106,17 +184,15 @@ async fn commands_workdir(
         Some(id) => state.db.get_session(id).await.map_err(internal)?,
         None => None,
     };
-    let worktree = session.as_ref().and_then(|s| s.worktree_path.clone());
-    let dir = match (worktree, session.map(|s| s.project_id).or(project_id)) {
-        (Some(worktree), _) => Some(worktree),
-        (None, Some(id)) => {
-            let project = state.db.get_project(id).await.map_err(internal)?;
-            project.map(|p| p.root_path)
-        }
-        (None, None) => None,
+    let project = match session.as_ref().map(|s| s.project_id.clone()).or(project_id) {
+        Some(id) => state.db.get_project(id).await.map_err(internal)?,
+        None => None,
     };
+    let dir = project.map(|project| match &session {
+        Some(session) => session.workdir(&project.root_path),
+        None => PathBuf::from(project.root_path),
+    });
     Ok(dir
-        .map(PathBuf::from)
         .filter(|dir| dir.is_dir())
         .unwrap_or_else(std::env::temp_dir))
 }
@@ -196,12 +272,14 @@ async fn dispatch_inner(
             // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
             let backup_refs = backup_worktrees(&sessions).await?;
             remove_worktrees(&project, &sessions).await;
+            let traces = Traces::of(&state, &project, &sessions).await;
 
             state
                 .db
                 .delete_project(project_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
+            tokio::spawn(traces.wipe(state.clone()));
             Ok(RpcResponseData::Removed { backup_refs })
         }
 
@@ -233,17 +311,17 @@ async fn dispatch_inner(
             };
 
             let session_id = SessionId::new();
-            let worktree_path = if use_worktree {
-                let wt = git::create_worktree(
+            let (worktree_path, worktree_subdir) = if use_worktree {
+                let (wt, subdir) = git::create_worktree(
                     Path::new(&project.root_path),
                     &state.data_dir,
                     session_id.as_str(),
                 )
                 .await
                 .map_err(|e| RpcError::internal(format!("无法创建独立 Worktree：{e:#}")))?;
-                Some(wt.to_string_lossy().to_string())
+                (Some(wt.to_string_lossy().to_string()), subdir)
             } else {
-                None
+                (None, None)
             };
 
             let now = now_ms();
@@ -258,10 +336,12 @@ async fn dispatch_inner(
                 reasoning_effort: reasoning_effort.unwrap_or_default(),
                 access_mode,
                 worktree_path,
+                worktree_subdir,
                 provider_session_id: None,
                 status: SessionStatus::Idle,
                 context_usage: None,
                 background: Vec::new(),
+                queue_held: false,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
@@ -339,8 +419,10 @@ async fn dispatch_inner(
 
             let sessions = std::slice::from_ref(&session);
             let backup_refs = backup_worktrees(sessions).await?;
+            let mut traces = None;
             if let Ok(Some(project)) = state.db.get_project(session.project_id.clone()).await {
                 remove_worktrees(&project, sessions).await;
+                traces = Some(Traces::of(&state, &project, sessions).await);
             }
 
             state
@@ -348,6 +430,9 @@ async fn dispatch_inner(
                 .delete_session(session_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
+            if let Some(traces) = traces {
+                tokio::spawn(traces.wipe(state.clone()));
+            }
             Ok(RpcResponseData::Removed { backup_refs })
         }
 
@@ -385,19 +470,14 @@ async fn dispatch_inner(
             };
             let Some(project) = state
                 .db
-                .get_project(session.project_id)
+                .get_project(session.project_id.clone())
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?
             else {
                 return Err(RpcError::not_found("project not found"));
             };
 
-            let workdir = session
-                .worktree_path
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&project.root_path));
-
+            let workdir = session.checkout(&project.root_path);
             let diff = match scope {
                 DiffScope::Uncommitted => git::get_working_diff(&workdir).await,
                 // 找不到主分支（比如还没有任何提交）时，分支改动就是未提交的改动
@@ -459,9 +539,17 @@ async fn dispatch_inner(
                 return Err(RpcError::not_found("session not found"));
             };
 
-            if mode == SubmitMode::SteerInterrupt {
-                state.runner.cancel_active_turn(&session_id, None).await;
-            }
+            // 打断纠偏说的是眼下这件事，不能等排队的都做完才轮到它。
+            // 没有在执行的，或者已经停住了，就和普通消息一样排在后面
+            let interrupts = mode == SubmitMode::SteerInterrupt
+                && !session.queue_held
+                && state.runner.is_session_busy(&session_id).await;
+            // 之前点过停止的话，发新消息就是接着做：停住的排在它前面，按顺序执行
+            state
+                .runner
+                .release_queue(&session_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
 
             let now = now_ms();
             let turn = Turn {
@@ -473,14 +561,17 @@ async fn dispatch_inner(
                 provider_session_id: session.provider_session_id.clone(),
                 status: TurnStatus::Queued,
                 created_at_ms: now,
+                started_at_ms: None,
                 finished_at_ms: None,
                 changes: None,
             };
-            let saved_turn = state
-                .db
-                .insert_turn(turn)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let inserted = if interrupts {
+                state.db.insert_interruption(turn).await
+            } else {
+                state.db.insert_turn(turn).await.map(|turn| (turn, Vec::new(), Vec::new()))
+            };
+            let (saved_turn, moved_turns, moved_items) =
+                inserted.map_err(|e| RpcError::internal(e.to_string()))?;
 
             let user_item = TimelineItem {
                 id: ItemId::new(),
@@ -490,7 +581,7 @@ async fn dispatch_inner(
                     text: prompt,
                     attachments,
                 },
-                created_at_ms: now,
+                created_at_ms: saved_turn.created_at_ms,
             };
             let _ = state.db.insert_timeline_item(user_item.clone()).await;
             let _ = state
@@ -503,6 +594,16 @@ async fn dispatch_inner(
                     turn: saved_turn.clone(),
                 })
                 .await;
+            for turn in moved_turns {
+                let _ = state.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+            }
+            for item in moved_items {
+                let _ = state.bus.emit(ServerEvent::TimelineItemUpdated { item }).await;
+            }
+            // 排好了才打断，不然空出来的那一下可能轮到别的
+            if interrupts {
+                state.runner.make_way_for(&session_id, &saved_turn.id).await;
+            }
 
             // 任务的第一个问题就是它的标题：标题此前为空时，把带新标题的会话推给客户端
             if session.title.is_empty() {
@@ -525,11 +626,7 @@ async fn dispatch_inner(
             session_id,
             turn_id,
         } => {
-            let cancelled = state
-                .runner
-                .cancel_active_turn(&session_id, Some(&turn_id))
-                .await;
-            if !cancelled {
+            if !state.runner.stop_turn(&session_id, &turn_id).await {
                 let dequeued = state
                     .db
                     .leave_queue(turn_id.clone(), TurnStatus::Cancelled, Some(now_ms()))
@@ -541,7 +638,7 @@ async fn dispatch_inner(
                     }
                     // 就在这一会儿轮到它执行了，或者它已经不在跑了
                     None => {
-                        if !state.runner.cancel_active_turn(&session_id, Some(&turn_id)).await {
+                        if !state.runner.stop_turn(&session_id, &turn_id).await {
                             state
                                 .runner
                                 .close_stale_turn(session_id, turn_id)
@@ -551,6 +648,16 @@ async fn dispatch_inner(
                     }
                 }
             }
+            Ok(RpcResponseData::Empty)
+        }
+
+        RpcMethod::ResumeQueue { session_id } => {
+            state
+                .runner
+                .release_queue(&session_id)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            state.runner.ensure_scheduled(session_id).await;
             Ok(RpcResponseData::Empty)
         }
 
@@ -654,11 +761,7 @@ async fn dispatch_inner(
 
             let mut backup_ref = None;
             if let Some(cp_ref) = checkpoint {
-                let workdir = session
-                    .worktree_path
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&project.root_path));
+                let workdir = session.checkout(&project.root_path);
                 backup_ref = Some(
                     git::restore_checkpoint(&workdir, cp_ref)
                         .await
@@ -674,6 +777,12 @@ async fn dispatch_inner(
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
 
+            let mut gone = state
+                .db
+                .turns_of(vec![session_id.clone()])
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            gone.retain(|turn| turn.created_at_ms >= target_turn.created_at_ms);
             if let Some(updated_sess) = state
                 .db
                 .rewind_session_to_turn(session_id.clone(), target_turn, provider_session_id)
@@ -687,6 +796,7 @@ async fn dispatch_inner(
                     })
                     .await;
             }
+            forget_snapshots(Path::new(&project.root_path), &gone).await;
 
             let (turns, items) = state
                 .db
@@ -798,6 +908,47 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         let dir = commands_workdir(&state, project, None).await.unwrap();
         assert_eq!(dir, std::env::temp_dir());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_task_works_in_the_same_subfolder_as_its_project() {
+        let (base, state, repo, _) = setup().await;
+        std::fs::create_dir_all(repo.join("app/inner")).unwrap();
+        std::fs::write(repo.join("app/inner/b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "app"]);
+        std::fs::create_dir_all(repo.join("fresh")).unwrap();
+        let open = async |folder: &str| {
+            let root_path = repo.join(folder).to_string_lossy().into_owned();
+            let create = RpcMethod::CreateProject { name: folder.into(), root_path };
+            let RpcResponseData::Project { project } = dispatch_inner(state.clone(), create).await.unwrap() else { panic!() };
+            project
+        };
+
+        let app = open("app/inner").await;
+        let (id, checkout) = worktree_task(&state, &app.id).await;
+        let task = state.db.get_session(id.clone()).await.unwrap().unwrap();
+        assert_eq!(task.workdir(&app.root_path), checkout.join("app/inner"));
+        assert_eq!(commands_workdir(&state, None, Some(id.clone())).await.unwrap(), checkout.join("app/inner"));
+
+        // 改动和移除管的还是整个 Worktree
+        std::fs::write(checkout.join("app/inner/new.txt"), "new\n").unwrap();
+        std::fs::write(checkout.join("a.txt"), "two\n").unwrap();
+        let diff = RpcMethod::GetSessionDiff { session_id: id.clone(), scope: DiffScope::Uncommitted };
+        let RpcResponseData::SessionDiff { files, .. } = dispatch_inner(state.clone(), diff).await.unwrap() else { panic!() };
+        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "app/inner/new.txt"]);
+        let removed = dispatch_inner(state.clone(), RpcMethod::DeleteSession { session_id: id }).await.unwrap();
+        let RpcResponseData::Removed { backup_refs } = removed else { panic!() };
+        assert!(!checkout.exists());
+        assert_eq!(git(&repo, &["show", &format!("{}:app/inner/new.txt", backup_refs[0])]), "new");
+
+        // 还没提交过的文件夹，Worktree 里没有，从最上层开始
+        let fresh = open("fresh").await;
+        let (id, checkout) = worktree_task(&state, &fresh.id).await;
+        let task = state.db.get_session(id).await.unwrap().unwrap();
+        assert_eq!(task.workdir(&fresh.root_path), checkout);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[tokio::test]

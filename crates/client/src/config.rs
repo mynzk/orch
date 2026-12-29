@@ -25,7 +25,8 @@ pub struct ClientConfig {
 
 impl Default for ClientConfig {
     fn default() -> Self {
-        let port = std::env::var("AGENT_DAEMON_PORT").unwrap_or_else(|_| "17890".into());
+        // 和 daemon 一样，写错了就用默认的，免得两边各用各的端口
+        let port: u16 = std::env::var("AGENT_DAEMON_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17890);
         let data_dir = resolve_default_data_dir();
         Self {
             ws_url: format!("ws://127.0.0.1:{port}"),

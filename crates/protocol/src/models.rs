@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -143,6 +145,9 @@ pub struct Session {
     /// 所属 Provider 的访问模式 id，取值见 `ProviderInfo::access_modes`
     pub access_mode: String,
     pub worktree_path: Option<String>,
+    /// 项目是仓库里的一个子文件夹时，Agent 在 Worktree 里也从这个子文件夹开始。旧任务没有，从最上层开始
+    #[serde(default)]
+    pub worktree_subdir: Option<String>,
     pub provider_session_id: Option<String>,
     pub status: SessionStatus,
     pub created_at_ms: i64,
@@ -153,6 +158,25 @@ pub struct Session {
     /// Agent 留在后台、还没结束的。回复说完之后它们可能还在跑，这时任务是空闲的
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<BackgroundTask>,
+    /// 有排队的消息停住了：它们不会自己开始，要等用户继续，或者再发一条
+    #[serde(default)]
+    pub queue_held: bool,
+}
+
+impl Session {
+    /// Agent 在哪个目录里工作。没有用独立 Worktree 时就是项目的文件夹
+    pub fn workdir(&self, project_root: &str) -> PathBuf {
+        match (&self.worktree_path, &self.worktree_subdir) {
+            (Some(worktree), Some(subdir)) => Path::new(worktree).join(subdir),
+            (Some(worktree), None) => worktree.into(),
+            (None, _) => project_root.into(),
+        }
+    }
+
+    /// 检查点、改动和回退管的是哪个目录：独立 Worktree 是整个都归这个任务的
+    pub fn checkout(&self, project_root: &str) -> PathBuf {
+        PathBuf::from(self.worktree_path.as_deref().unwrap_or(project_root))
+    }
 }
 
 /// Agent 启动后没有等它结束的一件事
@@ -215,6 +239,9 @@ pub struct Turn {
     pub provider_session_id: Option<String>,
     pub status: TurnStatus,
     pub created_at_ms: i64,
+    /// 轮到它执行的时间，在那之前可能排了很久。没轮到过、或者 daemon 是旧版本时为 None
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
     /// 这一轮改动了哪些文件，结束时统计。不是 Git 仓库、或这一轮没改文件时为 None
     #[serde(default)]

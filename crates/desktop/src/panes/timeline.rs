@@ -3,6 +3,7 @@ mod ask;
 mod command_menu;
 mod context_meter;
 mod drafts;
+mod offscreen;
 mod plan;
 mod question_rail;
 mod transcript;
@@ -38,6 +39,7 @@ use self::activity::EditDiff;
 use self::ask::AnswerForm;
 use self::command_menu::CommandMenu;
 use self::drafts::{Draft, Saving};
+use self::offscreen::{Drawn, Parsed};
 use self::plan::PlanForm;
 use self::transcript::{format_duration, now_ms, Segment};
 use crate::bridge::CoalescedDelta;
@@ -352,6 +354,8 @@ pub enum TimelineEvent {
     },
     /// 停掉 Agent 留在后台的命令
     StopBackground(SessionId),
+    /// 接着执行停住的队列
+    ResumeQueue(SessionId),
     /// 把一条排队的消息拿掉。要修改的话，拿掉之后把 `edit` 放回输入框
     TakeFromQueue {
         session_id: SessionId,
@@ -387,6 +391,10 @@ pub struct TimelinePane {
     detail_scrolls: RefCell<HashMap<ItemId, ScrollHandle>>,
     /// 算过的文件修改。参数里没有具体内容的记为 None
     edit_diffs: RefCell<HashMap<ItemId, Option<Rc<EditDiff>>>>,
+    /// 画过的 Markdown，按所属的那一项内容
+    parsed: RefCell<HashMap<String, Parsed>>,
+    /// 上一次画了什么
+    drawn: Drawn,
     /// 有任务在进行时每秒重画一次，让「工作中」的计时走起来
     clock: Option<Task<()>>,
     /// 鼠标停在左侧第几个问题的横条上
@@ -410,6 +418,10 @@ pub struct TimelinePane {
     saves: usize,
     /// 按了发送，但图片还没存好：存好就发
     submit_when_saved: Option<SubmitMode>,
+    /// 正在创建、要等一会儿才能打开的任务：编号和第一条消息
+    creating: Vec<(usize, String)>,
+    /// 一共创建过几个，用作编号
+    creations: usize,
     /// 正在填的对 Agent 提问的回答
     answer_forms: HashMap<ApprovalId, AnswerForm>,
     /// 正在写的对方案的意见
@@ -489,9 +501,10 @@ impl TimelinePane {
         let sub_effort = cx.subscribe_in(
             &effort_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<SearchableGroup<Choice<String>>>>, _, cx| {
+            |this, _, ev: &SelectEvent<SearchableVec<SearchableGroup<Choice<String>>>>, window, cx| {
                 if let SelectEvent::Confirm(Some(effort)) = ev {
                     this.choose_effort(effort.clone(), cx);
+                    this.focus_composer(window, cx);
                 }
             },
         );
@@ -499,9 +512,10 @@ impl TimelinePane {
         let sub_access = cx.subscribe_in(
             &access_select,
             window,
-            |this, _, ev: &SelectEvent<Vec<Choice<String>>>, _, cx| {
+            |this, _, ev: &SelectEvent<Vec<Choice<String>>>, window, cx| {
                 if let SelectEvent::Confirm(Some(mode)) = ev {
                     this.choose_access(mode.clone(), cx);
+                    this.focus_composer(window, cx);
                 }
             },
         );
@@ -522,6 +536,8 @@ impl TimelinePane {
             open_changes: HashSet::new(),
             detail_scrolls: RefCell::default(),
             edit_diffs: RefCell::default(),
+            parsed: RefCell::default(),
+            drawn: Drawn::default(),
             clock: None,
             hovered_question: None,
             context_open: false,
@@ -535,6 +551,8 @@ impl TimelinePane {
             saving: Vec::new(),
             saves: 0,
             submit_when_saved: None,
+            creating: Vec::new(),
+            creations: 0,
             answer_forms: HashMap::new(),
             plan_forms: HashMap::new(),
             stopping_background: None,
@@ -684,6 +702,12 @@ impl TimelinePane {
         }
     }
 
+    /// 设置没有改成：菜单里先显示了新选的，换回任务实际用的
+    pub fn restore_config(&mut self, cx: &mut Context<Self>) {
+        self.needs_select_sync = true;
+        cx.notify();
+    }
+
     pub fn set_projects(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
         let still_exists = self
             .draft_project
@@ -730,10 +754,12 @@ impl TimelinePane {
             self.kept_open.clear();
             self.open_changes.clear();
             self.detail_scrolls.get_mut().clear();
+            self.parsed.get_mut().clear();
             self.switch_draft(session.as_ref().map(|s| &s.id), cx);
         }
         self.load_error = None;
         self.edit_diffs.get_mut().clear();
+        self.drawn = Drawn::default();
         self.hold_until = None;
         self.session = session;
         self.turns = turns;
@@ -757,6 +783,7 @@ impl TimelinePane {
         self.turns.retain(|turn| &turn.id != turn_id);
         self.items.retain(|item| &item.turn_id != turn_id);
         self.rebuild_index();
+        self.drawn = Drawn::default();
         cx.notify();
     }
 
@@ -781,6 +808,7 @@ impl TimelinePane {
             if t.session_id != active_id {
                 continue;
             }
+            self.drawn.turn_changed(&t.id);
             if let Some(existing) = self.turns.iter_mut().find(|cur| cur.id == t.id) {
                 *existing = t;
             } else {
@@ -789,6 +817,7 @@ impl TimelinePane {
             changed = true;
         }
         if changed {
+            self.sort_turns();
             if let Some(before) = auto_open {
                 self.keep_open(before);
             }
@@ -830,6 +859,7 @@ impl TimelinePane {
             }
             if let Some(&idx) = self.item_index.get(&item.id) {
                 self.edit_diffs.get_mut().remove(&item.id);
+                self.drawn.item_changed(item.id.as_str());
                 self.items[idx] = item;
                 dirty = true;
             }
@@ -843,6 +873,7 @@ impl TimelinePane {
                 continue;
             };
             let item = &mut self.items[idx];
+            self.drawn.item_changed(item.id.as_str());
             let started_at_ms = item.created_at_ms;
             match (&mut item.payload, d.field) {
                 (
@@ -979,6 +1010,18 @@ impl TimelinePane {
         });
     }
 
+    /// 有的轮次插到了前面（打断纠偏），排队的往后挪了：和重新加载时一样，按提交时间排
+    fn sort_turns(&mut self) {
+        if self.turns.is_sorted_by_key(|turn| turn.created_at_ms) {
+            return;
+        }
+        self.turns.sort_by_key(|turn| turn.created_at_ms);
+        let place: HashMap<&TurnId, usize> = self.turns.iter().enumerate().map(|(ix, turn)| (&turn.id, ix)).collect();
+        self.items.sort_by_key(|item| place.get(&item.turn_id).copied().unwrap_or(usize::MAX));
+        self.rebuild_index();
+        self.drawn = Drawn::default();
+    }
+
     fn rebuild_index(&mut self) {
         self.item_index.clear();
         for (idx, it) in self.items.iter().enumerate() {
@@ -1070,6 +1113,64 @@ impl TimelinePane {
         self.unsent_here()
             .map(|(_, unsent)| (unsent.message.prompt.clone(), unsent.reason.to_string()))
             .collect()
+    }
+
+    /// 输入框里有没有还没发出去的内容
+    pub fn is_writing(&self, cx: &App) -> bool {
+        !self.composer.read(cx).value().trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    /// 开始创建任务了，返回它的编号。独立 Worktree 要先把整个仓库检出一份，大的仓库要好几秒，
+    /// 不说一声的话，看上去就像消息丢了
+    pub fn start_creating(&mut self, prompt: String, cx: &mut Context<Self>) -> usize {
+        self.creations += 1;
+        self.creating.push((self.creations, prompt));
+        cx.notify();
+        self.creations
+    }
+
+    /// 不管建没建成
+    pub fn finish_creating(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.creating.retain(|(creating, _)| *creating != id);
+        cx.notify();
+    }
+
+    fn render_creating(&self, cx: &App) -> Vec<impl IntoElement + use<>> {
+        let here = if self.session.is_none() { self.creating.as_slice() } else { &[] };
+        here.iter()
+            .map(|(id, prompt)| {
+                let text = format!("正在创建任务：{}", prompt.split_whitespace().collect::<Vec<_>>().join(" "));
+                h_flex()
+                    .id(("creating", *id))
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child(div().flex_1().min_w_0().truncate().child(text))
+            })
+            .collect()
+    }
+
+    /// 像在菜单里点了一下那样选访问模式
+    #[cfg(test)]
+    pub fn pick_access(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.access_select.update(cx, |select, cx| {
+            let choice = Choice { value: mode.to_string(), title: mode.to_string().into(), subtitle: "".into(), badge: None };
+            select.set_items(vec![choice], window, cx);
+            select.set_selected_value(&mode.to_string(), window, cx);
+        });
+        self.choose_access(mode.into(), cx);
+    }
+
+    /// 菜单里显示的访问模式
+    #[cfg(test)]
+    pub fn picked_access(&self, cx: &App) -> Option<String> {
+        self.access_select.read(cx).selected_value().cloned()
     }
 
     /// 输入框里的文字
@@ -1265,9 +1366,10 @@ impl TimelinePane {
                     )
                     .child(Icon::new(IconName::Folder).xsmall())
                     .child(proj.name.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.draft_project = Some(pid_sel.clone());
                         this.composer_error = None;
+                        this.focus_composer(window, cx);
                         cx.notify();
                     }))
                     // 删除入口只挂在已选中的项目上，避免误触
@@ -1297,14 +1399,16 @@ impl TimelinePane {
                 .child(div().flex_1())
                 .child(
                     Self::chip("toggle-worktree", self.draft_worktree, cx)
+                        .test_support()
                         .child(Icon::new(Lucide::GitBranch).xsmall())
                         .child(if self.draft_worktree {
                             "独立 Worktree ✓"
                         } else {
                             "独立 Worktree"
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.draft_worktree = !this.draft_worktree;
+                            this.focus_composer(window, cx);
                             cx.notify();
                         })),
                 );
@@ -1492,7 +1596,9 @@ impl TimelinePane {
         column()
             .pb_3()
             .gap_2()
+            .children(self.render_creating(cx))
             .children(self.render_background(is_running, cx))
+            .children(self.render_held_queue(cx))
             .child(self.with_command_menu(card, window, cx))
             .child(self.render_footer(is_running, cx))
     }
@@ -1558,9 +1664,15 @@ impl Render for TimelinePane {
         }
 
         let blocks = self.blocks();
+        let selecting = gpui_kit::base::TextSelection::has_selection(window, cx);
+        let far = self.far_blocks(&blocks, selecting);
         let content: Vec<_> = blocks
             .iter()
-            .map(|block| column().flex_shrink_0().child(self.render_block(block, window, cx)))
+            .zip(far)
+            .map(|(block, height)| match height {
+                Some(height) => column().flex_shrink_0().h(height),
+                None => column().flex_shrink_0().child(self.render_block(block, window, cx)),
+            })
             .collect();
         let jump = (!at_bottom && !self.follow_bottom).then(|| self.render_jump_to_bottom(cx));
 
@@ -1586,6 +1698,7 @@ impl Render for TimelinePane {
                         }))
                         .children(content),
                 )
+                .child(self.check_drawn(cx))
                 // 同一个任务重新加载失败时，原来的内容还在，不用挡住它
                 .children(self.load_error.clone().filter(|_| self.items.is_empty()).map(|reason| {
                     v_flex()
@@ -1639,12 +1752,14 @@ mod tests {
             reasoning_effort: String::new(),
             access_mode: "manual".into(),
             worktree_path: None,
+            worktree_subdir: None,
             provider_session_id: None,
             status: SessionStatus::Idle,
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
             background: Vec::new(),
+            queue_held: false,
         }
     }
 
@@ -2084,6 +2199,7 @@ mod tests {
             provider_session_id: None,
             status,
             created_at_ms: 0,
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         }

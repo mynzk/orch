@@ -7,14 +7,18 @@ mod task_alerts;
 mod workspace;
 
 use std::cell::RefCell;
+use std::io::IsTerminal as _;
+use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use agent_client::{ClientConfig, DaemonClient};
+use agent_client::{open_log, ClientConfig, DaemonClient, DESKTOP_LOG};
 use agent_protocol::SessionId;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::panes::sidebar::CancelRename;
 use crate::settings::{CloseSettings, DesktopSettings};
@@ -60,13 +64,23 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+/// 日志写进数据目录：从访达打开时没有终端，只有那里查得到。从终端启动时终端里也有一份
+fn init_logging(data_dir: &Path) {
+    let (file, error) = match open_log(data_dir, DESKTOP_LOG) {
+        Ok(file) => (Some(fmt::layer().with_ansi(false).with_writer(Mutex::new(file))), None),
+        Err(e) => (None, Some(e)),
+    };
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(file)
+        .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .init();
+    if let Some(e) = error {
+        tracing::warn!("could not open the log file in {}: {e}", data_dir.display());
+    }
+}
 
+fn main() -> anyhow::Result<()> {
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -77,6 +91,7 @@ fn main() -> anyhow::Result<()> {
         client_name: "gpui-desktop".into(),
         ..Default::default()
     };
+    init_logging(&config.data_dir);
     // daemon 与桌面端同机运行，粘贴的图片落在共享数据目录里，按路径传给 daemon
     let attachments_dir = config.data_dir.join("attachments");
     let desktop_settings = DesktopSettings::load(&config.data_dir);

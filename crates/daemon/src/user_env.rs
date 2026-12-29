@@ -3,6 +3,8 @@
 //! 从访达 / Dock 打开的应用拿不到它们：PATH 只有系统目录，找不到装在用户目录下的 claude、codex，
 //! 也没有在 shell 配置里设置的代理等变量。daemon 由应用拉起，也是这样，所以启动后向登录 shell 要一份，
 //! 之后启动的程序都带上它。有的 shell 配置要好几秒（比如加载 nvm），放在这里等，应用的窗口不用跟着等。
+//!
+//! daemon 会一直运行，这期间用户可能装了新的 CLI、改了代理，所以应用再打开时要重新问一次。
 use std::ffi::OsStr;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -11,7 +13,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex, MutexGuard};
 use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
@@ -21,22 +23,99 @@ type Vars = Arc<Vec<(String, String)>>;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// 之后再等这么久。还没有答复就当它卡死了
 const LIMIT: Duration = Duration::from_secs(300);
+/// 刚问过没多久的不用再问
+const FRESH: Duration = Duration::from_secs(10);
 const MARK: &str = "__AGENT_ORCH_ENV__";
+
+/// 向登录 shell 要来的环境
+struct ShellEnv {
+    shell: String,
+    known: watch::Sender<Option<Vars>>,
+    /// 上次问完是什么时候。问的时候一直锁着，不会同时问好几次
+    asked: Mutex<Instant>,
+}
+
+/// 从终端启动时环境本来就是完整的，不去动它，返回 None
+fn shell_env() -> Option<&'static ShellEnv> {
+    static ENV: OnceLock<Option<ShellEnv>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let in_bundle =
+            std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+        in_bundle.then(|| {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let known = look_up(shell.clone(), PATIENCE, LIMIT, process_var);
+            ShellEnv { shell, known, asked: Mutex::new(Instant::now()) }
+        })
+    })
+    .as_ref()
+}
+
+fn process_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
 /// 要给启动的程序补上的变量。shell 答复之前会等着
 pub async fn vars() -> Vars {
-    static ANSWER: OnceLock<watch::Receiver<Option<Vars>>> = OnceLock::new();
-    // 从终端启动时环境本来就是完整的，不去动它
-    let in_bundle =
-        std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
-    if !in_bundle {
-        return Vars::default();
+    match shell_env() {
+        Some(env) => latest(env.known.subscribe()).await,
+        None => Vars::default(),
     }
-    let answer = ANSWER.get_or_init(|| {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        look_up(shell, PATIENCE, LIMIT, |name| std::env::var(name).ok())
-    });
-    latest(answer.clone()).await
+}
+
+/// 再问一次 shell，把变了的换上。返回有没有变
+pub async fn refresh() -> bool {
+    match shell_env() {
+        Some(env) => env.refresh(PATIENCE, FRESH, process_var).await,
+        None => false,
+    }
+}
+
+/// 同上，但不等它问完
+pub fn refresh_in_background() {
+    if let Some(env) = shell_env() {
+        // 在这里就占住，紧接着来等的才等得到。占不住就是已经在问了
+        if let Ok(asked) = env.asked.try_lock() {
+            tokio::spawn(env.ask_again(asked, PATIENCE, FRESH, process_var));
+        }
+    }
+}
+
+/// 正在重新问的话，等它问完
+pub async fn settled() {
+    if let Some(env) = shell_env() {
+        drop(env.asked.lock().await);
+    }
+}
+
+impl ShellEnv {
+    async fn refresh(&self, patience: Duration, fresh: Duration, current: impl Fn(&str) -> Option<String>) -> bool {
+        let before = latest(self.known.subscribe()).await;
+        self.ask_again(self.asked.lock().await, patience, fresh, current).await;
+        *latest(self.known.subscribe()).await != *before
+    }
+
+    async fn ask_again(
+        &self,
+        mut asked: MutexGuard<'_, Instant>,
+        patience: Duration,
+        fresh: Duration,
+        current: impl Fn(&str) -> Option<String>,
+    ) {
+        // 第一次还没问完，等它就好
+        latest(self.known.subscribe()).await;
+        if asked.elapsed() < fresh {
+            return;
+        }
+        let printed = timeout(patience, ask(&self.shell)).await.context("it is taking too long").flatten();
+        *asked = Instant::now();
+        match printed {
+            Ok(printed) => {
+                self.known.send_replace(Some(Arc::new(vars_to_add(&printed, current))));
+            }
+            // 之前要到的还能用
+            Err(e) => warn!("could not refresh the environment from {}: {e:#}", self.shell),
+        }
+    }
 }
 
 /// 用户环境里的一个变量
@@ -71,8 +150,9 @@ fn look_up(
     patience: Duration,
     limit: Duration,
     current: impl Fn(&str) -> Option<String> + Send + 'static,
-) -> watch::Receiver<Option<Vars>> {
-    let (known, answer) = watch::channel(None);
+) -> watch::Sender<Option<Vars>> {
+    let (known, _) = watch::channel(None);
+    let answer = known.clone();
     tokio::spawn(async move {
         let started = Instant::now();
         let asking = ask(&shell);
@@ -224,7 +304,7 @@ mod tests {
         // 启动慢，还留下一个占着管道不放的后台进程
         let config = "echo hi; sleep 0.5; export FROM_CONFIG=1; sleep 30 & echo $! > \"$0.pid\"";
         let started = Instant::now();
-        let vars = latest(look_up(shell("slow", config), long, long, current)).await;
+        let vars = latest(look_up(shell("slow", config), long, long, current).subscribe()).await;
         assert!(vars.contains(&from_config));
         assert!(started.elapsed() < long, "waited for the background process");
         let left = std::fs::read_to_string(dir.join("slow.pid")).unwrap();
@@ -232,16 +312,61 @@ mod tests {
 
         // 太慢了：先用猜的，答复之后换成真的
         let slower = shell("slower", "sleep 1; export FROM_CONFIG=1");
-        let mut answer = look_up(slower, short, long, current);
+        let mut answer = look_up(slower, short, long, current).subscribe();
         assert_eq!(*latest(answer.clone()).await, guess);
         let real = |vars: &Option<Vars>| vars.as_ref().is_some_and(|vars| vars.contains(&from_config));
         assert!(answer.wait_for(real).await.is_ok());
 
         // 卡死的、什么也没说就退出的、根本不存在的：一直用猜的
         for shell in [shell("stuck", "exec sleep 30"), shell("broken", "exit 1"), "/no/such/shell".into()] {
-            let mut answer = look_up(shell, short, short, current);
+            let mut answer = look_up(shell, short, short, current).subscribe();
             while answer.changed().await.is_ok() {}
             assert_eq!(*latest(answer).await, guess);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_changed_in_the_shell_config_is_picked_up_later() {
+        let dir = std::env::temp_dir().join(format!("orch-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("shell");
+        let configure = |config: &str| {
+            std::fs::write(&shell, format!("#!/bin/sh\n{config}\neval \"$2\"\n")).unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let (long, short) = (Duration::from_secs(20), Duration::from_millis(100));
+        configure("export PROXY=old");
+        let path = shell.to_string_lossy().into_owned();
+        let known = look_up(path.clone(), long, long, current);
+        let env = ShellEnv { shell: path, known, asked: Mutex::new(Instant::now()) };
+        let proxy = async || {
+            let vars = latest(env.known.subscribe()).await;
+            vars.iter().find(|(name, _)| name == "PROXY").map(|(_, value)| value.clone())
+        };
+        assert_eq!(proxy().await.as_deref(), Some("old"));
+
+        configure("export PROXY=new");
+        // 刚问过，不用再问
+        assert!(!env.refresh(long, long, current).await);
+        assert_eq!(proxy().await.as_deref(), Some("old"));
+        assert!(env.refresh(long, Duration::ZERO, current).await);
+        assert_eq!(proxy().await.as_deref(), Some("new"));
+        // 在后台问的时候，要等的就等它问完
+        configure("sleep 0.3; export PROXY=newer");
+        let asking = env.ask_again(env.asked.try_lock().unwrap(), long, Duration::ZERO, current);
+        let waiting = async {
+            drop(env.asked.lock().await);
+            proxy().await
+        };
+        assert_eq!(tokio::join!(asking, waiting).1.as_deref(), Some("newer"));
+        configure("export PROXY=new");
+        assert!(env.refresh(long, Duration::ZERO, current).await);
+        // 这次没要到，之前的接着用
+        for config in ["exit 1", "exec sleep 30"] {
+            configure(config);
+            assert!(!env.refresh(short, Duration::ZERO, current).await);
+            assert_eq!(proxy().await.as_deref(), Some("new"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -22,8 +22,9 @@ async fn run_git_with_input(
 ) -> Result<String> {
     // 用户的过滤器、hooks（比如 git-lfs）也要能找到
     let mut cmd = crate::user_env::command("git").await;
-    // 中文等非 ASCII 的文件名原样输出，不转成 \346\226\207 这样的转义
-    cmd.arg("-C").arg(workdir).args(["-c", "core.quotepath=false"]).args(args);
+    // 中文等非 ASCII 的文件名原样输出，不转成 \346\226\207 这样的转义；
+    // 路径总是从仓库最上层算起，不因为用户的配置只报告当前子文件夹里的
+    cmd.arg("-C").arg(workdir).args(["-c", "core.quotepath=false", "-c", "diff.relative=false"]).args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -41,7 +42,29 @@ async fn run_git_with_input(
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("git {:?} failed: {}", args, stderr.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    // 只去掉结尾的换行：diff 最后几行可能就是空白，文件名也可能以空格开头
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.strip_suffix('\n').unwrap_or(&text).to_string())
+}
+
+/// 固定格式的 `git diff`，交给 [`parse_unified_diff`]。
+///
+/// 用户的 git 配置会改变它的样子：换掉 `a/` `b/` 前缀，用 difftastic 这样的外部工具来显示，
+/// 把子模块的改动写成一段说明。这里都明确指定，不跟着配置走。
+async fn unified_diff(workdir: &Path, revs: &[&str], extra_env: &[(&str, &str)]) -> Result<String> {
+    let mut args = vec![
+        "diff",
+        "--unified=3",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--find-renames",
+        "--submodule=short",
+    ];
+    args.extend_from_slice(revs);
+    args.push("--");
+    run_git(workdir, &args, extra_env).await
 }
 
 pub async fn is_git_repo(path: &Path) -> bool {
@@ -51,11 +74,12 @@ pub async fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 建一个独立 Worktree，返回它的位置。项目是仓库里的子文件夹时，另外返回对应 Worktree 里的哪个子文件夹
 pub async fn create_worktree(
     repo_root: &Path,
     data_dir: &Path,
     session_id: &str,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<String>)> {
     if !is_git_repo(repo_root).await {
         bail!("{} 不是 Git 仓库", repo_root.display());
     }
@@ -75,7 +99,17 @@ pub async fn create_worktree(
     )
     .await?;
 
-    Ok(wt_path)
+    let prefix = run_git(repo_root, &["rev-parse", "--show-prefix"], &[]).await?;
+    let subdir = prefix.trim_end_matches('/');
+    // 这个文件夹还没提交过的话，Worktree 里没有它
+    let subdir = Some(subdir).filter(|subdir| !subdir.is_empty() && wt_path.join(subdir).is_dir());
+    let subdir = subdir.map(str::to_string);
+    Ok((wt_path, subdir))
+}
+
+/// 仓库的最上层目录。Git 报告的路径都是从这里算起的，项目可能只是里面的一个子文件夹
+async fn top_level(workdir: &Path) -> Result<PathBuf> {
+    run_git(workdir, &["rev-parse", "--show-toplevel"], &[]).await.map(PathBuf::from)
 }
 
 /// 一个只属于本次操作的临时索引，用完即删。
@@ -147,7 +181,8 @@ async fn stage_everything(workdir: &Path, index: &TempIndex) -> Result<()> {
         let args = ["update-index", "-z", "--no-assume-unchanged", "--stdin"];
         run_git_with_input(workdir, &args, &index.env(), &flagged.join("\0")).await?;
     }
-    run_git(workdir, &["add", "-A"], &index.env()).await?;
+    // 用户可能让 Git 拒绝换行符有问题的文件。那是提交时的要求，存快照不能因此失败
+    run_git(workdir, &["-c", "core.safecrlf=false", "add", "-A"], &index.env()).await?;
     Ok(())
 }
 
@@ -196,6 +231,17 @@ fn turn_end_ref(turn_id: &str) -> String {
     format!("refs/agent-orch/turns/{turn_id}")
 }
 
+/// 这些轮次已经从对话里删掉了，它们的快照也不用再留着。空间由 Git 自己慢慢回收
+pub async fn forget_turns(repo: &Path, turn_ids: impl Iterator<Item = &str>) -> Result<()> {
+    let input: String = turn_ids
+        .map(|id| format!("delete refs/agent-orch/checkpoints/{id}\ndelete {}\n", turn_end_ref(id)))
+        .collect();
+    if !input.is_empty() {
+        run_git_with_input(repo, &["update-ref", "--stdin"], &[], &input).await?;
+    }
+    Ok(())
+}
+
 /// 一轮结束时调用：存下此刻的文件，返回这一轮改动了哪些；没改文件时为 `None`。
 ///
 /// 存成快照而不是只记行数，这样以后不管工作区又变成什么样，都还能看到这一轮具体改了什么。
@@ -234,9 +280,8 @@ pub async fn get_turn_diff(
     turn_id: &str,
 ) -> Result<(Vec<DiffFile>, String)> {
     let end = turn_end_ref(turn_id);
-    let args = ["diff", "--unified=3", "--no-color", checkpoint_ref, &end, "--"];
-    let raw_diff = run_git(workdir, &args, &[]).await?;
-    Ok(finish_diff(workdir, &raw_diff, "").await)
+    let raw_diff = unified_diff(workdir, &[checkpoint_ref, &end], &[]).await?;
+    Ok(finish_diff(parse_unified_diff(&raw_diff)))
 }
 
 /// 回退前、移除 Worktree 前的备份都挂在这个前缀下
@@ -630,6 +675,9 @@ pub async fn remove_worktree(repo_root: &Path, worktree: &Path) -> Result<()> {
 const MAX_FILE_LINES: usize = 2000;
 /// 一次返回的内容总行数上限，超出后的文件只列出、不带内容
 const MAX_TOTAL_LINES: usize = 30_000;
+/// 每个文件、以及一次总共最多带回多少内容
+const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// 未跟踪文件超过这个大小就不读内容了
 const MAX_UNTRACKED_BYTES: u64 = 4 * 1024 * 1024;
 /// 最多列出多少个未跟踪文件（防止没被忽略的依赖目录把界面撑爆）
@@ -645,21 +693,8 @@ pub async fn get_working_diff(workdir: &Path) -> Result<(Vec<DiffFile>, String)>
         .await
         .is_ok();
 
-    let raw_diff = if has_head {
-        run_git(workdir, &["diff", "HEAD", "--unified=3", "--no-color"], &[])
-            .await
-            .unwrap_or_default()
-    } else {
-        run_git(workdir, &["diff", "--unified=3", "--no-color"], &[])
-            .await
-            .unwrap_or_default()
-    };
-    // -uall：未跟踪的目录要展开成里面的每个文件；-z：路径原样输出，不加引号转义
-    let status = run_git(workdir, &["status", "--porcelain", "-z", "-uall"], &[])
-        .await
-        .unwrap_or_default();
-
-    Ok(finish_diff(workdir, &raw_diff, &status).await)
+    let revs: &[&str] = if has_head { &["HEAD"] } else { &[] };
+    diff_worktree(workdir, revs, None).await
 }
 
 /// 工作区相对某个提交（或检查点）的全部改动。
@@ -676,14 +711,75 @@ pub async fn get_diff_since(workdir: &Path, base: &str) -> Result<(Vec<DiffFile>
     let env = index.env();
     // 不带 -u：只改临时索引，不碰工作区
     run_git(workdir, &["read-tree", "--reset", base], &env).await?;
-    let raw_diff = run_git(workdir, &["diff", "--unified=3", "--no-color"], &env)
-        .await
-        .unwrap_or_default();
-    let status = run_git(workdir, &["status", "--porcelain", "-z", "-uall"], &env)
-        .await
-        .unwrap_or_default();
+    diff_worktree(workdir, &[], Some(&index)).await
+}
 
-    Ok(finish_diff(workdir, &raw_diff, &status).await)
+/// 工作区的全部改动，包括未跟踪的新文件。`index` 是拿来比的索引，不给就用仓库自己的
+async fn diff_worktree(
+    workdir: &Path,
+    revs: &[&str],
+    index: Option<&TempIndex>,
+) -> Result<(Vec<DiffFile>, String)> {
+    let env = index.map(TempIndex::env);
+    let env: &[(&str, &str)] = env.as_ref().map_or(&[], |env| env);
+    let mut files = parse_unified_diff(&unified_diff(workdir, revs, env).await?);
+    // -uall：未跟踪的目录要展开成里面的每个文件；-z：路径原样输出，不加引号转义
+    let status = run_git(workdir, &["status", "--porcelain", "-z", "-uall"], env).await?;
+    let mut untracked = untracked_paths(&status);
+    untracked.truncate(MAX_UNTRACKED_FILES);
+    if untracked.is_empty() {
+        return Ok(finish_diff(files));
+    }
+
+    let root = top_level(workdir).await?;
+    // 挪了位置的文件，旧的算删除、新的还没跟踪，Git 不会把它们当成一个。告诉它有哪些新文件就能对上了
+    if files.iter().any(|file| file.status == "deleted") {
+        let copy;
+        let index = match index {
+            Some(index) => index,
+            None => {
+                copy = TempIndex::new(workdir).await;
+                &copy
+            }
+        };
+        match pair_moved_files(&root, revs, index, &untracked).await {
+            Ok(paired) => files = paired,
+            // 只是看起来像删了一个又加了一个，不影响别的
+            Err(e) => tracing::warn!("could not look for moved files in {}: {e:#}", root.display()),
+        }
+    }
+
+    let known: HashSet<String> = files.iter().map(|file| file.path.clone()).collect();
+    for path in untracked.into_iter().filter(|path| !known.contains(path)) {
+        files.extend(read_untracked_file(&root, path).await);
+    }
+    Ok(finish_diff(files))
+}
+
+/// 在 `index` 里登记这些新文件（不存内容），再比一次。结果里不含仍然是新文件的那些
+async fn pair_moved_files(
+    root: &Path,
+    revs: &[&str],
+    index: &TempIndex,
+    untracked: &[String],
+) -> Result<Vec<DiffFile>> {
+    let small = |path: &&String| {
+        std::fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES)
+    };
+    let new: Vec<&str> = untracked.iter().filter(small).map(String::as_str).collect();
+    let [index_env] = index.env();
+    // 文件名里的 * 之类不是通配符
+    let env = [index_env, ("GIT_LITERAL_PATHSPECS", "1")];
+    let args =
+        ["-c", "core.safecrlf=false", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    if !new.is_empty() {
+        run_git_with_input(root, &args, &env, &new.join("\0")).await?;
+    }
+    let mut files = parse_unified_diff(&unified_diff(root, revs, &index.env()).await?);
+    // 没对上的还是新文件，留给调用方像平时那样去读
+    let new: HashSet<&str> = new.into_iter().collect();
+    files.retain(|file| file.status != "added" || !new.contains(file.path.as_str()));
+    Ok(files)
 }
 
 /// 当前分支是从哪个提交分出来的：和主分支的共同祖先。找不到主分支时返回 `None`。
@@ -713,33 +809,26 @@ pub async fn branch_base(workdir: &Path) -> Option<String> {
     None
 }
 
-/// 把 `git diff` 和 `git status` 的输出整理成文件列表：补上未跟踪的新文件、排序、按上限截断。
-async fn finish_diff(workdir: &Path, raw_diff: &str, status: &str) -> (Vec<DiffFile>, String) {
-    let mut files = parse_unified_diff(raw_diff);
-
-    for rel_path in untracked_paths(status)
-        .into_iter()
-        .take(MAX_UNTRACKED_FILES)
-    {
-        if files.iter().any(|f| f.path == rel_path) {
-            continue;
-        }
-        if let Some(file) = read_untracked_file(workdir, rel_path).await {
-            files.push(file);
-        }
-    }
-
+/// 排序，并按上限截断带回的内容
+fn finish_diff(mut files: Vec<DiffFile>) -> (Vec<DiffFile>, String) {
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    // 行数统计保持完整，带回的内容按单文件和总量两道上限截断
-    let mut budget = MAX_TOTAL_LINES;
+    // 行数统计保持完整，内容按单文件和总量两道上限截断。一行可能就有几 MB，所以大小也要限制
+    let (mut lines_left, mut bytes_left) = (MAX_TOTAL_LINES, MAX_TOTAL_BYTES);
     for file in &mut files {
-        let keep = file.lines.len().min(MAX_FILE_LINES).min(budget);
+        let mut file_bytes = MAX_FILE_BYTES.min(bytes_left);
+        let fits = |line: &&DiffLine| {
+            let left = file_bytes.checked_sub(line.content.len());
+            file_bytes = left.unwrap_or(file_bytes);
+            left.is_some()
+        };
+        let keep = file.lines.iter().take(MAX_FILE_LINES.min(lines_left)).take_while(fits).count();
         if keep < file.lines.len() {
             file.lines.truncate(keep);
             file.truncated = true;
         }
-        budget -= keep;
+        lines_left -= keep;
+        bytes_left -= file.lines.iter().map(|line| line.content.len()).sum::<usize>();
     }
 
     let total_add: usize = files.iter().map(|f| f.additions).sum();
@@ -764,8 +853,8 @@ fn untracked_paths(status: &str) -> Vec<String> {
 }
 
 /// 把一个未跟踪文件当作「整份都是新增」读出来。目录、符号链接等不是普通文件的忽略。
-async fn read_untracked_file(workdir: &Path, rel_path: String) -> Option<DiffFile> {
-    let full_path = workdir.join(&rel_path);
+async fn read_untracked_file(root: &Path, rel_path: String) -> Option<DiffFile> {
+    let full_path = root.join(&rel_path);
     let meta = tokio::fs::symlink_metadata(&full_path).await.ok()?;
     if !meta.is_file() {
         return None;
@@ -806,18 +895,97 @@ async fn read_untracked_file(workdir: &Path, rel_path: String) -> Option<DiffFil
     Some(file)
 }
 
+/// 从 `@@ -12,3 +12,4 @@` 里取出这一段有几行旧的、几行新的。只有一行时 git 不写行数
+fn hunk_size(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.strip_prefix("@@ ")?.split(' ');
+    let mut size = |sign: char| match ranges.next()?.strip_prefix(sign)?.split_once(',') {
+        Some((_, count)) => count.parse().ok(),
+        None => Some(1),
+    };
+    Some((size('-')?, size('+')?))
+}
+
+/// 从 `diff --git a/x b/x` 里取出路径。`names` 是 `diff --git ` 后面的部分。
+///
+/// 路径里可以有空格，甚至有「 b/」，所以不能找分隔符，要靠两边同名来对半分；
+/// 不同名的只有重命名，它另有一行 `rename to` 写着新路径。
+fn header_path(names: &str) -> String {
+    let half = names.len() / 2;
+    let side = |name: Option<&str>, prefix| unquote_path(name?).strip_prefix(prefix).map(str::to_string);
+    let old = side(names.get(..half), "a/");
+    let new = side(names.get(half + 1..), "b/");
+    match (old, new) {
+        (Some(old), Some(new)) if old == new => new,
+        _ => names.to_string(),
+    }
+}
+
+/// 名字里有引号、反斜杠或控制字符时，git 会加上引号，写成 C 语言字符串的样子
+fn unquote_path(path: &str) -> String {
+    let Some(quoted) = path.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+        return path.to_string();
+    };
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut rest = quoted.bytes();
+    while let Some(byte) = rest.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        bytes.push(match rest.next() {
+            Some(b'a') => 0x07,
+            Some(b'b') => 0x08,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 0x0b,
+            Some(b'f') => 0x0c,
+            Some(b'r') => b'\r',
+            // 其余的控制字符是三位八进制
+            Some(high @ b'0'..=b'3') => {
+                let low = rest.by_ref().take(2).fold(0, |value, digit| value * 8 + (digit & 7));
+                (high & 3) * 64 + low
+            }
+            Some(other) => other,
+            None => break,
+        });
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     let mut files = Vec::new();
     let mut current: Option<DiffFile> = None;
+    // 眼下这一段还差几行旧的、几行新的。没凑齐之前都是文件里的内容，不管长得像什么：
+    // 删掉一行 SQL 注释 `-- x` 在 diff 里就是 `--- x`，和文件头一模一样
+    let (mut old_left, mut new_left) = (0usize, 0usize);
 
     for line in raw.lines() {
+        if let Some(file) = current.as_mut().filter(|_| old_left + new_left > 0) {
+            let kind = match line.as_bytes().first() {
+                Some(b'+') => DiffLineKind::Added,
+                Some(b'-') => DiffLineKind::Deleted,
+                // 「\ No newline at end of file」说的是上一行，不是内容
+                Some(b'\\') => continue,
+                _ => DiffLineKind::Context,
+            };
+            if kind != DiffLineKind::Added {
+                old_left = old_left.saturating_sub(1);
+            }
+            if kind != DiffLineKind::Deleted {
+                new_left = new_left.saturating_sub(1);
+            }
+            file.additions += usize::from(kind == DiffLineKind::Added);
+            file.deletions += usize::from(kind == DiffLineKind::Deleted);
+            file.lines.push(DiffLine { kind, content: line.to_string() });
+            continue;
+        }
+
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(done) = current.take() {
                 files.push(done);
             }
-            let path = rest.split(" b/").nth(1).unwrap_or(rest).to_string();
             current = Some(DiffFile {
-                path,
+                path: header_path(rest),
                 status: "modified".into(),
                 additions: 0,
                 deletions: 0,
@@ -836,43 +1004,19 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             file.status = "added".into();
         } else if line.starts_with("deleted file mode") {
             file.status = "deleted".into();
-        } else if line.starts_with("rename to ") {
+        } else if let Some(path) = line.strip_prefix("rename to ") {
             file.status = "renamed".into();
+            file.path = unquote_path(path);
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             file.binary = true;
-        } else if line.starts_with("index ")
-            || line.starts_with("similarity index ")
-            || line.starts_with("rename from ")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode ")
-            || line.starts_with("\\ No newline")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
-        {
-            continue;
-        } else if line.starts_with("@@") {
+        } else if let Some(size) = hunk_size(line) {
+            (old_left, new_left) = size;
             file.lines.push(DiffLine {
                 kind: DiffLineKind::Header,
                 content: line.to_string(),
             });
-        } else if line.starts_with('+') {
-            file.additions += 1;
-            file.lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                content: line.to_string(),
-            });
-        } else if line.starts_with('-') {
-            file.deletions += 1;
-            file.lines.push(DiffLine {
-                kind: DiffLineKind::Deleted,
-                content: line.to_string(),
-            });
-        } else {
-            file.lines.push(DiffLine {
-                kind: DiffLineKind::Context,
-                content: line.to_string(),
-            });
         }
+        // 其余的是文件头（index、---、+++、权限和重命名的说明），界面用不上
     }
 
     if let Some(done) = current {
@@ -948,6 +1092,112 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn any_file_name_and_any_diff_config_give_the_same_list() {
+        let dir = std::env::temp_dir().join(format!("orch-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("x b/y b")).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        // 只改权限、只删空文件、二进制文件都没有 `+++` 那一行，只能从 `diff --git` 里取路径
+        let names = ["x b/y b/a b", "q\"uote.txt", "tab\there.txt", "back\\slash.txt", "bell\u{7}.txt", "中文 名.txt"];
+        for name in names {
+            std::fs::write(dir.join(name), "one\n").unwrap();
+        }
+        std::fs::write(dir.join("x b/empty"), "").unwrap();
+        std::fs::write(dir.join("x b/blob"), [0, 1]).unwrap();
+        std::fs::write(dir.join("old b"), "same\nsame\n").unwrap();
+        git(&dir, &["add", "."]).await;
+        git(&dir, &["commit", "-q", "-m", "init"]).await;
+        let base = run_git(&dir, &["rev-parse", "HEAD"], &[]).await.unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), "two\n \n\n").unwrap();
+        }
+        std::fs::remove_file(dir.join("x b/empty")).unwrap();
+        std::fs::write(dir.join("x b/blob"), [0, 2]).unwrap();
+        git(&dir, &["mv", "old b", "x b/new \" b"]).await;
+
+        let expected = [
+            ("back\\slash.txt", "modified", 3, 1),
+            ("bell\u{7}.txt", "modified", 3, 1),
+            ("q\"uote.txt", "modified", 3, 1),
+            ("tab\there.txt", "modified", 3, 1),
+            ("x b/blob", "modified", 0, 0),
+            ("x b/empty", "deleted", 0, 0),
+            ("x b/new \" b", "renamed", 0, 0),
+            ("x b/y b/a b", "modified", 3, 1),
+            ("中文 名.txt", "modified", 3, 1),
+        ];
+        let configs = [
+            &[][..],
+            &[("diff.noprefix", "true")],
+            &[("diff.mnemonicPrefix", "true"), ("color.ui", "always")],
+            &[("diff.external", "false"), ("diff.renames", "copies")],
+            &[("diff.external", "echo"), ("diff.submodule", "log")],
+            &[("diff.relative", "true")],
+        ];
+        for config in configs {
+            for (key, value) in config {
+                git(&dir, &["config", key, value]).await;
+            }
+            let (files, _) = get_working_diff(&dir).await.unwrap();
+            assert_eq!(summary_of(&files), expected, "{config:?}");
+            // 结尾的空白行也是内容
+            let last = files.last().unwrap().lines.iter().map(|line| line.content.as_str()).collect::<Vec<_>>();
+            assert_eq!(last[1..], ["-one", "+two", "+ ", "+"]);
+            // 项目是里面的子文件夹时也一样，外面的改动不能漏掉
+            let inner = dir.join("x b/y b");
+            assert_eq!(summary_of(&get_working_diff(&inner).await.unwrap().0), expected, "{config:?}");
+            assert_eq!(summary_of(&get_diff_since(&inner, &base).await.unwrap().0), expected, "{config:?}");
+            let turn = finish_turn(&inner, &base, "turn-0").await.unwrap().unwrap();
+            assert_eq!(turn.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), expected.map(|(path, ..)| path), "{config:?}");
+            for (key, _) in config {
+                git(&dir, &["config", "--unset", key]).await;
+            }
+        }
+        // 和检查点比、看某一轮的改动，走的是同一套
+        git(&dir, &["config", "diff.external", "echo"]).await;
+        let (files, _) = get_diff_since(&dir, &base).await.unwrap();
+        assert!(files.iter().any(|file| file.path == "x b/y b/a b" && file.additions == 3));
+        let changes = finish_turn(&dir, &base, "turn-1").await.unwrap().unwrap();
+        assert!(changes.files.iter().any(|file| file.path == "tab\there.txt" && file.additions == 3));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lines_that_look_like_diff_headers_are_still_content() {
+        let dir = std::env::temp_dir().join(format!("orch-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]).await;
+        std::fs::write(dir.join("a.sql"), "-- 用户表\nSELECT 1;\n--\n-- 结尾").unwrap();
+        std::fs::write(dir.join("b.lua"), "-- 说明\nprint(1)\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "one\n").unwrap();
+        git(&dir, &["add", "."]).await;
+        git(&dir, &["commit", "-q", "-m", "init"]).await;
+        std::fs::write(dir.join("a.sql"), "SELECT 1;\n++ 加的\n").unwrap();
+        std::fs::remove_file(dir.join("b.lua")).unwrap();
+        // 只有一行的段落，`@@` 头里不写行数
+        std::fs::write(dir.join("c.txt"), "diff --git a/x b/x\n").unwrap();
+
+        // 删掉的 `-- x` 在 diff 里是 `--- x`，加上的 `++ x` 是 `+++ x`
+        let (files, summary) = get_working_diff(&dir).await.unwrap();
+        assert_eq!(
+            summary_of(&files),
+            [("a.sql", "modified", 1, 3), ("b.lua", "deleted", 0, 2), ("c.txt", "modified", 1, 1)]
+        );
+        assert_eq!(summary, "3 files (+2 / -6)");
+        let lines = |file: &DiffFile| file.lines[1..].iter().map(|l| l.content.clone()).collect::<Vec<_>>();
+        assert_eq!(lines(&files[0]), ["--- 用户表", " SELECT 1;", "---", "--- 结尾", "+++ 加的"]);
+        assert_eq!(lines(&files[1]), ["--- 说明", "-print(1)"]);
+        assert_eq!(lines(&files[2]), ["-one", "+diff --git a/x b/x"]);
+
+        // 对话里「改了哪些文件」用的是同一份统计
+        git(&dir, &["checkout", "-q", "."]).await;
+        let checkpoint = create_checkpoint(&dir, "turn-1").await.unwrap().unwrap();
+        std::fs::write(dir.join("b.lua"), "print(1)\n").unwrap();
+        let changes = finish_turn(&dir, &checkpoint, "turn-1").await.unwrap().unwrap();
+        assert_eq!((changes.additions, changes.deletions), (0, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 一个有一次提交的仓库：`tracked.txt` 已提交，`loose.txt` 从没 `git add` 过
     async fn repo_with_a_loose_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("orch-git-{name}-{}", Uuid::new_v4()));
@@ -999,6 +1249,73 @@ mod tests {
         // 只是看一眼改动，用户的暂存区没被动过
         assert_eq!(run_git(&dir, &["diff", "--cached", "--name-only"], &[]).await.unwrap(), "");
         assert!(get_diff_since(&dir, "refs/agent-orch/checkpoints/missing").await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_view_shows_new_and_moved_files_from_a_subfolder_too() {
+        let repo = repo_with_a_loose_file("views").await;
+        let app = repo.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let content: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(app.join("old [1].rs"), &content).unwrap();
+        std::fs::write(app.join("gone.rs"), "bye\n").unwrap();
+        git(&repo, &["add", "app"]).await;
+        git(&repo, &["commit", "-q", "-m", "app"]).await;
+        git(&repo, &["checkout", "-q", "-b", "work"]).await;
+        let checkpoint = create_checkpoint(&app, "turn-1").await.unwrap().unwrap();
+
+        // 挪了位置又改了一行；另有一个真的删掉的、一个真的新加的。用户自己的暂存区不能动
+        std::fs::remove_file(app.join("old [1].rs")).unwrap();
+        std::fs::create_dir_all(app.join("lib")).unwrap();
+        std::fs::write(app.join("lib/new [1].rs"), content.replace("line 7\n", "line seven\n")).unwrap();
+        std::fs::remove_file(app.join("gone.rs")).unwrap();
+        std::fs::write(app.join("fresh.rs"), "fresh\n").unwrap();
+        let staged = run_git(&repo, &["status", "--porcelain"], &[]).await.unwrap();
+        let changes = finish_turn(&app, &checkpoint, "turn-1").await.unwrap().unwrap();
+
+        let expected = [
+            ("app/fresh.rs", "untracked", 1, 0),
+            ("app/gone.rs", "deleted", 0, 1),
+            ("app/lib/new [1].rs", "renamed", 1, 1),
+        ];
+        let base = branch_base(&app).await.unwrap();
+        for (view, files) in [
+            ("uncommitted", get_working_diff(&app).await.unwrap().0),
+            ("since", get_diff_since(&app, &checkpoint).await.unwrap().0),
+            ("branch", get_diff_since(&app, &base).await.unwrap().0),
+        ] {
+            let mut files = summary_of(&files);
+            files.retain(|file| file.0 != "loose.txt");
+            assert_eq!(files, expected, "{view}");
+        }
+        let (last_turn, _) = get_turn_diff(&app, &checkpoint, "turn-1").await.unwrap();
+        assert_eq!(last_turn.len(), 3);
+        assert!(last_turn.iter().any(|file| file.status == "renamed" && file.path == "app/lib/new [1].rs"));
+        assert_eq!((changes.file_count, changes.additions, changes.deletions), (3, 2, 2));
+        assert_eq!(run_git(&repo, &["status", "--porcelain"], &[]).await.unwrap(), staged);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn huge_lines_are_cut_but_still_counted() {
+        let dir = repo_with_a_loose_file("huge").await;
+        let line = format!("{}\n", "x".repeat(300 * 1024));
+        // 一行就超过一个文件的上限；两行加起来才超过；很多个文件加起来超过总量
+        std::fs::write(dir.join("tracked.txt"), format!("{}\n", "y".repeat(3 << 20))).unwrap();
+        for n in 0..40 {
+            std::fs::write(dir.join(format!("f{n:02}")), format!("small\n{line}{line}")).unwrap();
+        }
+        let (files, summary) = get_working_diff(&dir).await.unwrap();
+        let bytes: usize = files.iter().flat_map(|file| &file.lines).map(|line| line.content.len()).sum();
+        assert!(bytes <= MAX_TOTAL_BYTES && bytes > MAX_TOTAL_BYTES / 2, "{bytes}");
+        let of = |path: &str| files.iter().find(|file| file.path == path).unwrap();
+        let (tracked, first, last) = (of("tracked.txt"), of("f00"), of("f39"));
+        assert!(tracked.truncated && tracked.lines.iter().all(|line| line.content.len() < MAX_FILE_BYTES));
+        assert_eq!((tracked.additions, tracked.deletions), (1, 1));
+        assert_eq!((first.truncated, first.additions, first.lines.len()), (true, 3, 2));
+        assert!(last.truncated && last.additions == 3);
+        assert!(summary.starts_with("42 files (+122"), "{summary}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1418,7 +1735,7 @@ mod tests {
     /// 在 `repo` 上开一个 Worktree，返回 (数据目录, Worktree 目录)
     async fn worktree_of(repo: &Path) -> (PathBuf, PathBuf) {
         let data_dir = std::env::temp_dir().join(format!("orch-data-{}", Uuid::new_v4()));
-        let worktree = create_worktree(repo, &data_dir, "abcd1234-task").await.unwrap();
+        let (worktree, _) = create_worktree(repo, &data_dir, "abcd1234-task").await.unwrap();
         (data_dir, worktree)
     }
 

@@ -2,7 +2,7 @@
 //!
 //! 通常一轮启动一个，说完就让它退出。但 Agent 可能把命令留在后台（比如开发服务器）：
 //! 命令是 CLI 的子进程，结束时也由 CLI 告诉 Agent，所以这时要把 CLI 留着，下一条消息也交给它。
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex as SyncMutex;
 
 use agent_protocol::{BackgroundKind, BackgroundTask, Plan, Session, PLAN_TOOL};
@@ -37,6 +37,13 @@ struct Access {
     chosen: String,
 }
 
+/// 正在问用户的一件事
+struct Asking {
+    /// 告诉它不用等答复了
+    withdraw: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
 pub(super) struct LiveCli {
     child: Child,
     /// 开着的时候 CLI 会一直等下一条消息，关掉它就在做完手上的事之后退出
@@ -55,7 +62,7 @@ pub(super) struct LiveCli {
     asks: bool,
     access: Arc<SyncMutex<Access>>,
     /// 还在等用户答复的询问
-    waiting: Arc<SyncMutex<HashSet<String>>>,
+    waiting: Arc<SyncMutex<HashMap<String, Asking>>>,
     background: Vec<BackgroundTask>,
     /// 留在后台的哪些刚刚结束，还没有告诉用户
     ended: Vec<String>,
@@ -297,7 +304,12 @@ impl LiveCli {
             }
             // 它自己不问了，比如要用这个工具的子 Agent 被停掉了
             if kind == "control_cancel_request" {
-                self.waiting.lock().unwrap().remove(line["request_id"].as_str().unwrap_or_default());
+                let asking = self.waiting.lock().unwrap().remove(line["request_id"].as_str().unwrap_or_default());
+                if let Some(asking) = asking {
+                    // 等卡片收起来、状态变回运行中，再听下一句：它可能马上就说完了，晚一步会把「完成」又改回去
+                    let _ = asking.withdraw.send(true);
+                    let _ = asking.task.await;
+                }
                 continue;
             }
             if line["subtype"] == "background_tasks_changed" {
@@ -450,21 +462,24 @@ impl LiveCli {
         if line.pointer("/request/subtype").and_then(Value::as_str) != Some("can_use_tool") {
             return;
         }
-        let (emitter, cancel_rx) = (emitter.clone(), cancel_rx.clone());
+        let (withdraw, withdrawn) = watch::channel(false);
+        let (emitter, cancel_rx) = (emitter.for_request(withdrawn.clone()), cancel_rx.clone());
         let (stdin, access, waiting) = (self.stdin.clone(), self.access.clone(), self.waiting.clone());
         let id = line["request_id"].as_str().unwrap_or_default().to_string();
-        waiting.lock().unwrap().insert(id.clone());
-        tokio::spawn(async move {
+        let mut asked = self.waiting.lock().unwrap();
+        let request_id = id.clone();
+        let task = tokio::spawn(async move {
             let reply = decide(&line["request"], &emitter, &access, cancel_rx.clone()).await;
             // 用户点了停止：一回答，CLI 就会接着做这条消息里剩下的操作，还会记成是用户拒绝的。
-            // 这一轮已经不在了也一样，用户并没有拒绝
-            if !*cancel_rx.borrow() && cancel_rx.has_changed().is_ok() {
+            // 这一轮已经不在了也一样，用户并没有拒绝。它自己不问了的，也不用再答
+            if !*withdrawn.borrow() && !*cancel_rx.borrow() && cancel_rx.has_changed().is_ok() {
                 let response =
                     serde_json::json!({ "subtype": "success", "request_id": line["request_id"], "response": reply });
                 let _ = write_line(&stdin, &serde_json::json!({ "type": "control_response", "response": response })).await;
             }
-            waiting.lock().unwrap().remove(&id);
+            waiting.lock().unwrap().remove(&request_id);
         });
+        asked.insert(id, Asking { withdraw, task });
     }
 }
 
@@ -1000,13 +1015,16 @@ echo closed >> heard
             let end = tokio::time::timeout(Duration::from_secs(20), run).await.expect("still waiting");
             assert!(done(end).live.is_none());
         }
-        // 它自己收回了的，不用再等用户
+        // 它自己收回了的，不用再等用户，卡片换成一句说明
         let ctx = turn.context("不问了");
         let run = run_once(&turn.cli, &ctx, &turn.emitter, cancel_rx.clone());
         let end = tokio::time::timeout(Duration::from_secs(20), run).await.expect("still waiting");
         assert!(done(end).live.is_none());
+        assert_eq!(turn.session().await.status, agent_protocol::SessionStatus::Running);
+        assert!(turn.emitter.approvals.first_pending().await.is_none());
+        assert!(!heard(&turn).iter().any(|line| line.contains("\"request_id\":\"r3\"")), "answered a withdrawn request");
         let said = turn.finish().await.1;
-        assert_eq!(said, ["派出去了", "子任务「查资料」运行结束了", "允许", "派出去了", "允许", "派出去了", "一起答了", "不写了"]);
+        assert_eq!(said, ["派出去了", "子任务「查资料」运行结束了", "允许", "派出去了", "允许", "派出去了", "一起答了", "不再需要确认：Write", "不写了"]);
     }
 
     #[tokio::test]

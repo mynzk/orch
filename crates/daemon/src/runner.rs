@@ -16,7 +16,7 @@ use crate::adapters::session_log::Kept;
 use crate::adapters::{AdapterContext, AgentAdapter, LiveAgent, LiveNews, TurnEmitter, TurnEnd};
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database, TurnStart};
-use crate::git;
+use crate::{git, user_env};
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
@@ -89,17 +89,34 @@ impl ApprovalBroker {
             .contains(&(session_id.clone(), scope.to_string()))
     }
 
-    pub async fn register(&self, id: ApprovalId, entry: PendingApproval) {
-        self.pending.lock().await.insert(id, entry);
+    /// 等用户答复。刚刚被「始终允许」了就不用等，返回 false
+    pub async fn register(&self, id: ApprovalId, entry: PendingApproval) -> bool {
+        // 和 resolve 一样先锁 pending：允许的同时，要么已经在等的里面有它，要么它在这里看得到已经允许了
+        let mut pending = self.pending.lock().await;
+        if let Some(scope) = &entry.request.scope {
+            if self.is_session_allowed(&entry.session_id, scope).await {
+                return false;
+            }
+        }
+        pending.insert(id, entry);
+        true
     }
 
-    pub async fn remove(&self, id: &ApprovalId) {
-        self.pending.lock().await.remove(id);
+    pub async fn remove(&self, id: &ApprovalId) -> bool {
+        self.pending.lock().await.remove(id).is_some()
     }
 
-    /// 这个任务是不是还有别的操作在等用户确认
-    async fn is_waiting(&self, session_id: &SessionId) -> bool {
-        self.pending.lock().await.values().any(|entry| &entry.session_id == session_id)
+    /// 取出这个任务里已经在等、但现在不用再问的
+    async fn take_allowed(&self, session_id: &SessionId) -> Vec<(ApprovalId, PendingApproval)> {
+        let mut pending = self.pending.lock().await;
+        let allows = self.session_allows.lock().await;
+        pending
+            .extract_if(|_, entry| {
+                let scope = entry.request.scope.clone();
+                &entry.session_id == session_id
+                    && scope.is_some_and(|scope| allows.contains(&(session_id.clone(), scope)))
+            })
+            .collect()
     }
 
     pub async fn resolve(
@@ -107,11 +124,27 @@ impl ApprovalBroker {
         id: &ApprovalId,
         decision: ApprovalDecision,
     ) -> Option<PendingApproval> {
-        let entry = self.pending.lock().await.remove(id)?;
+        let mut pending = self.pending.lock().await;
+        let entry = pending.remove(id)?;
         if let (ApprovalDecision::AllowSession, Some(scope)) = (decision, &entry.request.scope) {
             self.session_allows.lock().await.insert((entry.session_id.clone(), scope.clone()));
         }
         Some(entry)
+    }
+}
+
+impl ApprovalBroker {
+    /// 子 Agent 可能同时在等好几个，都答完了才算接着运行
+    pub async fn resume_if_answered(&self, db: &Database, bus: &EventBus, session_id: &SessionId, turn_id: &TurnId) {
+        if self.pending.lock().await.values().any(|entry| &entry.session_id == session_id) {
+            return;
+        }
+        if let Ok(Some(session)) = db.update_session_status(session_id.clone(), SessionStatus::Running).await {
+            let _ = bus.emit(ServerEvent::SessionUpdated { session }).await;
+        }
+        if let Ok(Some(turn)) = db.update_turn_status(turn_id.clone(), TurnStatus::Running, None).await {
+            let _ = bus.emit(ServerEvent::TurnUpdated { turn }).await;
+        }
     }
 }
 
@@ -161,7 +194,8 @@ struct Parked {
 struct StartedTurn {
     session_id: SessionId,
     turn_id: TurnId,
-    workdir: PathBuf,
+    /// 检查点和改动统计管的目录
+    checkout: PathBuf,
     checkpoint: Option<String>,
     emitter: TurnEmitter,
 }
@@ -201,8 +235,16 @@ impl TurnRunner {
 
     pub async fn discover_providers(&self) -> Vec<ProviderInfo> {
         // 各 Provider 的探测互不依赖，并发执行；结果按固定顺序返回
-        let mut out =
-            futures_util::future::join_all(self.adapters.values().map(|a| a.discover())).await;
+        let discover = || futures_util::future::join_all(self.adapters.values().map(|a| a.discover()));
+        user_env::settled().await;
+        let mut out = discover().await;
+        // 上次问过 shell 之后，用户可能装了 CLI 或改了配置。一个都没找到时等它重新问完再找一遍；
+        // 有能用的就先答复，不让用户等。还有没找到的话，应用会紧接着再来问一次，那时等它问完
+        if out.iter().any(|provider| provider.available) {
+            user_env::refresh_in_background();
+        } else if user_env::refresh().await {
+            out = discover().await;
+        }
         out.sort_by_key(|p| match p.id {
             ProviderId::ClaudeCode => 0,
             ProviderId::Codex => 1,
@@ -296,20 +338,42 @@ impl TurnRunner {
         let _ = stopped_rx.await;
     }
 
-    /// 取消当前正在运行的 Turn（供 CancelTurn 与 SteerInterrupt 调用）
-    pub async fn cancel_active_turn(
-        &self,
-        session_id: &SessionId,
-        target_turn: Option<&TurnId>,
-    ) -> bool {
-        let guard = self.active_turns.lock().await;
-        if let Some(handle) = guard.get(session_id) {
-            if target_turn.is_none() || target_turn == Some(&handle.turn_id) {
-                let _ = handle.cancel_tx.send(true);
-                return true;
-            }
+    /// 打断正在执行的，好让已经排到最前面的 `next` 马上开始
+    pub async fn make_way_for(&self, session_id: &SessionId, next: &TurnId) {
+        // 原来那一轮刚好做完的话，执行着的可能已经是它自己了
+        if let Some(handle) = self.active_turns.lock().await.get(session_id).filter(|handle| handle.turn_id != *next) {
+            let _ = handle.cancel_tx.send(true);
         }
-        false
+    }
+
+    /// 用户要停下 `turn_id` 这一轮：排在后面的也先停住，不会紧接着就开始。返回它是不是正在执行
+    pub async fn stop_turn(&self, session_id: &SessionId, turn_id: &TurnId) -> bool {
+        // 全程拿着锁：下一轮要先在这里登记才能开始。所以要么它已经登记了，用户停的不是它；
+        // 要么它开始之前会看到队列停住了。用户点下去时这一轮刚好做完也一样
+        let active_turns = self.active_turns.lock().await;
+        let running = active_turns.get(session_id);
+        if running.is_some_and(|handle| handle.turn_id != *turn_id) {
+            return false;
+        }
+        if let Err(e) = self.db.hold_queue(session_id.clone()).await {
+            warn!("could not hold the queue of session {}: {e:#}", session_id.as_str());
+        }
+        // 不在这里告诉客户端：等这一轮停好、任务空闲下来，会一起说
+        match running {
+            Some(handle) => {
+                let _ = handle.cancel_tx.send(true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 停住的队列可以接着执行了。真正开始要靠随后的 [`Self::ensure_scheduled`]
+    pub async fn release_queue(&self, session_id: &SessionId) -> Result<()> {
+        if let Some(session) = self.db.release_queue(session_id.clone()).await? {
+            self.bus.emit(ServerEvent::SessionUpdated { session }).await?;
+        }
+        Ok(())
     }
 
     /// 库里写着正在运行、其实早就没在跑的一轮（结束时没能写进库），把它收尾成已取消
@@ -364,46 +428,32 @@ impl TurnRunner {
                 let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
             }
         }
-        let updated_payload = request.payload(approval_id, decision);
-        self.db
-            .update_timeline_payload(entry.item_id.clone(), updated_payload.clone())
-            .await?;
-
-        let updated_item = TimelineItem {
-            id: entry.item_id,
-            session_id: entry.session_id.clone(),
-            turn_id: entry.turn_id.clone(),
-            payload: updated_payload,
-            created_at_ms: now_ms(),
+        let (session_id, turn_id) = (entry.session_id, entry.turn_id);
+        let show = async |item_id: ItemId, turn_id: TurnId, payload: TimelineItemPayload| {
+            self.db.update_timeline_payload(item_id.clone(), payload.clone()).await?;
+            let item =
+                TimelineItem { id: item_id, session_id: session_id.clone(), turn_id, payload, created_at_ms: now_ms() };
+            let _ = self.bus.emit(ServerEvent::TimelineItemUpdated { item }).await;
+            anyhow::Ok(())
         };
-        let _ = self
-            .bus
-            .emit(ServerEvent::TimelineItemUpdated { item: updated_item })
-            .await;
+        show(entry.item_id, turn_id.clone(), request.payload(approval_id, decision)).await?;
 
-        // 子 Agent 可能同时在等好几个，都答完了才算接着运行
-        if !self.approvals.is_waiting(&entry.session_id).await {
-            if let Ok(Some(sess)) = self
-                .db
-                .update_session_status(entry.session_id, SessionStatus::Running)
-                .await
-            {
-                let _ = self
-                    .bus
-                    .emit(ServerEvent::SessionUpdated { session: sess })
-                    .await;
-            }
-            if let Ok(Some(turn)) = self
-                .db
-                .update_turn_status(entry.turn_id, TurnStatus::Running, None)
-                .await
-            {
-                let _ = self.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+        // 「始终允许」也包括已经在等的：同一个工具可能一次问了好几个
+        let mut allowed = Vec::new();
+        if decision == ApprovalDecision::AllowSession {
+            for (id, other) in self.approvals.take_allowed(&session_id).await {
+                let _ = show(other.item_id, other.turn_id, other.request.payload(id, decision)).await;
+                allowed.push(other.tx);
             }
         }
 
+        self.approvals.resume_if_answered(&self.db, &self.bus, &session_id, &turn_id).await;
+
         // 唤醒挂起在 oneshot 上的 Adapter 任务
         let _ = entry.tx.send(Resolution { decision, questions: request.questions, feedback, access_mode });
+        for tx in allowed {
+            let _ = tx.send(Resolution { decision, questions: Vec::new(), feedback: None, access_mode: None });
+        }
         Ok(())
     }
 
@@ -437,8 +487,9 @@ impl TurnRunner {
                 stopped = None;
                 let turn_id = next_turn.id.clone();
                 if let Err(e) = self.execute_single_turn(next_turn, &mut parked).await {
-                    // 没能开始的那一轮还在队列里，接着循环只会不停地重试；等用户下次发消息时再说
+                    // 没能开始的那一轮还在队列里，接着循环只会不停地重试；停住，等用户来继续
                     warn!("could not start turn {}: {e:#}", turn_id.as_str());
+                    let _ = self.db.hold_queue(session_id.clone()).await;
                     if let Some(parked) = parked {
                         self.halt(parked).await;
                     }
@@ -594,11 +645,8 @@ impl TurnRunner {
         let project =
             self.db.get_project(session.project_id.clone()).await?.context("project not found")?;
 
-        let workdir = session
-            .worktree_path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&project.root_path));
+        let workdir = session.workdir(&project.root_path);
+        let checkout = session.checkout(&project.root_path);
 
         // 1. 先注册取消通道，再把这一轮从队列里领走：领走之后，用户随时都能停下它
         let emitter = TurnEmitter::new(
@@ -611,28 +659,44 @@ impl TurnRunner {
         let mut started = StartedTurn {
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
-            workdir: workdir.clone(),
+            checkout: checkout.clone(),
             checkpoint: None,
             emitter: emitter.clone(),
         };
         let cancel_rx = self.activate(&started).await;
         let claimed = self.db.leave_queue(turn_id.clone(), TurnStatus::Running, None).await;
-        let Ok(Some(running_turn)) = claimed else {
+        let Ok(Some(mut running_turn)) = claimed else {
             self.active_turns.lock().await.remove(&session_id);
-            // 没有出错的话，就是刚要开始时被取消了
+            // 没有出错的话，就是刚要开始时被取消了，或者队列停住了
             return claimed.map(|_| ());
         };
 
-        // 2. 告诉客户端 Session & Turn 开始运行
+        // 2. 告诉客户端 Session & Turn 开始运行。开始时间要等检查点存好才写进库，界面上先从现在算起
+        running_turn.started_at_ms = Some(now_ms());
         self.set_session_status(&session_id, SessionStatus::Running).await;
         let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: running_turn }).await;
 
         // 3. Pre-turn Git Checkpoint，然后调度对应 Adapter
-        started.checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
+        started.checkpoint = match git::create_checkpoint(&checkout, turn_id.as_str()).await {
+            Ok(checkpoint) => checkpoint,
+            Err(e) => {
+                warn!("could not save a checkpoint before turn {}: {e:#}", turn_id.as_str());
+                // 不说的话，用户要到想回退时才发现不行。原因多半一直都在，说过一次就不用每轮都说
+                if self.db.had_checkpoint_before(&turn).await.ok().flatten() != Some(false) {
+                    let notice = format!("没能存下检查点，之后不能把文件回退到这一轮之前，也看不到这一轮改了什么。\n{e:#}");
+                    let _ = emitter.emit_notice("warn", notice).await;
+                }
+                None
+            }
+        };
         let _ = self
             .db
             .update_turn_start(turn_id.clone(), started.checkpoint.clone(), session.provider_session_id.clone())
             .await;
+        // 存检查点的这一会儿打开这个任务的，从库里还读不到开始时间，写进去之后再说一次
+        if let Ok(Some(turn)) = self.db.get_turn(turn_id.clone()).await {
+            let _ = self.bus.emit(ServerEvent::TurnUpdated { turn }).await;
+        }
 
         let mut live = parked.take().map(|parked| parked.live);
         let end = if *cancel_rx.borrow() {
@@ -677,7 +741,7 @@ impl TurnRunner {
         end: Result<TurnEnd>,
         cancel_rx: &watch::Receiver<bool>,
     ) -> Option<Parked> {
-        let StartedTurn { session_id, turn_id, workdir, checkpoint, emitter } = &turn;
+        let StartedTurn { session_id, turn_id, checkout, checkpoint, emitter } = &turn;
         let TurnEnd { error, live } =
             end.unwrap_or_else(|error| TurnEnd { error: Some(error), live: None });
         if live.is_none() {
@@ -701,7 +765,7 @@ impl TurnRunner {
         // 统计改动要花一点时间，不算进这一轮的用时
         let finished_at_ms = now_ms();
         if let Some(checkpoint) = checkpoint {
-            match git::finish_turn(workdir, checkpoint, turn_id.as_str()).await {
+            match git::finish_turn(checkout, checkpoint, turn_id.as_str()).await {
                 // 没有改动也要记下：接着说的时候可能把之前的改动撤掉了
                 Ok(changes) => {
                     let _ = self.db.update_turn_changes(turn_id.clone(), changes).await;
@@ -795,6 +859,13 @@ mod tests {
                         let ask = |tool: &'static str| emitter.request_approval(tool, tool, "", cancel.clone());
                         let (a, b) = tokio::join!(ask("Bash"), ask("Write"));
                         let text = format!("{:?} {:?}", a?, b?);
+                        emitter.start_assistant_text(text, false).await?;
+                    }
+                    None if line == "写两处再跑命令" => {
+                        let ask = |tool: &'static str| emitter.request_approval(tool, tool, "", cancel.clone());
+                        let (a, b, c) = tokio::join!(ask("Write"), ask("Write"), ask("Bash"));
+                        let again = ask("Write").await?;
+                        let text = format!("{:?} {:?} {:?} {again:?}", a?, b?, c?);
                         emitter.start_assistant_text(text, false).await?;
                     }
                     None if line == "提问" => {
@@ -974,14 +1045,12 @@ mod tests {
     }
 
     async fn submit(state: &Arc<AppState>, session: &Session, prompt: &str) -> Turn {
-        let submit = RpcMethod::SubmitTurn {
-            session_id: session.id.clone(),
-            prompt: prompt.into(),
-            attachments: vec![],
-            mode: SubmitMode::NormalOrQueue,
-        };
-        // 轮次的先后按提交的毫秒数认，连着提交的几条不能落在同一毫秒里
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        submit_as(state, session, prompt, SubmitMode::NormalOrQueue).await
+    }
+
+    async fn submit_as(state: &Arc<AppState>, session: &Session, prompt: &str, mode: SubmitMode) -> Turn {
+        let submit =
+            RpcMethod::SubmitTurn { session_id: session.id.clone(), prompt: prompt.into(), attachments: vec![], mode };
         let RpcResponseData::TurnAccepted { turn } = call(state, submit).await else { panic!() };
         turn
     }
@@ -1126,7 +1195,7 @@ mod tests {
             .collect();
         assert_eq!(deltas, [("说到".to_string(), Some(0)), ("一半".to_string(), Some(6))]);
 
-        assert!(state.runner.cancel_active_turn(&session.id, Some(&turn.id)).await);
+        assert!(state.runner.stop_turn(&session.id, &turn.id).await);
         wait_until_idle(&state, &session).await;
 
         let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
@@ -1201,6 +1270,217 @@ mod tests {
         let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
         assert_eq!(turns[0].status, TurnStatus::Completed);
         assert_eq!(texts(&items, &turn), (vec!["AllowOnce AllowOnce".into()], false));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn always_allowing_a_tool_also_answers_what_is_already_waiting() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let turn = submit(&state, &session, "写两处再跑命令").await;
+        let waiting = async |count: usize| {
+            for _ in 0..400 {
+                let pending = state.runner.approvals.pending.lock().await;
+                if pending.len() == count {
+                    return pending.iter().map(|(id, entry)| (entry.request.tool_name.clone(), id.clone())).collect::<HashMap<_, _>>();
+                }
+                drop(pending);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("never had {count} requests waiting");
+        };
+        let answer = |id: &ApprovalId, decision: ApprovalDecision| {
+            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), reply: decision.into() })
+        };
+
+        // 允许了 Write，两处都不用再点；没说允许 Bash，它还等着
+        answer(&waiting(3).await["Write"], ApprovalDecision::AllowSession).await;
+        let left = waiting(1).await;
+        assert!(left.contains_key("Bash"));
+        let now = state.db.get_session(session.id.clone()).await.unwrap().unwrap();
+        assert_eq!(now.status, SessionStatus::WaitingApproval);
+        answer(&left["Bash"], ApprovalDecision::Deny).await;
+        wait_until_idle(&state, &session).await;
+
+        let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert_eq!(texts(&items, &turn).0, ["AllowSession AllowSession Deny AllowSession"]);
+        // 卡片上都有结果，没有哪张还停在等待
+        let mut cards: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelineItemPayload::ApprovalRequest { tool_name, decision, .. } => Some(format!("{tool_name} {decision:?}")),
+                _ => None,
+            })
+            .collect();
+        cards.sort();
+        assert_eq!(cards, ["Bash Deny", "Write AllowSession", "Write AllowSession"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupting_goes_ahead_of_what_is_queued() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let state = start_daemon(&{ std::fs::create_dir_all(&base).unwrap(); base.clone() });
+        let repo = new_repo(&base);
+        let session = new_session(&state, &repo).await;
+        let shown = async || {
+            let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            let asked = items.iter().filter_map(|item| match &item.payload {
+                TimelineItemPayload::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+            let turns = turns.iter().map(|turn| (turn.user_prompt.clone(), turn.status)).collect::<Vec<_>>();
+            (turns, asked.collect::<Vec<_>>())
+        };
+        use TurnStatus::*;
+
+        // 先纠偏，再做排队的；排队的照原来的先后
+        let running = submit(&state, &session, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        submit(&state, &session, "b.txt=1").await;
+        let queued = submit(&state, &session, "c.txt=1").await;
+        let last_seq = state.db.current_seq().await.unwrap();
+        let steer = submit_as(&state, &session, "b.txt=先", SubmitMode::SteerInterrupt).await;
+        assert!(steer.created_at_ms > running.created_at_ms);
+        wait_until_idle(&state, &session).await;
+        let (turns, asked) = shown().await;
+        let order = ["说到一半", "b.txt=先", "b.txt=1", "c.txt=1"];
+        assert_eq!(turns, [Cancelled, Completed, Completed, Completed].iter().enumerate().map(|(ix, status)| (order[ix].to_string(), *status)).collect::<Vec<_>>());
+        assert_eq!(asked, order);
+        assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap(), "1\n");
+        // 已经打开的窗口也知道后面的往后挪了，不用重新加载
+        let moved = state.db.replay_events_since(last_seq, 1000).await.unwrap().into_iter().any(|e| match e.event {
+            ServerEvent::TurnUpdated { turn } => {
+                turn.id == queued.id && turn.status == Queued && turn.created_at_ms > steer.created_at_ms
+            }
+            _ => false,
+        });
+        assert!(moved);
+
+        // 回退到纠偏之前：它和它后面的都不算数
+        let rewind = RpcMethod::RewindToTurn { session_id: session.id.clone(), turn_id: steer.id, despite_others: false };
+        call(&state, rewind).await;
+        assert_eq!(shown().await.0, [("说到一半".to_string(), Cancelled)]);
+        assert!(!repo.join("b.txt").exists() && !repo.join("c.txt").exists());
+
+        // 连着纠偏两次，原来的还没停好：按说的先后做，后说的算数
+        submit(&state, &session, "说到一半").await;
+        submit(&state, &session, "c.txt=1").await;
+        submit_as(&state, &session, "b.txt=先", SubmitMode::SteerInterrupt).await;
+        submit_as(&state, &session, "b.txt=后", SubmitMode::SteerInterrupt).await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(shown().await.1[1..], ["说到一半", "b.txt=先", "b.txt=后", "c.txt=1"]);
+        assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap(), "后\n");
+
+        // 已经点过停止的，按顺序接着做，不插队
+        let running = submit(&state, &session, "说到一半").await;
+        submit(&state, &session, "b.txt=1").await;
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: running.id }).await;
+        wait_until_idle(&state, &session).await;
+        submit_as(&state, &session, "c.txt=1", SubmitMode::SteerInterrupt).await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(shown().await.1[5..], ["说到一半", "b.txt=1", "c.txt=1"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_that_cannot_be_saved_is_reported_once() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let repo = new_repo(&base);
+        let session = new_session(&state, &repo).await;
+        let warned = async |turn: &Turn| {
+            let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            texts(&items, turn).0.iter().any(|text| text.contains("没能存下检查点"))
+        };
+        let run = async |prompt: &str| {
+            let turn = submit(&state, &session, prompt).await;
+            wait_until_idle(&state, &session).await;
+            warned(&turn).await
+        };
+
+        assert!(!run("a.txt=1").await);
+        // 有一个文件读不了，存不成快照
+        use std::os::unix::fs::PermissionsExt as _;
+        let secret = repo.join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        let allow = |mode| std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        assert!(run("a.txt=2").await);
+        assert!(!run("a.txt=3").await, "said it again");
+        // 好了之后又坏了，要再说一次
+        allow(0o644);
+        assert!(!run("a.txt=4").await);
+        allow(0o000);
+        std::fs::write(repo.join("a.txt"), "touched").unwrap();
+        assert!(run("a.txt=5").await);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removed_tasks_leave_nothing_behind() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(base.join("attachments")).unwrap();
+        let state = start_daemon(&base);
+        let repo = new_repo(&base);
+        let refs = || {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["for-each-ref", "--format=%(refname)", "refs/agent-orch/checkpoints", "refs/agent-orch/turns"])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().lines().count()
+        };
+        let image = |name: &str| {
+            let path = base.join("attachments").join(name);
+            std::fs::write(&path, "png").unwrap();
+            path
+        };
+        // 用户自己的文件，只是随消息发过
+        let theirs = base.join("theirs.png");
+        std::fs::write(&theirs, "png").unwrap();
+        let send = async |session: &Session, prompt: &str, images: &[&PathBuf]| {
+            let submit = RpcMethod::SubmitTurn {
+                session_id: session.id.clone(),
+                prompt: prompt.into(),
+                attachments: images.iter().map(|path| path.to_string_lossy().into_owned()).collect(),
+                mode: SubmitMode::NormalOrQueue,
+            };
+            let RpcResponseData::TurnAccepted { turn } = call(&state, submit).await else { panic!() };
+            wait_until_idle(&state, session).await;
+            turn
+        };
+        let (doomed, kept) = (new_session(&state, &repo).await, new_session(&state, &repo).await);
+        let (only_here, shared, unsent) = (image("only.png"), image("shared.png"), image("draft.png"));
+        send(&kept, "a.txt=1", &[&shared]).await;
+        send(&doomed, "独一无二的话", &[&only_here, &shared, &theirs]).await;
+        let rewound = send(&doomed, "a.txt=2", &[]).await;
+        assert_eq!(refs(), 6);
+
+        // 回退掉的轮次，快照也不留
+        let rewind =
+            RpcMethod::RewindToTurn { session_id: doomed.id.clone(), turn_id: rewound.id, despite_others: false };
+        call(&state, rewind).await;
+        assert_eq!(refs(), 4);
+
+        // 移除之后，别的任务用到的图片、还没发出去的、用户自己的都不能动
+        call(&state, RpcMethod::DeleteSession { session_id: doomed.id.clone() }).await;
+        let mentions = async || {
+            let events = state.db.replay_events_since(0, 10_000).await.unwrap();
+            events.iter().filter(|e| serde_json::to_string(&e.event).unwrap().contains(doomed.id.as_str())).count()
+        };
+        for _ in 0..400 {
+            if mentions().await == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!((mentions().await, refs()), (0, 2));
+        assert!(!only_here.exists() && shared.exists() && unsent.exists() && theirs.exists());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1569,7 +1849,7 @@ mod tests {
         // 那个任务停下之后就不再拦了
         let again = submit(&state, &session, "a.txt=1").await;
         wait_until_idle(&state, &session).await;
-        assert!(state.runner.cancel_active_turn(&nested.id, Some(&busy.id)).await);
+        assert!(state.runner.stop_turn(&nested.id, &busy.id).await);
         wait_until_idle(&state, &nested).await;
         assert!(matches!(rewind(&again, false).await, RpcResult::Ok { .. }));
         std::fs::remove_dir_all(&base).unwrap();
@@ -1608,7 +1888,171 @@ mod tests {
         let ids: Vec<_> = turns.iter().map(|turn| turn.id.clone()).collect();
         assert_eq!(ids, [running.id, wanted.id]);
         assert!(items.iter().all(|item| item.turn_id != unwanted.id));
+        call(&state, RpcMethod::ResumeQueue { session_id: session.id.clone() }).await;
+        wait_until_idle(&state, &session).await;
         assert!(base.join("wanted.txt").exists() && !base.join("unwanted.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_holds_what_is_queued_until_the_user_goes_on() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let now = || async { state.db.get_session(session.id.clone()).await.unwrap().unwrap() };
+        let statuses = || async {
+            let (turns, _) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            turns.iter().map(|turn| turn.status).collect::<Vec<_>>()
+        };
+        let stop = |turn: &Turn| {
+            call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id.clone() })
+        };
+        use TurnStatus::*;
+
+        // 停下之后排队的留在原处，任务空闲：可以改设置、回退，也不会自己开始
+        let running = submit(&state, &session, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        submit(&state, &session, "one.txt=1").await;
+        submit(&state, &session, "two.txt=1").await;
+        let last_seq = state.db.current_seq().await.unwrap();
+        stop(&running).await;
+        wait_until_idle(&state, &session).await;
+        state.runner.settings_changed(&session.id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(statuses().await, [Cancelled, Queued, Queued]);
+        assert_eq!((now().await.status, now().await.queue_held), (SessionStatus::Idle, true));
+        // 客户端知道任务空闲的同时，就知道队列停住了
+        let events = state.db.replay_events_since(last_seq, 100).await.unwrap();
+        let idle: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                ServerEvent::SessionUpdated { session } if session.status == SessionStatus::Idle => Some(session.queue_held),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(idle, [true]);
+
+        // 继续：按顺序把停住的都做完。停住的那段时间不算进用时
+        let resumed_at = now_ms();
+        call(&state, RpcMethod::ResumeQueue { session_id: session.id.clone() }).await;
+        wait_until_idle(&state, &session).await;
+        let (turns, _) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert!(turns[1].started_at_ms.unwrap() >= resumed_at && turns[1].created_at_ms < resumed_at);
+        let events = state.db.replay_events_since(last_seq, 1000).await.unwrap();
+        assert!(events.iter().all(|e| match &e.event {
+            ServerEvent::TurnUpdated { turn } if matches!(turn.status, TurnStatus::Running | TurnStatus::Completed) => {
+                turn.started_at_ms >= Some(resumed_at)
+            }
+            _ => true,
+        }));
+        // 执行期间客户端就知道库里写的开始时间，不用等到做完：存检查点时打开任务的也能对上
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                ServerEvent::TurnUpdated { turn } if turn.id == turns[1].id && turn.status == Running => Some(turn.started_at_ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((started.len(), started.last()), (2, Some(&turns[1].started_at_ms)));
+        assert_eq!(statuses().await, [Cancelled, Completed, Completed]);
+        assert!(!now().await.queue_held && base.join("two.txt").exists());
+
+        // 再发一条也是继续，停住的排在它前面
+        let running = submit(&state, &session, "说到一半").await;
+        submit(&state, &session, "先排的").await;
+        stop(&running).await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(statuses().await[3..], [Cancelled, Queued]);
+        let last = submit(&state, &session, "记得什么").await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(statuses().await[3..], [Cancelled, Completed, Completed]);
+        let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert!(texts(&items, &last).0[0].ends_with("先排的"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_always_lands_on_the_turn_the_user_saw() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let stop = |turn: &Turn| {
+            call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id.clone() })
+        };
+        let status = |turn: &Turn| {
+            let id = turn.id.clone();
+            async { state.db.get_turn(id).await.unwrap().unwrap().status }
+        };
+
+        // 点下去的时候那一轮刚好做完，下一条还没开始：也要停住
+        let mut hit = false;
+        for _ in 0..20 {
+            let first = submit(&state, &session, "看看就行").await;
+            let second = submit(&state, &session, "看看就行").await;
+            let mut started = false;
+            let between = loop {
+                let active = state.runner.active_turns.lock().await;
+                match active.get(&session.id).map(|handle| &handle.turn_id) {
+                    Some(id) if *id == first.id => started = true,
+                    Some(_) => break None,
+                    None if started => break Some(active),
+                    None => {}
+                }
+                drop(active);
+                tokio::task::yield_now().await;
+            };
+            if let Some(active) = between {
+                // 拿着锁先把「停止」排上，松手之后它在下一条前面
+                let stopping = state.runner.stop_turn(&session.id, &first.id);
+                tokio::pin!(stopping);
+                assert!(futures_util::poll!(&mut stopping).is_pending());
+                drop(active);
+                assert!(!stopping.await);
+                wait_until_idle(&state, &session).await;
+                assert_eq!([status(&first).await, status(&second).await], [TurnStatus::Completed, TurnStatus::Queued]);
+                assert!(state.db.get_session(session.id.clone()).await.unwrap().unwrap().queue_held);
+                call(&state, RpcMethod::ResumeQueue { session_id: session.id.clone() }).await;
+                hit = true;
+            }
+            wait_until_idle(&state, &session).await;
+            assert_eq!(status(&second).await, TurnStatus::Completed);
+            if hit {
+                break;
+            }
+        }
+        assert!(hit, "never stopped between two turns");
+
+        // 从第一条还在做，到两条都做完，隔一会儿试一次：没做的一定是停住了，不会卡在队列里没人管
+        for delay in (0..80).step_by(4) {
+            let first = submit(&state, &session, "看看就行").await;
+            let second = submit(&state, &session, "看看就行").await;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            stop(&first).await;
+            wait_until_idle(&state, &session).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let held = state.db.get_session(session.id.clone()).await.unwrap().unwrap().queue_held;
+            let expected = if held { TurnStatus::Queued } else { TurnStatus::Completed };
+            assert_eq!(status(&second).await, expected, "stopped after {delay} ms");
+            // 停完再发，一定能接着做
+            let next = submit(&state, &session, "看看就行").await;
+            wait_until_idle(&state, &session).await;
+            assert_eq!([status(&second).await, status(&next).await], [TurnStatus::Completed; 2]);
+        }
+
+        // 晚到的「停止」不影响后面那一轮，也不会把它后面的停住
+        let done = submit(&state, &session, "看看就行").await;
+        wait_until_idle(&state, &session).await;
+        let running = submit(&state, &session, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        stop(&done).await;
+        assert_eq!(status(&running).await, TurnStatus::Running);
+        assert!(!state.db.get_session(session.id.clone()).await.unwrap().unwrap().queue_held);
+        stop(&running).await;
+        wait_until_idle(&state, &session).await;
+        // 后面没有排队的，就没有什么是停住的
+        assert!(!state.db.get_session(session.id.clone()).await.unwrap().unwrap().queue_held);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1644,6 +2088,7 @@ mod tests {
             provider_session_id: None,
             status: TurnStatus::Queued,
             created_at_ms: now_ms(),
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         };

@@ -279,6 +279,7 @@ impl DaemonClient {
         }
     }
 
+    /// 停下这一轮，排在它后面的消息也先停住
     pub async fn cancel_turn(
         &self,
         session_id: SessionId,
@@ -291,6 +292,14 @@ impl DaemonClient {
             })
             .await?
         {
+            RpcResponseData::Empty => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// 接着执行停住的队列
+    pub async fn resume_queue(&self, session_id: SessionId) -> Result<(), ClientError> {
+        match self.request(RpcMethod::ResumeQueue { session_id }).await? {
             RpcResponseData::Empty => Ok(()),
             _ => Err(ClientError::UnexpectedResponse),
         }

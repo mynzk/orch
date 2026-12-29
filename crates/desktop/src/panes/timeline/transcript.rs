@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::text::TextView;
 
 use super::activity::{clip, details, summarise, Activity, ActivityKind, ActivityState, Detail, EditDiff};
 use super::*;
@@ -256,6 +255,10 @@ impl TimelinePane {
 
     /// 这一轮真正开始的时间。排队的指令要等前面几轮结束，等待的时间不算
     fn started_at(&self, turn: &Turn) -> i64 {
+        if let Some(at) = turn.started_at_ms {
+            return at;
+        }
+        // 旧版 daemon 不说，按前面几轮都结束的时候算
         self.turns
             .iter()
             .filter(|other| other.id != turn.id && other.created_at_ms <= turn.created_at_ms)
@@ -270,6 +273,7 @@ impl TimelinePane {
             .finished_at_ms
             .map(|end| format!("用时 {}", format_duration(end - self.started_at(turn), "分钟")));
         let state = match turn.status {
+            TurnStatus::Queued if self.queue_held() => "已暂停",
             TurnStatus::Queued => "排队中",
             TurnStatus::Running => "运行中…",
             TurnStatus::WaitingApproval => &format!("{}…", self.waiting_for(turn)),
@@ -356,6 +360,8 @@ impl TimelinePane {
     fn hold_position(&mut self, cx: &mut Context<Self>) {
         self.follow_bottom = false;
         self.hold_until = Some(std::time::Instant::now() + HOLD_AFTER_TOGGLE);
+        // 收起一大段之后，本来很远的会到眼前
+        self.drawn = Drawn::default();
         cx.notify();
     }
 
@@ -703,7 +709,7 @@ impl TimelinePane {
         item: &TimelineItem,
         diff: Option<Rc<EditDiff>>,
         details: Vec<Detail>,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
@@ -742,7 +748,7 @@ impl TimelinePane {
                 Detail::Markdown(text) => div()
                     .px_3()
                     .py_2()
-                    .child(Self::markdown(format!("thinking-{id}"), text, cx))
+                    .child(self.markdown(id, &text, cx))
                     .into_any_element(),
                 Detail::Text { label, body } => v_flex()
                     .px_3()
@@ -789,18 +795,11 @@ impl TimelinePane {
             .into_any_element()
     }
 
-    pub(super) fn markdown(id: String, text: String, cx: &App) -> TextView {
-        let code_color = if cx.theme().mode.is_dark() { rgb(0xE8A27A) } else { rgb(0xB4531F) };
-        TextView::markdown(SharedString::from(id), text)
-            .selectable(true)
-            .inline_code_style(StyleRefinement::default().text_color(code_color).bg(cx.theme().muted))
-    }
-
     fn render_item(&self, item: &TimelineItem, cx: &mut Context<Self>) -> AnyElement {
         match &item.payload {
             TimelineItemPayload::AssistantText { text, .. } => div()
                 .text_sm()
-                .child(Self::markdown(format!("md-{}", item.id.as_str()), text.clone(), cx))
+                .child(self.markdown(item.id.as_str(), text, cx))
                 .into_any_element(),
             TimelineItemPayload::ApprovalRequest { approval_id, plan: Some(plan), .. } => {
                 self.render_plan(approval_id, plan, cx)

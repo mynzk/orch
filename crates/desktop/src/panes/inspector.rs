@@ -343,6 +343,8 @@ pub struct InspectorPane {
     files: Vec<DiffFile>,
     /// 正在向 daemon 要改动
     loading: bool,
+    /// 上一次没能要到的原因
+    failed: Option<SharedString>,
     /// 项目目录不是 Git 仓库，没有改动可看
     not_git: bool,
     /// 任务还没有检查点，「上一轮改动」无从比起
@@ -367,7 +369,7 @@ impl EventEmitter<InspectorEvent> for InspectorPane {}
 
 impl InspectorPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选文件…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选文件…").clean_on_escape());
         let sub = cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
@@ -381,6 +383,7 @@ impl InspectorPane {
             scope: DiffScope::Uncommitted,
             files: Vec::new(),
             loading: false,
+            failed: None,
             not_git: false,
             no_checkpoint: false,
             rows: Vec::new(),
@@ -398,6 +401,10 @@ impl InspectorPane {
         }
     }
 
+    pub fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.filter.read(cx).focus_handle(cx)
+    }
+
     pub fn set_snapshot(
         &mut self,
         session: Option<Session>,
@@ -405,6 +412,7 @@ impl InspectorPane {
         cx: &mut Context<Self>,
     ) {
         self.loading = session.is_some();
+        self.failed = None;
         self.session = session;
         self.turns = turns;
         // 换了任务，或者那一轮已经被回退掉了
@@ -446,6 +454,8 @@ impl InspectorPane {
             changed = true;
         }
         if changed {
+            // 打断纠偏会插到排队的前面
+            self.turns.sort_by_key(|turn| turn.created_at_ms);
             cx.notify();
         }
     }
@@ -494,6 +504,7 @@ impl InspectorPane {
         self.files = files;
         self.highlights.borrow_mut().files.clear();
         self.loading = false;
+        self.failed = None;
         if self
             .selected_file
             .as_ref()
@@ -504,6 +515,21 @@ impl InspectorPane {
         // 任务每跑完一轮都会刷新一次，尽量停在原来看的位置
         self.rebuild_rows(true);
         cx.notify();
+    }
+
+    /// 没能要到改动。原来那份还在的话接着显示
+    pub fn set_diff_failed(&mut self, reason: String, scope: DiffScope, cx: &mut Context<Self>) {
+        if scope != self.scope {
+            return;
+        }
+        self.loading = false;
+        self.failed = Some(format!("没能读取改动：{reason}").into());
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn diff_error(&self) -> Option<SharedString> {
+        self.failed.clone()
     }
 
     fn rebuild_rows(&mut self, keep_scroll: bool) {
@@ -600,6 +626,7 @@ impl InspectorPane {
         self.no_checkpoint = false;
         self.selected_file = None;
         self.loading = true;
+        self.failed = None;
         self.rebuild_rows(false);
         cx.emit(InspectorEvent::RefreshDiff(session_id));
         cx.notify();
@@ -933,9 +960,17 @@ impl InspectorPane {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
-                    .text_color(muted_fg)
-                    .child(if self.loading { "读取中…" } else { "" }),
+                    .map(|el| match &self.failed {
+                        _ if self.loading => el.text_color(muted_fg).child("读取中…"),
+                        // 没有原来那份可看时，原因写在下面的正中间
+                        Some(reason) if !self.files.is_empty() => {
+                            el.text_color(cx.theme().danger).child(reason.clone())
+                        }
+                        _ => el,
+                    }),
             )
             .child(
                 Button::new("refresh-diff")
@@ -953,22 +988,24 @@ impl InspectorPane {
                     })),
             );
 
-        let empty = if self.not_git {
-            Some("这个项目不是 Git 仓库，无法显示改动")
+        let empty: Option<SharedString> = if self.not_git {
+            Some("这个项目不是 Git 仓库，无法显示改动".into())
         } else if self.no_checkpoint {
-            Some(match &self.scope {
+            Some(SharedString::from(match &self.scope {
                 DiffScope::Turn(_) => "这一轮的快照已经不在了，看不到当时的改动",
                 _ => "这个任务还没有检查点，跑完一轮之后再来看",
-            })
+            }))
         } else if self.files.is_empty() && self.loading {
-            Some("正在读取改动…")
+            Some("正在读取改动…".into())
+        } else if let Some(reason) = self.failed.clone().filter(|_| self.files.is_empty()) {
+            Some(reason)
         } else if self.files.is_empty() {
-            Some(match &self.scope {
+            Some(SharedString::from(match &self.scope {
                 DiffScope::Uncommitted => "没有未提交的改动",
                 DiffScope::Branch => "这个分支相对主分支没有改动",
                 DiffScope::LastTurn => "上一轮开始之后没有改动文件",
                 DiffScope::Turn(_) => "这一轮没有改动文件",
-            })
+            }))
         } else {
             None
         };
@@ -1110,9 +1147,10 @@ impl InspectorPane {
                     .p_3()
                     .gap_2()
                     .child(heading("工作目录"))
-                    .child(value(session.worktree_path.clone().unwrap_or_else(|| {
-                        "直接在项目目录里工作（没有使用独立 Worktree）".into()
-                    })))
+                    .child(value(match &session.worktree_path {
+                        Some(_) => session.workdir("").to_string_lossy().into_owned(),
+                        None => "直接在项目目录里工作（没有使用独立 Worktree）".into(),
+                    }))
                     .when_some(resume, |el, command| {
                         el.child(div().pt_2().child(heading("在终端里接着这个任务")))
                             .child(value(command))
@@ -1508,12 +1546,14 @@ mod tests {
             reasoning_effort: String::new(),
             access_mode: "manual".into(),
             worktree_path: None,
+            worktree_subdir: None,
             provider_session_id: None,
             status: agent_protocol::SessionStatus::Idle,
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
             background: Vec::new(),
+            queue_held: false,
         };
         let refresh = format!("RefreshDiff({:?})", session.id);
         let files = vec![file("a.rs", &[(DiffLineKind::Added, "+one")])];

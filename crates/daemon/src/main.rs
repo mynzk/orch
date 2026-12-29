@@ -7,11 +7,13 @@ mod runner;
 mod server;
 mod user_env;
 
+use std::io::{IsTerminal as _, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -22,13 +24,28 @@ use crate::db::Database;
 use crate::handler::AppState;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    // 由应用拉起时，输出都写进日志文件，不要带颜色。
+    // 磁盘满了日志会写不进去，这时默认会改往 stderr 报错，那也是同一个文件，写不进去就崩溃了
     tracing_subscriber::fmt()
+        .with_ansi(std::io::stdout().is_terminal())
+        .log_internal_errors(false)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
+    match serve().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // 应用从日志里取这最后一行，告诉用户后台服务为什么没起来
+            let _ = writeln!(std::io::stderr(), "Error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve() -> Result<()> {
     // 一启动就算：之后磁盘上的文件可能被新版本覆盖，那时再算就成了别人的指纹
     let build = std::env::current_exe()
         .ok()
@@ -38,10 +55,12 @@ async fn main() -> Result<()> {
     tokio::spawn(user_env::vars());
 
     let data_dir = resolve_data_dir()?;
-    std::fs::create_dir_all(&data_dir)?;
+    std::fs::create_dir_all(&data_dir).with_context(|| format!("建不了数据目录 {}", data_dir.display()))?;
 
-    let token = load_or_create_token(&data_dir.join("daemon.token"))?;
-    let db = Database::open(&data_dir.join("state.db"))?;
+    let token_path = data_dir.join("daemon.token");
+    let token = load_or_create_token(&token_path).with_context(|| format!("写不了 {}", token_path.display()))?;
+    let db_path = data_dir.join("state.db");
+    let db = Database::open(&db_path).with_context(|| format!("打不开数据库 {}", db_path.display()))?;
     let bus = EventBus::new(db.clone());
     let runner = crate::runner::TurnRunner::new(db.clone(), bus.clone());
     let state = Arc::new(AppState {
@@ -65,13 +84,14 @@ async fn main() -> Result<()> {
 
     // 先占住端口再收尾：端口被占说明已经有一个 daemon 在跑，它手上的任务不能动。
     // 这期间连上来的客户端会排着，等收完尾再处理
-    let listener = TcpListener::bind(addr).await?;
+    let listener = TcpListener::bind(addr).await.with_context(|| format!("用不了端口 {addr}"))?;
     match state.runner.close_unfinished().await {
         Ok(0) => {}
         Ok(turns) => info!("closed {turns} turns left unfinished by the previous daemon"),
         // 只是旧任务的状态不对，不影响使用
         Err(e) => warn!("could not close turns left unfinished by the previous daemon: {e:#}"),
     }
+    tokio::spawn(handler::keep_tidy(state.clone()));
     server::run(listener, state).await
 }
 

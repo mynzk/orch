@@ -12,8 +12,9 @@ use gpui_kit::component::{
     button::ButtonVariant,
     h_flex,
     notification::Notification,
-    v_flex, ActiveTheme as _, IconName, Sizable as _, TitleBar, WindowExt as _,
+    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
 };
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -29,6 +30,9 @@ actions!(agent_orch, [FocusComposer, CancelActiveTurn, NewTask, OpenSettings, To
 /// 自绘标题栏（侧边栏顶部与主区域顶部）的统一高度
 pub const HEADER_HEIGHT: Pixels = px(44.);
 
+/// 连不上后台多久之后才说原因。刚断开时多半马上就好，比如它还在启动
+const OFFLINE_GRACE: Duration = Duration::from_secs(1);
+
 /// 消息为什么没发出去，接在「消息」两个字后面读
 fn unsent_reason(error: &ClientError) -> String {
     match error {
@@ -39,6 +43,16 @@ fn unsent_reason(error: &ClientError) -> String {
         }
         ClientError::Rpc(error) => format!("没有发出去：{}", error.message),
         other => format!("没有发出去：{other}"),
+    }
+}
+
+/// 一个请求没有成功的原因，接在「没能…：」后面
+fn failure_reason(error: ClientError) -> String {
+    match error {
+        ClientError::Rpc(error) => error.message,
+        ClientError::NotConnected => "还没连上后台服务".into(),
+        ClientError::Disconnected | ClientError::Timeout => "后台服务没有回应".into(),
+        other => other.to_string(),
     }
 }
 
@@ -88,6 +102,8 @@ pub struct WorkspaceView {
     tokio_rt: Arc<tokio::runtime::Runtime>,
     focus_handle: FocusHandle,
     connection_state: ConnectionState,
+    /// 从什么时候起没连着后台
+    offline_since: Option<Instant>,
     /// None 表示正处于「新建任务」草稿页
     active_session_id: Option<SessionId>,
     /// 正在加载任务的对话：第几次加载，以及这期间收到、要等加载完再应用的更新
@@ -154,7 +170,11 @@ impl WorkspaceView {
                     this.sidebar_open = false;
                     cx.notify();
                 }
-                SidebarEvent::SelectSession(sid) => this.select_session(sid.clone(), cx),
+                SidebarEvent::SelectSession(sid) => {
+                    this.select_session(sid.clone(), cx);
+                    // 点过去就能接着写
+                    this.focus_composer(window, cx);
+                }
                 SidebarEvent::RenameSession(sid, title) => {
                     this.rename_session(sid.clone(), title.clone(), cx)
                 }
@@ -249,15 +269,7 @@ impl WorkspaceView {
                 session_id,
                 turn_id,
             } => {
-                let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
-                let sid = session_id.clone();
-                let tid = turn_id.clone();
-                cx.spawn(async move |_, _| {
-                    let _ =
-                        run_on_tokio(&rt, async move { client.cancel_turn(sid, tid).await }).await;
-                })
-                .detach();
+                this.stop_turn(session_id.clone(), turn_id.clone(), window, cx);
             }
             TimelineEvent::RewindToTurn {
                 session_id,
@@ -277,11 +289,20 @@ impl WorkspaceView {
                 let m = model.clone();
                 let e = reasoning_effort.clone();
                 let a = access_mode.clone();
-                cx.spawn(async move |_, _| {
-                    let _ = run_on_tokio(&rt, async move {
+                cx.spawn_in(window, async move |this, cx| {
+                    let updated = run_on_tokio(&rt, async move {
                         client.update_session_config(sid, m, e, a).await
                     })
                     .await;
+                    let Err(e) = updated else {
+                        return;
+                    };
+                    // 菜单里不能还显示着没生效的：用户会以为 Agent 改文件前会来问
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        ws.timeline.update(cx, |tl, cx| tl.restore_config(cx));
+                        let message = format!("没能改设置：{}", failure_reason(e));
+                        window.push_notification(Notification::error(message), cx);
+                    });
                 })
                 .detach();
             }
@@ -295,12 +316,25 @@ impl WorkspaceView {
                     let _ = this.update_in(cx, |ws, window, cx| {
                         ws.timeline.update(cx, |tl, cx| tl.finish_stopping_background(&sid, cx));
                         if let Err(e) = stopped {
-                            let reason = match e {
-                                ClientError::Rpc(error) => error.message,
-                                other => other.to_string(),
-                            };
-                            window.push_notification(Notification::error(format!("没能停止：{reason}")), cx);
+                            let message = format!("没能停止：{}", failure_reason(e));
+                            window.push_notification(Notification::error(message), cx);
                         }
+                    });
+                })
+                .detach();
+            }
+            TimelineEvent::ResumeQueue(session_id) => {
+                let client = this.client.clone();
+                let rt = this.tokio_rt.clone();
+                let sid = session_id.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let resumed = run_on_tokio(&rt, async move { client.resume_queue(sid).await }).await;
+                    let Err(e) = resumed else {
+                        return;
+                    };
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        let message = format!("没能继续：{}", failure_reason(e));
+                        window.push_notification(Notification::error(message), cx);
                     });
                 })
                 .detach();
@@ -392,11 +426,13 @@ impl WorkspaceView {
         });
 
         let connection_state = client.connection_state().borrow().clone();
+        let connected = matches!(connection_state, ConnectionState::Connected { .. });
         let ws = Self {
             client,
             tokio_rt,
             focus_handle: cx.focus_handle(),
             connection_state,
+            offline_since: (!connected).then(Instant::now),
             active_session_id: None,
             loading: None,
             loads: 0,
@@ -421,10 +457,16 @@ impl WorkspaceView {
         };
 
         ws.sync_connection_indicator(cx);
-        if matches!(ws.connection_state, ConnectionState::Connected { .. }) {
+        if connected {
             ws.load_initial_data(cx);
         }
+        // 一打开就能写；没有焦点的话，快捷键也都没有反应
+        ws.focus_composer(window, cx);
         ws
+    }
+
+    fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline.update(cx, |tl, cx| tl.focus_composer(window, cx));
     }
 
     fn sync_connection_indicator(&self, cx: &mut Context<Self>) {
@@ -435,7 +477,7 @@ impl WorkspaceView {
                 ..
             } => (
                 cx.theme().warning,
-                "Daemon 是旧版本，任务和它们留在后台的命令都结束后，重开应用即可更新".to_string(),
+                "Daemon 是旧版本，任务、暂停的消息和留在后台的命令都结束后，重开应用即可更新".to_string(),
             ),
             ConnectionState::Connected { .. } => (cx.theme().success, "Daemon 已连接".to_string()),
             ConnectionState::Connecting => (cx.theme().warning, "正在连接 Daemon…".to_string()),
@@ -447,22 +489,83 @@ impl WorkspaceView {
             }
         };
         let text = SharedString::from(text);
+        let problem = self.connection_problem();
         self.settings
-            .update(cx, |st, cx| st.set_connection(color, text.clone(), cx));
+            .update(cx, |st, cx| st.set_connection(color, text.clone(), problem, cx));
         self.sidebar
             .update(cx, |sb, cx| sb.set_connection(color, text, cx));
+    }
+
+    /// 为什么连不上后台
+    fn connection_problem(&self) -> Option<SharedString> {
+        match &self.connection_state {
+            ConnectionState::Reconnecting { reason, .. } => Some(reason.clone().into()),
+            _ => None,
+        }
+    }
+
+    /// 连不上后台时，在对话上方说明原因。侧边栏可能收着，那里的状态也写不下
+    fn render_connection_problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        self.offline_since.filter(|since| since.elapsed() >= OFFLINE_GRACE)?;
+        let problem = self.connection_problem()?;
+        let warning = cx.theme().warning;
+        let logs = DesktopSettings::data_dir(cx).map(|dir| agent_client::log_dir(&dir));
+        Some(
+            h_flex()
+                .id("connection-problem")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(problem.clone())
+                .flex_shrink_0()
+                .mx_4()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(warning.opacity(0.5))
+                .bg(warning.opacity(0.1))
+                .text_sm()
+                .child(Icon::new(Lucide::TriangleAlert).small().flex_shrink_0().text_color(warning))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child("连不上后台服务，正在自动重试")
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(problem)),
+                )
+                .when_some(logs, |el, logs| {
+                    el.child(
+                        Button::new("open-logs")
+                            .ghost()
+                            .xsmall()
+                            .label("查看日志")
+                            .on_click(move |_, _, cx| cx.open_with_system(&logs)),
+                    )
+                }),
+        )
     }
 
     fn apply_batch(&mut self, mut batch: UiBatch, cx: &mut Context<Self>) {
         if let Some(st) = batch.connection_state.take() {
             let just_connected = matches!(st, ConnectionState::Connected { .. })
                 && !matches!(self.connection_state, ConnectionState::Connected { .. });
+            self.offline_since = match st {
+                ConnectionState::Connected { .. } => None,
+                _ => self.offline_since.or_else(|| Some(Instant::now())),
+            };
             self.connection_state = st;
             self.sync_connection_indicator(cx);
+            cx.notify();
             if just_connected {
                 self.load_initial_data(cx);
-                if let Some(sid) = self.active_session_id.clone().filter(|_| self.load_failed) {
-                    self.select_session(sid, cx);
+                match self.active_session_id.clone() {
+                    Some(sid) if self.load_failed => self.select_session(sid, cx),
+                    // 断开的时候可能没要到，或者漏掉了变化
+                    Some(sid) if self.loading.is_none() => self.refresh_diff(sid, cx),
+                    _ => {}
                 }
             }
         }
@@ -666,12 +769,8 @@ impl WorkspaceView {
             }
             (Err(e), edit) => {
                 let action = if edit.is_some() { "修改" } else { "删除" };
-                let reason = match e {
-                    ClientError::Rpc(error) => error.message,
-                    ClientError::NotConnected => "还没连上后台服务".into(),
-                    other => other.to_string(),
-                };
-                window.push_notification(Notification::error(format!("没能{action}：{reason}")), cx);
+                let message = format!("没能{action}：{}", failure_reason(e));
+                window.push_notification(Notification::error(message), cx);
             }
         }
     }
@@ -682,21 +781,30 @@ impl WorkspaceView {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            // 第一次还要等用户的 shell 启动完，慢的话会超时；daemon 那边没有停，再问就是接着等。
-            // 断线不用管，重新连上之后会再来一遍
-            let providers = run_on_tokio(&rt, async move {
-                let mut providers = client.discover_providers().await;
-                for _ in 0..3 {
-                    if !matches!(providers, Err(ClientError::Timeout)) {
-                        break;
+            let ask = async || {
+                let client = client.clone();
+                // 第一次还要等用户的 shell 启动完，慢的话会超时；daemon 那边没有停，再问就是接着等。
+                // 断线不用管，重新连上之后会再来一遍
+                let answer = run_on_tokio(&rt, async move {
+                    let mut providers = client.discover_providers().await;
+                    for _ in 0..3 {
+                        if !matches!(providers, Err(ClientError::Timeout)) {
+                            break;
+                        }
+                        providers = client.discover_providers().await;
                     }
-                    providers = client.discover_providers().await;
-                }
-                providers
-            })
-            .await;
-            match providers {
-                Ok(providers) => {
+                    providers
+                });
+                answer.await.inspect_err(|e| tracing::warn!("failed to load providers: {e}")).ok()
+            };
+            let mut shown = Vec::new();
+            // 有没找到的就再问一次：可能是刚装上的，这一次 daemon 会等到用户的 shell 重新答复
+            for _ in 0..2 {
+                let Some(providers) = ask().await else {
+                    return;
+                };
+                let available: Vec<bool> = providers.iter().map(|provider| provider.available).collect();
+                if available != shown {
                     let _ = this.update(cx, |ws, cx| {
                         ws.settings
                             .update(cx, |st, cx| st.set_providers(providers.clone(), cx));
@@ -704,7 +812,10 @@ impl WorkspaceView {
                             .update(cx, |tl, cx| tl.set_providers(providers, cx));
                     });
                 }
-                Err(e) => tracing::warn!("failed to load providers: {e}"),
+                if available.iter().all(|available| *available) {
+                    return;
+                }
+                shown = available;
             }
         })
         .detach();
@@ -745,7 +856,9 @@ impl WorkspaceView {
                     ws.initialized = true;
                     // 启动时回到最近活动的任务，点通知进来的打开那一个；一个任务都没有则停在新建页
                     let wanted = ws.open_when_loaded.take().filter(|sid| ws.sessions_cache.contains_key(sid));
-                    if wanted.is_some() || !active_exists {
+                    // 已经开始写新任务的，不要把人带走
+                    let writing = ws.timeline.read(cx).is_writing(cx);
+                    if wanted.is_some() || (!active_exists && !writing) {
                         let latest = || sessions.iter().max_by_key(|s| s.updated_at_ms).map(|s| s.id.clone());
                         if let Some(sid) = wanted.or_else(latest) {
                             ws.select_session(sid, cx);
@@ -803,6 +916,9 @@ impl WorkspaceView {
         // 建任务时还没有提问，返回的会话标题为空；这里按同一规则先填上，
         // 免得它晚于 daemon 推来的带标题会话写入缓存时把标题冲掉
         let title = agent_protocol::title_from_prompt(&prompt);
+        // 不用独立 Worktree 的马上就能建好，不用说
+        let creating = use_worktree
+            .then(|| self.timeline.update(cx, |tl, cx| tl.start_creating(prompt.clone(), cx)));
         cx.spawn_in(window, async move |this, cx| {
             let created = run_on_tokio(&rt, async move {
                 let mut sess = client
@@ -826,27 +942,33 @@ impl WorkspaceView {
             })
             .await;
 
-            let _ = this.update_in(cx, |ws, window, cx| match created {
-                Ok((sess, sent)) => {
-                    let failed = sent.err().map(|e| (message, e));
-                    ws.open_new_task(sess, failed, window, cx)
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if let Some(id) = creating {
+                    ws.timeline.update(cx, |tl, cx| tl.finish_creating(id, cx));
                 }
-                Err(e) => {
-                    let reason = match e {
-                        // 没收到应答的是「新建任务」，消息本身还没有发
-                        ClientError::Disconnected | ClientError::Timeout => {
-                            "没有发出去：后台服务没有回应。任务可能已经建好，但还是空的".into()
-                        }
-                        e => unsent_reason(&e),
-                    };
-                    ws.return_unsent(None, message, reason, window, cx)
+                match created {
+                    Ok((sess, sent)) => {
+                        let failed = sent.err().map(|e| (message, e));
+                        ws.open_new_task(sess, failed, window, cx)
+                    }
+                    Err(e) => {
+                        let reason = match e {
+                            // 没收到应答的是「新建任务」，消息本身还没有发
+                            ClientError::Disconnected | ClientError::Timeout => {
+                                "没有发出去：后台服务没有回应。任务可能已经建好，但还是空的".into()
+                            }
+                            e => unsent_reason(&e),
+                        };
+                        ws.return_unsent(None, message, reason, window, cx)
+                    }
                 }
             });
         })
         .detach();
     }
 
-    /// 任务建好了，打开它。第一条消息没跟上时，留在这个任务里重发
+    /// 任务建好了，打开它。第一条消息没跟上时，留在这个任务里重发。
+    /// 等的时候用户已经去看别的任务了，就不打开：可能正写到一半，后半句会写到新任务里去
     fn open_new_task(
         &mut self,
         sess: Session,
@@ -857,8 +979,10 @@ impl WorkspaceView {
         let sid = sess.id.clone();
         self.sessions_cache.insert(sid.clone(), sess.clone());
         self.sidebar.update(cx, |sb, cx| sb.upsert_session(sess.clone(), cx));
-        self.timeline.update(cx, |tl, cx| tl.carry_draft_into(&sid, cx));
-        self.select_session(sid.clone(), cx);
+        if self.active_session_id.is_none() {
+            self.timeline.update(cx, |tl, cx| tl.carry_draft_into(&sid, cx));
+            self.select_session(sid.clone(), cx);
+        }
         if let Some((message, e)) = failed {
             self.return_unsent(Some(sid), message, unsent_reason(&e), window, cx);
         }
@@ -943,7 +1067,6 @@ impl WorkspaceView {
                         });
                         ws.inspector
                             .update(cx, |ins, cx| ins.set_snapshot(sess_meta, turns, cx));
-                        ws.refresh_diff(sid_diff, cx);
                     }
                     Err(e) => {
                         ws.load_failed = true;
@@ -957,6 +1080,8 @@ impl WorkspaceView {
                         ws.timeline.update(cx, |tl, cx| tl.set_load_error(Some(reason.into()), cx));
                     }
                 }
+                // 对话没加载出来也要问：不然审阅面板会一直停在「正在读取改动…」
+                ws.refresh_diff(sid_diff, cx);
                 for batch in pending {
                     ws.apply_conversation(batch, cx);
                 }
@@ -1005,26 +1130,28 @@ impl WorkspaceView {
         let scope = self.inspector.read(cx).scope();
         cx.spawn(async move |this, cx| {
             let (sid, requested) = (session_id.clone(), scope.clone());
-            if let Ok((files, summary)) = run_on_tokio(&rt, async move {
-                client.get_session_diff(sid, requested).await
-            })
-            .await
-            {
-                let _ = this.update(cx, |ws, cx| {
-                    // 等结果的时候换了任务或换了范围，这份就过时了
-                    if ws.active_session_id.as_ref() != Some(&session_id)
-                        || ws.inspector.read(cx).scope() != scope
-                    {
+            let diff = run_on_tokio(&rt, async move { client.get_session_diff(sid, requested).await }).await;
+            let _ = this.update(cx, |ws, cx| {
+                // 等结果的时候换了任务或换了范围，这份就过时了
+                if ws.active_session_id.as_ref() != Some(&session_id)
+                    || ws.inspector.read(cx).scope() != scope
+                {
+                    return;
+                }
+                let (files, summary) = match diff {
+                    Ok(diff) => diff,
+                    Err(e) => {
+                        ws.inspector.update(cx, |ins, cx| ins.set_diff_failed(failure_reason(e), scope, cx));
                         return;
                     }
-                    ws.diff_stat = Some(files.iter().fold((0, 0), |(add, del), f| {
-                        (add + f.additions, del + f.deletions)
-                    }));
-                    ws.inspector
-                        .update(cx, |ins, cx| ins.set_diff(files, summary, scope, cx));
-                    cx.notify();
-                });
-            }
+                };
+                ws.diff_stat = Some(files.iter().fold((0, 0), |(add, del), f| {
+                    (add + f.additions, del + f.deletions)
+                }));
+                ws.inspector
+                    .update(cx, |ins, cx| ins.set_diff(files, summary, scope, cx));
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1058,17 +1185,23 @@ impl WorkspaceView {
     fn create_project(&self, name: String, root_path: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
+        let handle = self.window;
         cx.spawn(async move |this, cx| {
-            if let Ok(proj) = run_on_tokio(&rt, async move {
-                client.create_project(name, root_path).await
-            })
-            .await
-            {
-                let _ = this.update(cx, |ws, cx| {
-                    // 新项目加进来后直接停在新建任务页，并预选它
-                    ws.enter_draft(Some(proj.id), cx);
-                    ws.load_initial_data(cx);
-                });
+            let created = run_on_tokio(&rt, async move { client.create_project(name, root_path).await }).await;
+            match created {
+                Ok(proj) => {
+                    let _ = this.update(cx, |ws, cx| {
+                        // 新项目加进来后直接停在新建任务页，并预选它
+                        ws.enter_draft(Some(proj.id), cx);
+                        ws.load_initial_data(cx);
+                    });
+                }
+                Err(e) => {
+                    let message = format!("没能打开这个文件夹：{}", failure_reason(e));
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.push_notification(Notification::error(message), cx);
+                    });
+                }
             }
         })
         .detach();
@@ -1468,14 +1601,30 @@ impl WorkspaceView {
             self.close_settings(window, cx);
             return;
         }
-        if let Some((sid, tid)) = self.timeline.read(cx).active_running_turn() {
-            let client = self.client.clone();
-            let rt = self.tokio_rt.clone();
-            cx.spawn(async move |_, _| {
-                let _ = run_on_tokio(&rt, async move { client.cancel_turn(sid, tid).await }).await;
-            })
-            .detach();
+        // 在搜索框里按 Esc 是不搜了，不是要停下 Agent。有字时先由输入框清空，清空了才轮到这里
+        let searching = [self.sidebar.read(cx).search_focus(cx), self.inspector.read(cx).filter_focus(cx)];
+        if searching.iter().any(|focus| focus.is_focused(window)) {
+            self.focus_composer(window, cx);
+            return;
         }
+        if let Some((sid, tid)) = self.timeline.read(cx).active_running_turn() {
+            self.stop_turn(sid, tid, window, cx);
+        }
+    }
+
+    fn stop_turn(&self, session_id: SessionId, turn_id: TurnId, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let rt = self.tokio_rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let stopped = run_on_tokio(&rt, async move { client.cancel_turn(session_id, turn_id).await }).await;
+            if let Err(e) = stopped {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    let message = format!("没能停止：{}", failure_reason(e));
+                    window.push_notification(Notification::error(message), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// 主区域顶部的标题栏：任务标题 + 改动统计 + 右侧面板开关
@@ -1665,6 +1814,7 @@ impl Render for WorkspaceView {
                             .min_w_0()
                             .h_full()
                             .child(self.render_header(cx))
+                            .children(self.render_connection_problem(cx))
                             .child(
                                 h_flex()
                                     .flex_1()
@@ -1734,12 +1884,14 @@ mod tests {
             reasoning_effort: String::new(),
             access_mode: "manual".into(),
             worktree_path: None,
+            worktree_subdir: None,
             provider_session_id: None,
             status: SessionStatus::Idle,
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
             background: Vec::new(),
+            queue_held: false,
         }
     }
 
@@ -1786,6 +1938,7 @@ mod tests {
             provider_session_id: None,
             status,
             created_at_ms: 0,
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         };
@@ -1846,6 +1999,7 @@ mod tests {
             provider_session_id: None,
             status,
             created_at_ms: 0,
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         };
@@ -2152,6 +2306,222 @@ mod tests {
         assert_eq!(timeline.read_with(cx, |tl, _| tl.load_error()), None);
     }
 
+    fn frame<R>(window: WindowHandle<Root>, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let out = cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let out = act(window, cx);
+            window.render_frame(cx);
+            out
+        });
+        cx.run_until_parked();
+        out.unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn typing_always_lands_in_the_composer(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        cx.update(|cx| cx.bind_keys(crate::key_bindings()));
+        let (timeline, sidebar) = workspace.read_with(cx, |ws, _| (ws.timeline.clone(), ws.sidebar.clone()));
+        let write = |cx: &mut TestAppContext, text: &'static str| {
+            frame(window, cx, |window, cx| window.input(text, cx));
+            timeline.read_with(cx, |tl, cx| tl.written(cx))
+        };
+        // 刚打开；快捷键也有反应
+        assert_eq!(write(cx, "你好"), "你好");
+        frame(window, cx, |window, cx| window.press("secondary-,", cx));
+        assert!(workspace.read_with(cx, |ws, _| ws.settings_open));
+        frame(window, cx, |window, cx| window.press("escape", cx));
+
+        // 点了侧边栏里的任务
+        let sess = task("一", &ProjectId::new());
+        workspace.update(cx, |ws, cx| ws.apply_session_update(sess.clone(), cx));
+        frame(window, cx, |window, cx| {
+            let search = sidebar.read(cx).search_focus(cx);
+            window.focus(&search, cx);
+            sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::SelectSession(sess.id.clone())));
+        });
+        assert_eq!(timeline.read_with(cx, |tl, _| tl.shown_session().cloned()), Some(sess.id.clone()));
+        assert_eq!(write(cx, "接着做"), "接着做");
+        // 新建任务页下面的选项
+        frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| ws.start_new_task(window, cx)));
+        frame(window, cx, |window, cx| window.click("toggle-worktree", cx));
+        assert_eq!(write(cx, "，世界"), "你好，世界");
+    }
+
+    #[gpui_kit::test]
+    fn escape_in_a_search_box_does_not_stop_the_agent(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        cx.update(|cx| cx.bind_keys(crate::key_bindings()));
+        let sess = Session { status: SessionStatus::Running, ..task("一", &ProjectId::new()) };
+        let turn = Turn {
+            id: TurnId::new(),
+            session_id: sess.id.clone(),
+            user_prompt: String::new(),
+            attachments: vec![],
+            checkpoint_ref: None,
+            provider_session_id: None,
+            status: TurnStatus::Running,
+            created_at_ms: 0,
+            started_at_ms: None,
+            finished_at_ms: None,
+            changes: None,
+        };
+        let (timeline, sidebar, inspector) = workspace.update(cx, |ws, cx| {
+            ws.apply_session_update(sess.clone(), cx);
+            ws.select_session(sess.id.clone(), cx);
+            ws.inspector_open = true;
+            (ws.timeline.clone(), ws.sidebar.clone(), ws.inspector.clone())
+        });
+        wait_until(window, cx, &|_, cx| workspace.read(cx).load_failed);
+        timeline.update(cx, |tl, cx| tl.set_session_snapshot(Some(sess.clone()), vec![turn], vec![], cx));
+        let file = agent_protocol::DiffFile {
+            path: "a.rs".into(),
+            status: "modified".into(),
+            additions: 1,
+            deletions: 0,
+            lines: vec![],
+            binary: false,
+            truncated: false,
+        };
+        inspector.update(cx, |ins, cx| ins.set_diff(vec![file], String::new(), ins.scope(), cx));
+        // 连不上后台，所以每次要停下它都会弹一条「没能停止」
+        let press = |cx: &mut TestAppContext| {
+            frame(window, cx, |window, cx| window.press("escape", cx));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(5));
+                frame(window, cx, |_, _| {});
+            }
+            frame(window, cx, |window, cx| window.notifications(cx).len())
+        };
+        let boxes = cx.read(|cx| [sidebar.read(cx).search_focus(cx), inspector.read(cx).filter_focus(cx)]);
+        for (nth, focus) in boxes.iter().enumerate() {
+            frame(window, cx, |window, cx| {
+                window.focus(focus, cx);
+                window.input("abc", cx);
+            });
+            // 先清空，再离开，都不会停下它；之后才是停止
+            assert_eq!(press(cx), nth);
+            assert!(frame(window, cx, |window, _| focus.is_focused(window)));
+            assert_eq!(press(cx), nth);
+            assert!(!frame(window, cx, |window, _| focus.is_focused(window)));
+            assert_eq!(press(cx), nth + 1);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_request_that_fails_says_so(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let sess = task("一", &ProjectId::new());
+        let (timeline, inspector) = workspace.update(cx, |ws, cx| {
+            ws.apply_session_update(sess.clone(), cx);
+            ws.select_session(sess.id.clone(), cx);
+            (ws.timeline.clone(), ws.inspector.clone())
+        });
+        wait_until(window, cx, &|_, cx| workspace.read(cx).load_failed);
+        // 对话没加载出来，改动也不会一直停在「正在读取」
+        wait_until(window, cx, &|_, cx| inspector.read(cx).diff_error().is_some());
+        let notices = |window: &mut Window, cx: &mut App| window.notifications(cx).len();
+        // 没改成的话，菜单里不能还显示着新选的
+        let picked = |cx: &App| timeline.read(cx).picked_access(cx);
+        let before = cx.read(picked);
+        frame(window, cx, |window, cx| timeline.update(cx, |tl, cx| tl.pick_access("bypassPermissions", window, cx)));
+        assert_ne!(before.as_deref(), Some("bypassPermissions"));
+        wait_until(window, cx, &|window, cx| notices(window, cx) == 1);
+        assert_eq!(frame(window, cx, |_, cx| picked(cx)), before);
+        timeline.update(cx, |_, cx| {
+            cx.emit(TimelineEvent::CancelTurn { session_id: sess.id.clone(), turn_id: TurnId::new() })
+        });
+        wait_until(window, cx, &|window, cx| notices(window, cx) == 2);
+        workspace.update(cx, |ws, cx| ws.create_project("x".into(), "/tmp".into(), cx));
+        wait_until(window, cx, &|window, cx| notices(window, cx) == 3);
+
+        // 改动写在面板里，不能说成「没有改动」；连上之后自己再要一次
+        workspace.update(cx, |ws, cx| ws.refresh_diff(sess.id.clone(), cx));
+        wait_until(window, cx, &|_, cx| inspector.read(cx).diff_error().is_some());
+        let reason = inspector.read_with(cx, |ins, _| ins.diff_error()).unwrap();
+        assert_eq!(reason, "没能读取改动：还没连上后台服务");
+        // 换了范围，之前那份的失败就不算了
+        inspector.update(cx, |ins, cx| ins.set_diff_failed("别的".into(), agent_protocol::DiffScope::Branch, cx));
+        assert_eq!(inspector.read_with(cx, |ins, _| ins.diff_error()).unwrap(), reason);
+        inspector.update(cx, |ins, cx| ins.set_diff(vec![], String::new(), ins.scope(), cx));
+        assert!(inspector.read_with(cx, |ins, _| ins.diff_error()).is_none());
+        assert_eq!(frame(window, cx, |window, cx| notices(window, cx)), 3);
+    }
+
+    #[gpui_kit::test]
+    fn a_task_that_takes_a_while_to_create_does_not_pull_the_user_away(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        // 在新建任务页等着时，说明正在做什么
+        let creating = |cx: &mut TestAppContext| {
+            frame(window, cx, |window, _| {
+                (1..=2usize).map(|id| window.try_find(("creating", id)).and_then(|el| el.label().map(String::from))).collect::<Vec<_>>()
+            })
+        };
+        let ids = timeline.update(cx, |tl, cx| [tl.start_creating("整理\n依赖".into(), cx), tl.start_creating("二".into(), cx)]);
+        assert_eq!(creating(cx), [Some("正在创建任务：整理 依赖".to_string()), Some("正在创建任务：二".to_string())]);
+        timeline.update(cx, |tl, cx| tl.finish_creating(ids[0], cx));
+        assert_eq!(creating(cx), [None, Some("正在创建任务：二".to_string())]);
+
+        let project = ProjectId::new();
+        let (first, other, second) = (task("一", &project), task("别的", &project), task("二", &project));
+        let open = |cx: &mut TestAppContext, sess: &Session| {
+            frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| ws.open_new_task(sess.clone(), None, window, cx)));
+        };
+        let shown = |cx: &mut TestAppContext| timeline.read_with(cx, |tl, _| tl.shown_session().cloned());
+        // 还在新建任务页：打开它，等的时候写的跟过去
+        frame(window, cx, |window, cx| window.input("还有", cx));
+        open(cx, &first);
+        assert_eq!((shown(cx), timeline.read_with(cx, |tl, cx| tl.written(cx))), (Some(first.id.clone()), "还有".into()));
+        assert_eq!(creating(cx), [None, None]);
+        // 已经在别的任务里写着了：留在那里，新任务出现在列表里
+        workspace.update(cx, |ws, cx| {
+            ws.apply_session_update(other.clone(), cx);
+            ws.select_session(other.id.clone(), cx);
+        });
+        frame(window, cx, |window, cx| window.input("写到一半", cx));
+        open(cx, &second);
+        assert_eq!((shown(cx), timeline.read_with(cx, |tl, cx| tl.written(cx))), (Some(other.id.clone()), "写到一半".into()));
+        assert!(workspace.read_with(cx, |ws, _| ws.sessions_cache.contains_key(&second.id)));
+    }
+
+    #[gpui_kit::test]
+    fn the_reason_for_being_offline_is_shown_once_it_lasts(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let shown = |cx: &mut TestAppContext| {
+            let label = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("connection-problem").and_then(|el| el.label().map(String::from))
+            });
+            label.unwrap()
+        };
+        let retrying = |cx: &mut TestAppContext, reason: &str| {
+            let state = ConnectionState::Reconnecting { attempt: 1, next_retry_ms: 1, reason: reason.into() };
+            let batch = UiBatch { connection_state: Some(state), ..Default::default() };
+            workspace.update(cx, |ws, cx| ws.apply_batch(batch, cx));
+        };
+        // 刚断开：多半马上就好，不说
+        workspace.update(cx, |ws, _| ws.offline_since = None);
+        retrying(cx, "正在启动后台服务");
+        assert_eq!(shown(cx), None);
+
+        // 过了一会儿还是不行，侧边栏收着也看得到
+        workspace.update(cx, |ws, _| {
+            ws.offline_since = Instant::now().checked_sub(OFFLINE_GRACE);
+            ws.sidebar_open = false;
+        });
+        retrying(cx, "后台服务退出了（退出码 1）：打不开数据库");
+        assert_eq!(shown(cx).unwrap(), "后台服务退出了（退出码 1）：打不开数据库");
+
+        // 连上就收掉，下次断开重新算
+        let state = ConnectionState::Connected { daemon_id: "d".into(), current_seq: 0, daemon_outdated: false };
+        let batch = UiBatch { connection_state: Some(state), ..Default::default() };
+        workspace.update(cx, |ws, cx| ws.apply_batch(batch, cx));
+        assert_eq!(shown(cx), None);
+        retrying(cx, "和后台服务的连接断开了：stream ended");
+        assert_eq!(shown(cx), None);
+    }
+
     #[gpui_kit::test]
     fn shortcuts_still_work_after_the_focused_input_is_gone(cx: &mut TestAppContext) {
         let (_rt, window, workspace) = offline_workspace(cx);
@@ -2167,6 +2537,7 @@ mod tests {
             provider_session_id: None,
             status: TurnStatus::WaitingApproval,
             created_at_ms: 0,
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         };

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,13 +6,14 @@ use agent_protocol::{
     BackgroundTask, ContextUsage, DeltaField, EventEnvelope, ItemId, Project, ProjectId, ProviderId, ServerEvent, Session,
     SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnChanges, TurnId, TurnStatus,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
-const SESSION_COLS: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms";
-/// 读取会话时多带一列：第一条带文字的提问，用来给没有显式标题的任务生成标题
-const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, context_tokens, context_window, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1), background_json";
-const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_session_id, status_json, created_at_ms, finished_at_ms, attachments_json, changes_json";
+const SESSION_COLS: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, worktree_subdir";
+/// 读取会话时多带几列：第一条带文字的提问，用来给没有显式标题的任务生成标题；
+/// 是不是有排队的消息停住了，队列里没有东西时不算
+const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, context_tokens, context_window, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1), background_json, (queue_held AND EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id AND status_json = '\"queued\"')), worktree_subdir";
+const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_session_id, status_json, created_at_ms, finished_at_ms, attachments_json, changes_json, started_at_ms";
 
 /// 后台退出时正在进行的那一轮
 const INTERRUPTED: &str = "已中断：后台服务在这一轮做完之前退出了。已有的改动都还在，可以发消息让它接着做。";
@@ -25,6 +26,11 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+/// 事件至少留这么多条。客户端落后超过一千条就不靠它补了
+const KEPT_EVENTS: u64 = 10_000;
+/// 删旧事件时一批最多删这么多条，不让别的操作等太久
+const TRIM_BATCH: i64 = 20_000;
 
 /// 一轮开始执行时的情形，回退到它之前要用
 #[derive(Debug, Clone)]
@@ -43,8 +49,7 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)
-            .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
+        let conn = Connection::open(path)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -99,6 +104,10 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_timeline_session
                 ON timeline_items(session_id, created_at_ms);
+            -- 删掉一轮、一个任务时要靠它们找到下面的内容。没有的话每删一轮都要把全部对话翻一遍，
+            -- 这期间所有任务都得等着
+            CREATE INDEX IF NOT EXISTS idx_timeline_turn ON timeline_items(turn_id);
+            CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, created_at_ms);
 
             CREATE TABLE IF NOT EXISTS event_log (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,6 +122,7 @@ impl Database {
         ensure_column(&conn, "turns", "attachments_json", "TEXT")?;
         ensure_column(&conn, "turns", "changes_json", "TEXT")?;
         ensure_column(&conn, "turns", "started_at_ms", "INTEGER")?;
+        ensure_column(&conn, "turns", "interrupts", "INTEGER NOT NULL DEFAULT 0")?;
         // 旧版没记开始时间，补上最早的可能：提交之后，并且前面的轮次都已结束。
         // 没有正常结束的要留下过检查点或内容才算执行过，否则还没开始就取消或中断了。
         // 后台退出时没轮到的那些没有结束时间，多出来的一条内容是我们加的说明。
@@ -138,6 +148,8 @@ impl Database {
         ensure_column(&conn, "sessions", "context_tokens", "INTEGER")?;
         ensure_column(&conn, "sessions", "context_window", "INTEGER")?;
         ensure_column(&conn, "sessions", "background_json", "TEXT")?;
+        ensure_column(&conn, "sessions", "queue_held", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "sessions", "worktree_subdir", "TEXT")?;
         // 旧版给没起名的任务存了占位标题；清空后读取时会改用第一个问题
         conn.execute("UPDATE sessions SET title = '' WHERE title = 'New Agent Task'", [])?;
         // 旧版内置的模拟 Agent 已移除。用它建的任务改记为自定义 Agent，仍然可以查看和移除；
@@ -189,9 +201,98 @@ impl Database {
 
     pub async fn current_seq(&self) -> Result<u64> {
         self.run_blocking(|conn| {
-            let seq: Option<i64> =
-                conn.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
+            // 最后几条可能随任务一起删掉了，不能看表里还剩的最大是多少
+            let seq: Option<i64> = conn
+                .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'event_log'", [], |r| r.get(0))
+                .optional()?;
             Ok(seq.unwrap_or(0) as u64)
+        })
+        .await
+    }
+
+    /// 删掉用不上的旧事件，返回删了多少条。
+    ///
+    /// 事件只用来让断线的客户端补上错过的，落后太多的会整个重新加载；对话本身另外存着。
+    /// 没做完的轮次例外：后台意外退出后，要靠它们找回输出到一半的文字。
+    pub async fn trim_events(&self) -> Result<usize> {
+        let newest = self.current_seq().await?;
+        let Some(last) = newest.checked_sub(KEPT_EVENTS) else {
+            return Ok(0);
+        };
+        let mut trimmed = 0;
+        // 第一次可能有上百万条。分批删，中间让别的操作也能用数据库
+        loop {
+            let deleted = self
+                .run_blocking(move |conn| {
+                    let Some(first) = conn.query_row("SELECT MIN(seq) FROM event_log", [], |r| r.get::<_, Option<i64>>(0))?
+                    else {
+                        return Ok(0);
+                    };
+                    let unfinished = params![
+                        serde_json::to_string(&TurnStatus::Running)?,
+                        serde_json::to_string(&TurnStatus::WaitingApproval)?
+                    ];
+                    let since: Option<i64> = conn.query_row(
+                        "SELECT MIN(created_at_ms) FROM turns WHERE status_json IN (?1, ?2)",
+                        unfinished,
+                        |r| r.get(0),
+                    )?;
+                    Ok(conn.execute(
+                        "DELETE FROM event_log WHERE seq <= ?1 AND timestamp_ms < ?2",
+                        params![(last as i64).min(first + TRIM_BATCH), since.unwrap_or(i64::MAX)],
+                    )?)
+                })
+                .await?;
+            trimmed += deleted;
+            if deleted == 0 {
+                return Ok(trimmed);
+            }
+        }
+    }
+
+    /// 删掉的内容多过留下的时，把空出来的地方还给磁盘。期间别的操作都要等着，只在刚启动时调用
+    pub async fn shrink(&self) -> Result<()> {
+        self.run_blocking(|conn| {
+            let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
+            let (free, total, size) = (pragma("freelist_count")?, pragma("page_count")?, pragma("page_size")?);
+            if free * 2 > total && free * size > 16 * 1024 * 1024 {
+                conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// 任务移除之后，把它们留在事件里的对话也删掉
+    pub async fn forget_events(&self, sessions: Vec<SessionId>) -> Result<()> {
+        // 先删旧的，剩下的不多，逐条找也很快
+        self.trim_events().await?;
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            for id in sessions {
+                tx.execute("DELETE FROM event_log WHERE instr(event_json, ?1) > 0", params![id.as_str()])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 这些文件里，没有任何一条消息用到的那些
+    pub async fn unused_attachments(&self, files: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+        self.run_blocking(move |conn| {
+            let mut used = conn.prepare("SELECT 1 FROM turns WHERE instr(attachments_json, ?1) > 0 LIMIT 1")?;
+            let mut unused = Vec::new();
+            for file in files {
+                // 文件名是随机生成的，按它认就够了，不受数据目录换过写法的影响
+                let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !used.exists(params![name])? {
+                    unused.push(file);
+                }
+            }
+            Ok(unused)
         })
         .await
     }
@@ -319,7 +420,7 @@ impl Database {
             conn.execute(
                 &format!(
                     "INSERT INTO sessions ({SESSION_COLS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
                 ),
                 params![
                     s.id.as_str(),
@@ -333,7 +434,8 @@ impl Database {
                     s.provider_session_id,
                     serde_json::to_string(&s.status)?,
                     s.created_at_ms,
-                    s.updated_at_ms
+                    s.updated_at_ms,
+                    s.worktree_subdir
                 ],
             )?;
             Ok(s)
@@ -439,6 +541,27 @@ impl Database {
         .await
     }
 
+    /// 停住队列：排队的消息留着，但不再轮到它们执行
+    pub async fn hold_queue(&self, session_id: SessionId) -> Result<()> {
+        self.run_blocking(move |conn| {
+            conn.execute("UPDATE sessions SET queue_held = 1 WHERE id = ?1", params![session_id.as_str()])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 停住的队列可以接着执行了。本来就没停住时返回 None
+    pub async fn release_queue(&self, session_id: SessionId) -> Result<Option<Session>> {
+        self.run_blocking(move |conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET queue_held = 0 WHERE id = ?1 AND queue_held",
+                params![session_id.as_str()],
+            )?;
+            if changed == 0 { Ok(None) } else { query_session_by_id(conn, &session_id) }
+        })
+        .await
+    }
+
     pub async fn update_session_config(
         &self,
         session_id: SessionId,
@@ -534,28 +657,80 @@ impl Database {
 
     // ==================== Turns & Rewind ====================
 
-    pub async fn insert_turn(&self, turn: Turn) -> Result<Turn> {
-        let t = turn.clone();
+    /// 存下新的一轮，排在最后。提交时间会和同一个任务里别的轮次错开，返回存下的样子
+    pub async fn insert_turn(&self, mut turn: Turn) -> Result<Turn> {
         self.run_blocking(move |conn| {
-            conn.execute(
-                &format!(
-                    "INSERT INTO turns ({TURN_COLS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-                ),
-                params![
-                    t.id.as_str(),
-                    t.session_id.as_str(),
-                    t.user_prompt,
-                    t.checkpoint_ref,
-                    t.provider_session_id,
-                    serde_json::to_string(&t.status)?,
-                    t.created_at_ms,
-                    t.finished_at_ms,
-                    serde_json::to_string(&t.attachments)?,
-                    t.changes.as_ref().map(serde_json::to_string).transpose()?
-                ],
-            )?;
-            Ok(t)
+            insert_turn_row(conn, &mut turn)?;
+            Ok(turn)
+        })
+        .await
+    }
+
+    /// 新的一轮是打断纠偏，排到普通的前面。返回往后挪了的那些轮次和它们的内容。
+    ///
+    /// 上一次纠偏还没轮到的话（正在执行的那一轮停下来要一会儿），排在它后面：后说的要后做，才算数。
+    /// 对话的先后、回退到哪里都看提交时间，所以挪的是时间：新的是现在，还在排队的依次排在它后面
+    pub async fn insert_interruption(&self, mut turn: Turn) -> Result<(Turn, Vec<Turn>, Vec<TimelineItem>)> {
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let queued: Vec<TurnId> = tx
+                .prepare("SELECT id FROM turns WHERE session_id = ?1 AND status_json = ?2 AND NOT interrupts
+                          ORDER BY created_at_ms, rowid")?
+                .query_map(
+                    params![turn.session_id.as_str(), serde_json::to_string(&TurnStatus::Queued)?],
+                    |row| row.get(0).map(TurnId),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            insert_turn_row(&tx, &mut turn)?;
+            tx.execute("UPDATE turns SET interrupts = 1 WHERE id = ?1", params![turn.id.as_str()])?;
+            let (mut turns, mut items) = (Vec::new(), Vec::new());
+            for (id, at) in queued.iter().zip(turn.created_at_ms + 1..) {
+                tx.execute("UPDATE turns SET created_at_ms = ?1 WHERE id = ?2", params![at, id.as_str()])?;
+                tx.execute("UPDATE timeline_items SET created_at_ms = ?1 WHERE turn_id = ?2", params![at, id.as_str()])?;
+                turns.extend(query_turn_by_id(&tx, id)?);
+                let mut stmt = tx.prepare(
+                    "SELECT id, session_id, turn_id, payload_json, created_at_ms
+                     FROM timeline_items WHERE turn_id = ?1 ORDER BY rowid",
+                )?;
+                for item in stmt.query_map(params![id.as_str()], parse_item_row)? {
+                    items.push(item?);
+                }
+            }
+            tx.commit()?;
+            Ok((turn, turns, items))
+        })
+        .await
+    }
+
+    /// 这些任务的全部轮次
+    pub async fn turns_of(&self, sessions: Vec<SessionId>) -> Result<Vec<Turn>> {
+        self.run_blocking(move |conn| {
+            let mut stmt =
+                conn.prepare(&format!("SELECT {TURN_COLS} FROM turns WHERE session_id = ?1 ORDER BY created_at_ms"))?;
+            let mut turns = Vec::new();
+            for id in sessions {
+                for turn in stmt.query_map(params![id.as_str()], parse_turn_row)? {
+                    turns.push(turn?);
+                }
+            }
+            Ok(turns)
+        })
+        .await
+    }
+
+    /// 在这一轮之前最近执行过的一轮有没有存下检查点。之前没有执行过时返回 `None`
+    pub async fn had_checkpoint_before(&self, turn: &Turn) -> Result<Option<bool>> {
+        let (session_id, created_at_ms) = (turn.session_id.clone(), turn.created_at_ms);
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT checkpoint_ref IS NOT NULL FROM turns
+                 WHERE session_id = ?1 AND created_at_ms < ?2 AND started_at_ms IS NOT NULL
+                 ORDER BY created_at_ms DESC LIMIT 1",
+                params![session_id.as_str(), created_at_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
         })
         .await
     }
@@ -567,6 +742,7 @@ impl Database {
         .await
     }
 
+    /// 接下来该执行哪一轮。队列停住时没有
     pub async fn next_queued_turn(&self, session_id: SessionId) -> Result<Option<Turn>> {
         let queued_json = serde_json::to_string(&TurnStatus::Queued)?;
         self.run_blocking(move |conn| {
@@ -574,6 +750,7 @@ impl Database {
                 "SELECT {TURN_COLS}
                  FROM turns
                  WHERE session_id = ?1 AND status_json = ?2
+                   AND NOT (SELECT queue_held FROM sessions WHERE sessions.id = ?1)
                  ORDER BY created_at_ms ASC
                  LIMIT 1"
             ))?;
@@ -606,7 +783,8 @@ impl Database {
 
     /// 排队中的一轮改成 `status`；它已经不在排队了就什么都不做，返回 `None`。
     ///
-    /// 轮到它执行和用户取消它可能同时发生，都走这里，就只有一边能成
+    /// 轮到它执行和用户取消它可能同时发生，都走这里，就只有一边能成。
+    /// 队列停住时、或者刚有别的排到了它前面时，它不能开始执行，也返回 `None`；取消不受影响
     pub async fn leave_queue(
         &self,
         turn_id: TurnId,
@@ -615,12 +793,17 @@ impl Database {
     ) -> Result<Option<Turn>> {
         self.run_blocking(move |conn| {
             let changed = conn.execute(
-                "UPDATE turns SET status_json = ?1, finished_at_ms = ?2 WHERE id = ?3 AND status_json = ?4",
+                "UPDATE turns SET status_json = ?1, finished_at_ms = ?2 WHERE id = ?3 AND status_json = ?4
+                   AND (?5 OR NOT (SELECT queue_held FROM sessions WHERE sessions.id = turns.session_id)
+                          AND NOT EXISTS (SELECT 1 FROM turns AS ahead
+                                          WHERE ahead.session_id = turns.session_id AND ahead.status_json = ?4
+                                            AND ahead.created_at_ms < turns.created_at_ms))",
                 params![
                     serde_json::to_string(&status)?,
                     finished_at_ms,
                     turn_id.as_str(),
-                    serde_json::to_string(&TurnStatus::Queued)?
+                    serde_json::to_string(&TurnStatus::Queued)?,
+                    status != TurnStatus::Running
                 ],
             )?;
             if changed == 0 { Ok(None) } else { query_turn_by_id(conn, &turn_id) }
@@ -765,15 +948,18 @@ impl Database {
                 serde_json::to_string(&SessionStatus::Running)?,
                 serde_json::to_string(&SessionStatus::WaitingApproval)?
             ];
-            // 后台的命令也没有人管着了
+            // 后台的命令也没有人管着了；排队的都收尾了，没有什么要停住的
             let stuck = tx
-                .prepare("SELECT id FROM sessions WHERE status_json IN (?1, ?2) OR background_json IS NOT NULL")?
+                .prepare(
+                    "SELECT id FROM sessions
+                     WHERE status_json IN (?1, ?2) OR background_json IS NOT NULL OR queue_held",
+                )?
                 .query_map(busy, |row| row.get(0).map(SessionId))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in stuck {
                 // 不更新活动时间：任务没有新进展，不该在列表里跳到最前面
                 tx.execute(
-                    "UPDATE sessions SET status_json = ?1, background_json = NULL WHERE id = ?2",
+                    "UPDATE sessions SET status_json = ?1, background_json = NULL, queue_held = 0 WHERE id = ?2",
                     params![idle, id.as_str()],
                 )?;
                 if let Some(session) = query_session_by_id(&tx, &id)? {
@@ -914,6 +1100,38 @@ fn query_turn_by_id(conn: &Connection, turn_id: &TurnId) -> Result<Option<Turn>>
         .map_err(Into::into)
 }
 
+/// 存下一轮。对话的先后只看提交时间，所以不能和同一个任务里别的轮次相同
+fn insert_turn_row(conn: &Connection, t: &mut Turn) -> Result<()> {
+    let last: Option<i64> = conn.query_row(
+        "SELECT MAX(created_at_ms) FROM turns WHERE session_id = ?1",
+        params![t.session_id.as_str()],
+        |row| row.get(0),
+    )?;
+    if let Some(last) = last {
+        t.created_at_ms = t.created_at_ms.max(last + 1);
+    }
+    conn.execute(
+        &format!(
+            "INSERT INTO turns ({TURN_COLS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        ),
+        params![
+            t.id.as_str(),
+            t.session_id.as_str(),
+            t.user_prompt,
+            t.checkpoint_ref,
+            t.provider_session_id,
+            serde_json::to_string(&t.status)?,
+            t.created_at_ms,
+            t.finished_at_ms,
+            serde_json::to_string(&t.attachments)?,
+            t.changes.as_ref().map(serde_json::to_string).transpose()?,
+            t.started_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
 fn insert_item_row(conn: &Connection, item: &TimelineItem) -> Result<()> {
     conn.execute(
         "INSERT INTO timeline_items (id, session_id, turn_id, payload_json, created_at_ms)
@@ -1030,6 +1248,8 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
             Some(raw) => from_json_col(15, raw)?,
             None => Vec::new(),
         },
+        queue_held: row.get(16)?,
+        worktree_subdir: row.get(17)?,
     })
 }
 
@@ -1063,6 +1283,7 @@ fn parse_turn_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         provider_session_id: row.get(4)?,
         status,
         created_at_ms: row.get(6)?,
+        started_at_ms: row.get(10)?,
         finished_at_ms: row.get(7)?,
         changes,
     })
@@ -1087,12 +1308,14 @@ mod tests {
             reasoning_effort: String::new(),
             access_mode: "manual".into(),
             worktree_path: None,
+            worktree_subdir: None,
             provider_session_id: None,
             status: SessionStatus::Idle,
             created_at_ms: 1,
             updated_at_ms: 1,
             context_usage: None,
             background: Vec::new(),
+            queue_held: false,
         }
     }
 
@@ -1106,6 +1329,7 @@ mod tests {
             provider_session_id: None,
             status: TurnStatus::Queued,
             created_at_ms,
+            started_at_ms: None,
             finished_at_ms: None,
             changes: None,
         }
@@ -1361,6 +1585,96 @@ mod tests {
         // 再删一次：已经不存在
         assert!(!db.delete_session(doomed.id.clone()).await.unwrap());
 
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn old_events_go_but_what_is_still_needed_stays() {
+        let (db, path) = temp_db();
+        let project =
+            Project { id: ProjectId::new(), name: "p".into(), root_path: "/tmp/p".into(), created_at_ms: 1 };
+        let project = db.insert_project(project).await.unwrap();
+        let running = db.insert_session(session(&project.id, "")).await.unwrap();
+        let gone = db.insert_session(session(&project.id, "")).await.unwrap();
+        let half_done = Turn { status: TurnStatus::Running, ..turn(&running.id, "没做完", 500) };
+        let half_done = db.insert_turn(half_done).await.unwrap();
+
+        // 第 n 条发生在第 n 毫秒；最后一条是要移除的那个任务的
+        let event = |session: &Session| {
+            serde_json::to_string(&ServerEvent::SessionUpdated { session: session.clone() }).unwrap()
+        };
+        let (json, last) = (event(&running), event(&gone));
+        let total = 30_000;
+        db.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            for n in 1..=total {
+                let json = if n == total { &last } else { &json };
+                tx.execute("INSERT INTO event_log (event_json, timestamp_ms) VALUES (?1, ?2)", params![json, n])?;
+            }
+            Ok(tx.commit()?)
+        })
+        .await
+        .unwrap();
+        let first = async || {
+            let first = |conn: &mut Connection| Ok(conn.query_row("SELECT MIN(seq) FROM event_log", [], |r| r.get::<_, i64>(0))?);
+            db.run_blocking(first).await.unwrap()
+        };
+
+        // 没做完的那一轮，从它开始的都留着：后台意外退出后要靠它们找回输出到一半的文字
+        assert_eq!(db.trim_events().await.unwrap(), 499);
+        assert_eq!(first().await, 500);
+        db.update_turn_status(half_done.id, TurnStatus::Completed, Some(600)).await.unwrap();
+        assert_eq!(db.trim_events().await.unwrap() as i64, total - KEPT_EVENTS as i64 - 499);
+        assert_eq!(first().await, total - KEPT_EVENTS as i64 + 1);
+        assert_eq!(db.trim_events().await.unwrap(), 0);
+        db.shrink().await.unwrap();
+
+        // 任务移除后，事件里也没有它了；编号接着往下，不会退回去让客户端以为换了数据库
+        db.forget_events(vec![gone.id.clone()]).await.unwrap();
+        assert_eq!(db.replay_events_since(total as u64 - 2, 10).await.unwrap().len(), 1);
+        assert_eq!(db.current_seq().await.unwrap(), total as u64);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_while_something_is_ahead_of_it() {
+        let (db, path) = temp_db();
+        let project =
+            Project { id: ProjectId::new(), name: "p".into(), root_path: "/tmp/p".into(), created_at_ms: 1 };
+        let project = db.insert_project(project).await.unwrap();
+        let task = db.insert_session(session(&project.id, "")).await.unwrap();
+        // 同一毫秒提交的也分得出先后
+        let first = db.insert_turn(turn(&task.id, "一", 10)).await.unwrap();
+        let second = db.insert_turn(turn(&task.id, "二", 10)).await.unwrap();
+        assert!(first.created_at_ms < second.created_at_ms);
+        let item = TimelineItem {
+            id: ItemId::new(),
+            session_id: task.id.clone(),
+            turn_id: first.id.clone(),
+            payload: TimelineItemPayload::UserMessage { text: "一".into(), attachments: Vec::new() },
+            created_at_ms: first.created_at_ms,
+        };
+        db.insert_timeline_item(item).await.unwrap();
+
+        // 轮到第一条了，正要开始，这时有一条插到了最前面
+        let next = db.next_queued_turn(task.id.clone()).await.unwrap().unwrap();
+        assert_eq!(next.id, first.id);
+        let (urgent, _, _) = db.insert_interruption(turn(&task.id, "急", 5)).await.unwrap();
+        // 紧接着又来一条：在上一条后面，还是在普通的前面
+        let (_, moved, items) = db.insert_interruption(turn(&task.id, "更急", 5)).await.unwrap();
+        assert!(db.leave_queue(next.id, TurnStatus::Running, None).await.unwrap().is_none());
+        let next = db.next_queued_turn(task.id.clone()).await.unwrap().unwrap();
+        assert_eq!(next.id, urgent.id);
+        assert!(db.leave_queue(next.id, TurnStatus::Running, None).await.unwrap().is_some());
+
+        // 往后挪了的，连同各自的消息，先后不变
+        let order = |turns: &[Turn]| turns.iter().map(|turn| turn.user_prompt.clone()).collect::<Vec<_>>();
+        assert_eq!(order(&moved), ["一", "二"]);
+        assert_eq!((items.len(), items[0].created_at_ms), (1, moved[0].created_at_ms));
+        let (turns, _) = db.get_session_timeline(task.id.clone()).await.unwrap();
+        assert_eq!(order(&turns), ["急", "更急", "一", "二"]);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

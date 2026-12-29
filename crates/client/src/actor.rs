@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,14 +9,17 @@ use agent_protocol::{
     PROTOCOL_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::{ClientConfig, ClientError, ClientNotification, ConnectionState};
-use crate::daemon_process;
+use crate::daemon_process::{self, SpawnedDaemon};
+
+/// 建立连接、等对方应答各等这么久
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum ActorCommand {
     Rpc {
@@ -41,6 +43,12 @@ struct ActorRuntime {
     last_seq: Option<u64>,
     last_daemon_id: Option<String>,
     last_spawn_at: Option<Instant>,
+    /// 由我们拉起来、还没发现它退出的 daemon
+    daemon: Option<SpawnedDaemon>,
+    /// 最近一次没能把 daemon 拉起来的原因。连上之后就过去了
+    spawn_failure: Option<String>,
+    /// 日志里最后写的那个连不上的原因。一直重试时不用每次都写
+    logged_reason: Option<String>,
     /// 应用自带 daemon 的指纹，第一次握手时算好
     bundled_build: Option<Option<String>>,
     /// 已经处理过一次「后台是旧版 daemon」；每次运行只处理一次，免得替换不成时反复折腾
@@ -68,6 +76,9 @@ pub async fn run_actor(
         last_seq: initial,
         last_daemon_id: None,
         last_spawn_at: None,
+        daemon: None,
+        spawn_failure: None,
+        logged_reason: None,
         bundled_build: None,
         outdated_daemon_handled: false,
     };
@@ -121,7 +132,9 @@ impl ActorRuntime {
     }
 
     async fn wait_backoff(&mut self, attempt: u32, reason: String) -> bool {
-        let base_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
+        // 刚把 daemon 拉起来，多半马上就能连上，不用接着之前的次数越等越久
+        let just_spawned = self.last_spawn_at.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+        let base_ms = 200u64.saturating_mul(1u64 << if just_spawned { 1 } else { attempt.min(5) });
         let jitter_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -129,6 +142,10 @@ impl ActorRuntime {
             % 200;
         let delay_ms = base_ms.min(6000) + jitter_ms;
 
+        if self.logged_reason.as_ref() != Some(&reason) {
+            warn!("not connected to the daemon (attempt {attempt}): {reason}");
+            self.logged_reason = Some(reason.clone());
+        }
         self.publish_state(ConnectionState::Reconnecting {
             attempt,
             next_retry_ms: delay_ms,
@@ -159,18 +176,25 @@ impl ActorRuntime {
         }
     }
 
+    /// 连上 daemon 并一直收发，直到断开。返回的错误是没连上的原因，会显示在界面上
     async fn connect_and_serve(&mut self) -> Result<SessionExit, String> {
-        let ws_stream = match tokio_tungstenite::connect_async(&self.config.ws_url).await {
-            Ok((stream, _)) => stream,
-            Err(e) => {
-                if self.config.auto_spawn_daemon && is_connection_refused(&e) {
-                    self.try_spawn_daemon();
-                }
-                return Err(e.to_string());
+        let url = self.config.ws_url.clone();
+        let addr = daemon_process::socket_addr(&url).unwrap_or(&url);
+        // 一个长任务的全部对话是一条消息，可能有几十 MB。默认超过 16 MB 就会断开，那样的任务再也打不开。
+        // 对面是本机的后台服务，不用防着它
+        let limits = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+        let connecting = tokio_tungstenite::connect_async_with_config(&url, Some(limits), false);
+        let ws_stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(e)) if is_connection_refused(&e) => return Err(self.revive_daemon(addr)),
+            Ok(Err(WsError::Io(e))) => return Err(format!("连不上后台服务（{addr}）：{e}")),
+            Ok(Err(e)) => {
+                return Err(format!("{addr} 上运行的不是后台服务，这个端口可能被别的程序占用了：{e}"));
             }
+            Err(_) => return Err(format!("{addr} 一直没有回应，后台服务可能卡住了，或者端口被别的程序占用了")),
         };
 
-        let token = self.load_token().map_err(|e| e.to_string())?;
+        let token = self.load_token()?;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
         // 决定握手发送的游标
@@ -180,20 +204,18 @@ impl ActorRuntime {
             client_name: self.config.client_name.clone(),
             last_seq: self.last_seq,
         };
-        send_ws(&mut ws_tx, &hello)
-            .await
-            .map_err(|e| format!("send hello failed: {e}"))?;
+        let dropped = |e: String| format!("后台服务（{addr}）没有接受连接就断开了：{e}");
+        send_ws(&mut ws_tx, &hello).await.map_err(dropped)?;
 
-        // 等待 HelloAck（5 秒超时）
-        let ack_frame = tokio::time::timeout(Duration::from_secs(5), ws_rx.next())
+        let ack_frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_rx.next())
             .await
-            .map_err(|_| "hello ack timeout".to_string())?
-            .ok_or_else(|| "connection closed before hello ack".to_string())?
-            .map_err(|e| format!("ws error during handshake: {e}"))?;
+            .map_err(|_| format!("后台服务（{addr}）一直没有回应"))?
+            .ok_or_else(|| dropped("connection closed".into()))?
+            .map_err(|e| dropped(e.to_string()))?;
 
         let ack_text = match ack_frame {
             Message::Text(t) => t,
-            other => return Err(format!("unexpected handshake frame: {other:?}")),
+            other => return Err(dropped(format!("{other:?}"))),
         };
 
         let (daemon_id, current_seq, build, pid) =
@@ -206,14 +228,16 @@ impl ActorRuntime {
                     pid,
                 }) => {
                     if protocol_version != PROTOCOL_VERSION {
-                        return Err(format!("protocol mismatch: {protocol_version}"));
+                        return Err(format!(
+                            "后台服务和应用的版本对不上（{protocol_version} 和 {PROTOCOL_VERSION}）"
+                        ));
                     }
                     (daemon_id, current_seq, build, pid)
                 }
                 Ok(ServerMessage::FatalError { message }) => {
-                    return Err(format!("daemon rejected hello: {message}"));
+                    return Err(self.explain_rejection(addr, &message));
                 }
-                other => return Err(format!("invalid hello ack: {other:?}")),
+                other => return Err(format!("看不懂后台服务（{addr}）的应答：{other:?}")),
             };
 
         // 后台跑的 daemon 不是应用自带的这一版（升级或重新打包之后常见）：换掉它
@@ -245,6 +269,10 @@ impl ActorRuntime {
             self.update_seq(current_seq);
         }
         self.last_daemon_id = Some(daemon_id.clone());
+        self.spawn_failure = None;
+        self.logged_reason = None;
+        // 连上的不是我们拉起来的那个（几个应用同时启动时会这样）：以后断开也和它无关
+        self.daemon.take_if(|daemon| daemon.pid() != pid);
 
         info!(
             "connected to daemon {daemon_id} at {} (current_seq={current_seq})",
@@ -260,6 +288,7 @@ impl ActorRuntime {
         let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_rx_at = Instant::now();
+        let lost = |e: &str| format!("和后台服务的连接断开了：{e}");
 
         let exit = loop {
             tokio::select! {
@@ -270,7 +299,7 @@ impl ActorRuntime {
                             let msg = ClientMessage::Request { id: id.clone(), method };
                             if let Err(e) = send_ws(&mut ws_tx, &msg).await {
                                 let _ = resp_tx.send(Err(ClientError::Disconnected));
-                                break SessionExit::Disconnected(format!("write failed: {e}"));
+                                break SessionExit::Disconnected(lost(&e));
                             }
                             pending.insert(
                                 id,
@@ -311,7 +340,7 @@ impl ActorRuntime {
                                 }
                                 Ok(ServerMessage::Pong) => {}
                                 Ok(ServerMessage::FatalError { message }) => {
-                                    break SessionExit::Disconnected(format!("fatal error: {message}"));
+                                    break SessionExit::Disconnected(lost(&message));
                                 }
                                 Ok(ServerMessage::HelloAck { .. }) => {}
                                 Err(e) => {
@@ -321,19 +350,19 @@ impl ActorRuntime {
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             if send_raw(&mut ws_tx, Message::Pong(payload)).await.is_err() {
-                                break SessionExit::Disconnected("pong send failed".into());
+                                break SessionExit::Disconnected(lost("pong failed"));
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) => {
-                            break SessionExit::Disconnected("server closed socket".into());
+                            break SessionExit::Disconnected(lost("closed by the daemon"));
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => {
-                            break SessionExit::Disconnected(format!("ws read error: {e}"));
+                            break SessionExit::Disconnected(lost(&e.to_string()));
                         }
                         None => {
-                            break SessionExit::Disconnected("ws stream ended".into());
+                            break SessionExit::Disconnected(lost("stream ended"));
                         }
                     }
                 }
@@ -354,11 +383,11 @@ impl ActorRuntime {
 
                     // 检测半开假死连接
                     if last_rx_at.elapsed() > self.config.heartbeat_timeout {
-                        break SessionExit::Disconnected("heartbeat timeout".into());
+                        break SessionExit::Disconnected("后台服务一直没有回应".into());
                     }
 
                     if send_ws(&mut ws_tx, &ClientMessage::Ping).await.is_err() {
-                        break SessionExit::Disconnected("ping failed".into());
+                        break SessionExit::Disconnected(lost("ping failed"));
                     }
                 }
             }
@@ -368,22 +397,29 @@ impl ActorRuntime {
         Ok(exit)
     }
 
-    fn load_token(&self) -> anyhow_or_io_result::Result<String> {
+    fn load_token(&self) -> Result<String, String> {
         if let Some(ref token) = self.config.token_override {
             return Ok(token.clone());
         }
         let path = self.config.data_dir.join("daemon.token");
-        let raw = std::fs::read_to_string(&path).map_err(|e| {
-            format!(
-                "failed to read daemon token at {}: {e}",
-                path.display()
-            )
-        })?;
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读不到连接后台服务用的 Token {}：{e}", path.display()))?;
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
-            return Err("daemon token file is empty".into());
+            return Err(format!("连接后台服务用的 Token {} 是空的", path.display()));
         }
         Ok(trimmed)
+    }
+
+    /// daemon 不让连的原因，它自己是用英文说的
+    fn explain_rejection(&self, addr: &str, message: &str) -> String {
+        if message.contains("unauthorized") {
+            return format!(
+                "后台服务（{addr}）不认 {} 里的 Token，它用的可能是另一个数据目录",
+                self.config.data_dir.display()
+            );
+        }
+        format!("后台服务（{addr}）拒绝了连接：{message}")
     }
 
     async fn daemon_is_outdated(&mut self, running_build: Option<&str>) -> bool {
@@ -413,13 +449,13 @@ impl ActorRuntime {
     where
         Tx: SinkExt<Message> + Unpin,
         Tx::Error: std::fmt::Display,
-        Rx: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+        Rx: StreamExt<Item = Result<Message, WsError>> + Unpin,
     {
         match daemon_has_running_tasks(ws_tx, ws_rx).await {
             Ok(false) => {}
             Ok(true) => {
                 warn!("an outdated daemon is running, but it has active tasks; keeping it for now");
-                return "后台服务是旧版本，等任务和它们留在后台的命令都结束后，重新打开应用即可更新".into();
+                return "后台服务是旧版本，等任务、暂停的消息和留在后台的命令都结束后，重新打开应用即可更新".into();
             }
             Err(e) => {
                 warn!("could not tell whether the outdated daemon is busy ({e}); keeping it");
@@ -449,6 +485,8 @@ impl ActorRuntime {
         {
             // 刚拉起过 daemon 的话也不必等冷却，旧的已经退出了
             self.last_spawn_at = None;
+            // 是我们让它退出的，不算出错
+            self.daemon = None;
             "正在更新后台服务".into()
         } else {
             warn!("failed to stop outdated daemon (pid {pid})");
@@ -456,28 +494,46 @@ impl ActorRuntime {
         }
     }
 
-    fn try_spawn_daemon(&mut self) {
-        if let Some(last) = self.last_spawn_at {
-            if last.elapsed() < Duration::from_secs(3) {
-                return;
+    /// 没有 daemon 在监听：把它拉起来。返回现在连不上的原因
+    fn revive_daemon(&mut self, addr: &str) -> String {
+        if !self.config.auto_spawn_daemon {
+            return format!("后台服务没有在运行（{addr}）");
+        }
+        if let Some(daemon) = &mut self.daemon {
+            match daemon.exit_reason() {
+                Some(reason) => {
+                    self.spawn_failure = Some(reason);
+                    self.daemon = None;
+                }
+                // 还在启动，再拉一个只会和它抢端口
+                None if daemon.is_slow() => {
+                    return format!("后台服务已经启动，但一直连不上（{addr}）");
+                }
+                None => {}
             }
         }
-        self.last_spawn_at = Some(Instant::now());
-
-        let Some(bin) = self.resolve_daemon_bin() else {
-            debug!("auto_spawn enabled but agent-daemon binary not found");
-            return;
-        };
-
-        info!("spawning daemon process from {}", bin.display());
-        let mut cmd = Command::new(bin);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // 故意不设置 kill_on_drop：Daemon 必须独立于客户端生命周期常驻
-        if let Err(e) = cmd.spawn() {
-            warn!("failed to auto-spawn agent-daemon: {e}");
+        let cooled_down = self.last_spawn_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
+        if self.daemon.is_none() && cooled_down {
+            self.last_spawn_at = Some(Instant::now());
+            match self.spawn_daemon() {
+                Ok(daemon) => self.daemon = Some(daemon),
+                Err(reason) => self.spawn_failure = Some(reason),
+            }
         }
+        // 上一次没起来的话，这一次多半也一样，先说上一次的
+        self.spawn_failure.clone().unwrap_or_else(|| "正在启动后台服务".into())
+    }
+
+    fn spawn_daemon(&self) -> Result<SpawnedDaemon, String> {
+        let Some(bin) = self.resolve_daemon_bin() else {
+            let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
+            return Err(format!(
+                "找不到后台服务程序 agent-daemon，它应该在 {}。请重新构建或重新安装应用",
+                dir.unwrap_or_default().display()
+            ));
+        };
+        info!("spawning daemon process from {}", bin.display());
+        SpawnedDaemon::spawn(&bin, &self.config.data_dir)
     }
 
     fn resolve_daemon_bin(&self) -> Option<PathBuf> {
@@ -502,16 +558,12 @@ impl ActorRuntime {
     }
 }
 
-mod anyhow_or_io_result {
-    pub type Result<T> = std::result::Result<T, String>;
-}
-
-/// 问 daemon 有没有正在执行或等待审批的任务。握手之后、正式收发之前调用。
+/// 问 daemon 手上有没有不能打断的任务。握手之后、正式收发之前调用。
 async fn daemon_has_running_tasks<Tx, Rx>(ws_tx: &mut Tx, ws_rx: &mut Rx) -> Result<bool, String>
 where
     Tx: SinkExt<Message> + Unpin,
     Tx::Error: std::fmt::Display,
-    Rx: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    Rx: StreamExt<Item = Result<Message, WsError>> + Unpin,
 {
     let id = Uuid::new_v4().to_string();
     let request = ClientMessage::Request {
@@ -536,8 +588,10 @@ where
                                 s.status,
                                 SessionStatus::Running | SessionStatus::WaitingApproval
                             )
-                            // 开发服务器这类留在后台的命令也归它管，换掉它会一起断掉
+                            // 开发服务器这类留在后台的命令也归它管，换掉它会一起断掉；
+                            // 停住的消息还等着用户继续，换掉它就取消了
                             || !s.background.is_empty()
+                            || s.queue_held
                         })),
                         RpcResult::Ok { .. } => Err("unexpected response".to_string()),
                         RpcResult::Err { error } => Err(error.message),
@@ -553,13 +607,8 @@ where
         .map_err(|_| "timed out".to_string())?
 }
 
-fn is_connection_refused(err: &tokio_tungstenite::tungstenite::Error) -> bool {
-    match err {
-        tokio_tungstenite::tungstenite::Error::Io(io_err) => {
-            io_err.kind() == std::io::ErrorKind::ConnectionRefused
-        }
-        _ => false,
-    }
+fn is_connection_refused(err: &WsError) -> bool {
+    matches!(err, WsError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 fn fail_all_pending<F>(pending: &mut HashMap<String, PendingCall>, make_err: F)
@@ -589,4 +638,150 @@ where
     S::Error: std::fmt::Display,
 {
     ws_tx.send(msg).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::DaemonClient;
+
+    /// 连不上时界面依次看到的原因，直到不再是「正在启动」。机器很忙时，假的 daemon 也可能启动得很慢
+    async fn reasons(config: ClientConfig) -> Vec<String> {
+        let client = DaemonClient::start(config);
+        let mut states = client.connection_state();
+        let mut seen: Vec<String> = Vec::new();
+        let starting = |reason: &String| reason == "正在启动后台服务" || reason.starts_with("后台服务已经启动");
+        while seen.last().is_none_or(starting) {
+            tokio::time::timeout(Duration::from_secs(20), states.changed()).await.unwrap().unwrap();
+            if let ConnectionState::Reconnecting { reason, .. } = &*states.borrow_and_update() {
+                seen.push(reason.clone());
+            }
+        }
+        client.shutdown().await;
+        seen.dedup();
+        seen
+    }
+
+    async fn reason(config: ClientConfig) -> String {
+        reasons(config).await.pop().unwrap()
+    }
+
+    fn config(port: u16) -> ClientConfig {
+        ClientConfig {
+            ws_url: format!("ws://127.0.0.1:{port}"),
+            data_dir: std::env::temp_dir().join(format!("orch-actor-{}", Uuid::new_v4())),
+            token_override: Some("t".into()),
+            auto_spawn_daemon: false,
+            ..Default::default()
+        }
+    }
+
+    /// 占一个端口再放掉：没有谁在那里。
+    /// 别的测试这时拉起的子进程可能短暂地带着它，等到真的连不上为止
+    fn free_port() -> u16 {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        while !std::net::TcpStream::connect(addr).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        addr.port()
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_is_told_apart_from_the_wrong_program() {
+        let port = free_port();
+        assert_eq!(reason(config(port)).await, format!("后台服务没有在运行（127.0.0.1:{port}）"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").await;
+            }
+        });
+        let reason = reason(config(port)).await;
+        assert!(reason.starts_with(&format!("127.0.0.1:{port} 上运行的不是后台服务")), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_of_any_size_can_be_opened() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = ws.next().await;
+            let ack = ServerMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_id: "d".into(),
+                current_seq: 0,
+                build: None,
+                pid: None,
+            };
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Message::Text(text) = message else { continue };
+                let Ok(ClientMessage::Request { id, .. }) = serde_json::from_str(&text) else { continue };
+                let project = agent_protocol::Project {
+                    id: agent_protocol::ProjectId::new(),
+                    name: "x".repeat(20 << 20),
+                    root_path: "/".into(),
+                    created_at_ms: 0,
+                };
+                let data = agent_protocol::RpcResponseData::Projects { projects: vec![project] };
+                let response = ServerMessage::Response { id, result: RpcResult::Ok { data } };
+                ws.send(Message::Text(serde_json::to_string(&response).unwrap().into())).await.unwrap();
+            }
+        });
+        let client = DaemonClient::start(config(port));
+        let connected = |state: &ConnectionState| matches!(state, ConnectionState::Connected { .. });
+        tokio::time::timeout(Duration::from_secs(20), client.connection_state().wait_for(connected)).await.unwrap().unwrap();
+        assert_eq!(client.list_projects().await.unwrap()[0].name.len(), 20 << 20);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_will_not_let_us_in_says_why() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _hello = ws.next().await;
+                let refused = ServerMessage::FatalError { message: "unauthorized token".into() };
+                ws.send(Message::Text(serde_json::to_string(&refused).unwrap().into())).await.unwrap();
+            }
+        });
+        let refused = reason(config(port)).await;
+        assert!(refused.contains("的 Token，它用的可能是另一个数据目录"), "{refused}");
+
+        let config = ClientConfig { token_override: None, ..config(port) };
+        let token = config.data_dir.join("daemon.token");
+        let unread = reason(config).await;
+        assert!(unread.starts_with(&format!("读不到连接后台服务用的 Token {}", token.display())), "{unread}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_does_not_come_up_says_why() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let broken = ClientConfig { auto_spawn_daemon: true, ..config(free_port()) };
+        // 应用旁边没有 daemon
+        let missing = reason(broken.clone()).await;
+        assert!(missing.starts_with("找不到后台服务程序 agent-daemon"), "{missing}");
+
+        // 一启动就退出
+        std::fs::create_dir_all(&broken.data_dir).unwrap();
+        let bin = broken.data_dir.join("fake-daemon");
+        std::fs::write(&bin, "#!/bin/sh\necho 'Error: 打不开数据库' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = ClientConfig { daemon_bin: Some(bin), ..broken.clone() };
+        let seen = reasons(config).await;
+        assert_eq!(seen[0], "正在启动后台服务");
+        assert_eq!(seen.last().unwrap(), "后台服务退出了（退出码 1）：打不开数据库");
+        std::fs::remove_dir_all(&broken.data_dir).unwrap();
+    }
 }

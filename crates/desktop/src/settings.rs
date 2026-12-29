@@ -393,6 +393,8 @@ pub struct SettingsView {
     /// Agent 列表是否已经从 daemon 拿到过
     providers_loaded: bool,
     connection: (Hsla, SharedString),
+    /// 为什么没连上 daemon
+    connection_problem: Option<SharedString>,
     /// 正在把选中的图片复制进数据目录
     importing_background: bool,
     background_error: Option<SharedString>,
@@ -443,6 +445,7 @@ impl SettingsView {
             providers: Vec::new(),
             providers_loaded: false,
             connection: (gpui_kit::transparent_black(), SharedString::default()),
+            connection_problem: None,
             importing_background: false,
             background_error: None,
             _subscriptions: subscriptions,
@@ -455,8 +458,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub fn set_connection(&mut self, color: Hsla, text: SharedString, cx: &mut Context<Self>) {
+    pub fn set_connection(
+        &mut self,
+        color: Hsla,
+        text: SharedString,
+        problem: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.connection = (color, text);
+        self.connection_problem = problem;
         cx.notify();
     }
 
@@ -660,22 +670,38 @@ impl SettingsView {
                     .text_color(muted_fg)
                     .child(env!("CARGO_PKG_VERSION")),
             ),
-            Row::new(
-                "Daemon",
-                "在后台运行 Agent 的本地服务，关闭窗口后任务仍会继续",
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(div().size(px(7.)).rounded_full().bg(self.connection.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted_fg)
-                            .child(self.connection.1.clone()),
-                    ),
-            ),
+            Row {
+                is_error: self.connection_problem.is_some(),
+                ..Row::new(
+                    "Daemon",
+                    self.connection_problem
+                        .clone()
+                        .unwrap_or_else(|| "在后台运行 Agent 的本地服务，关闭窗口后任务仍会继续".into()),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().size(px(7.)).rounded_full().bg(self.connection.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted_fg)
+                                .child(self.connection.1.clone()),
+                        ),
+                )
+            },
         ];
         if let Some(dir) = DesktopSettings::data_dir(cx) {
+            let logs = agent_client::log_dir(&dir);
+            rows.push(Row::new(
+                "日志",
+                "应用和 Daemon 的运行记录，出问题时可以在里面找原因",
+                Button::new("reveal-logs")
+                    .outline()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .label("打开")
+                    .on_click(move |_, _, cx| cx.open_with_system(&logs)),
+            ));
             rows.push(Row::new(
                 "数据目录",
                 dir.to_string_lossy().to_string(),

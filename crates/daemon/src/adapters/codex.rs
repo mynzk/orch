@@ -401,10 +401,11 @@ async fn run_once(
     }
 
     if let Some(ref thread_id) = ctx.provider_session_id {
-        cmd.arg("resume").arg(thread_id).arg(&ctx.prompt);
-    } else {
-        cmd.arg(&ctx.prompt);
+        cmd.arg("resume").arg(thread_id);
     }
+    // 消息从标准输入给它。写在参数里的话，以 `-` 开头的会被当成选项，只有一个 `review` 的会被当成子命令，
+    // 太长的根本启动不了
+    cmd.arg("-");
     // -i 是变长参数，必须放在 prompt 之后，否则会把 prompt 当成图片路径吞掉
     for image in &ctx.attachments {
         cmd.arg("-i").arg(image);
@@ -412,10 +413,17 @@ async fn run_once(
 
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().context("Codex 启动不了")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = ctx.prompt.clone();
+        // 不在这里等它读完，不然长消息会让「停止」没有反应。它提前退出时写不进去，原因看它自己怎么说
+        tokio::spawn(async move {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+        });
+    }
     let stdout = child.stdout.take().context("missing codex stdout")?;
     let stderr = child.stderr.take().context("missing codex stderr")?;
 
@@ -849,6 +857,38 @@ echo '{"type":"turn.completed"}'
         assert!(said[0].contains("找不到这个任务之前的会话"), "{said:?}");
         // 重试了两次，只占一条提示
         assert_eq!(said[1..], ["和 Codex 的服务断开了，重试了 2 次", "好的"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn any_message_reaches_codex_as_it_was_written() {
+        let cli = r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$@" > "$dir/args"
+cat > "$dir/message"
+echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"turn.completed"}'
+"#;
+        // 像选项的、像子命令的，还有长得放不进命令行的
+        let long = "长".repeat(1 << 20);
+        let cases = [("- 先看看\n- 再改", false), ("--help", true), ("review", false), ("review", true), (&long, true)];
+        let runs = cases.map(|(message, resumed)| async move {
+            let turn = crate::adapters::testing::Turn::start(cli, "old").await;
+            let (_cancel, cancel_rx) = watch::channel(false);
+            let ctx = AdapterContext {
+                provider_session_id: resumed.then(|| "old".into()),
+                attachments: vec![PathBuf::from("/tmp/a.png")],
+                ..turn.context(message)
+            };
+            run_turn_with(&turn.cli, ctx, turn.emitter.clone(), cancel_rx).await.unwrap();
+            let read = |name: &str| std::fs::read_to_string(turn.cli.with_file_name(name)).unwrap();
+            assert!(read("message") == message, "{:.20}", read("message"));
+            let args = read("args");
+            let tail = if resumed { "\nresume\nold\n-\n-i\n/tmp/a.png\n" } else { "\n-\n-i\n/tmp/a.png\n" };
+            assert!(args.ends_with(tail) && args.contains("resume") == resumed, "{args}");
+            turn.finish().await;
+        });
+        futures_util::future::join_all(runs).await;
     }
 
     /// 用假的 CLI 跑一轮，返回报的错，以及留下的正文和提示
