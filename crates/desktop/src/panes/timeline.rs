@@ -768,6 +768,11 @@ impl TimelinePane {
         self.draft_number
     }
 
+    #[cfg(test)]
+    pub fn draft_project(&self) -> &ProjectChoice {
+        &self.draft_project
+    }
+
     /// 只管接下来新建的任务，已有的任务不受影响
     pub fn set_draft_project(&mut self, choice: ProjectChoice, cx: &mut Context<Self>) {
         if self.draft_project != choice {
@@ -1147,6 +1152,17 @@ impl TimelinePane {
 
     pub fn shown_session(&self) -> Option<&SessionId> {
         self.session.as_ref().map(|s| &s.id)
+    }
+
+    /// 眼前这个任务用的是哪个项目。没有打开任务，或者那个项目已经不在了，就是 None
+    pub fn shown_project(&self) -> Option<ProjectChoice> {
+        match &self.session.as_ref()?.project_id {
+            None => Some(ProjectChoice::NoProject),
+            Some(id) => {
+                let known = self.projects.iter().any(|project| &project.id == id);
+                known.then(|| ProjectChoice::Project(id.clone()))
+            }
+        }
     }
 
     /// 消息没发出去，把内容还给用户。不直接写进输入框：那里可能正在写下一条，也可能已经换了任务

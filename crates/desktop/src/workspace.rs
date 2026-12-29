@@ -893,17 +893,18 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// 切到「新建任务」草稿页；`project` 指定时预选该项目，否则还是上次选的
+    /// 切到「新建任务」草稿页，预选 `project`；没有指定就用眼前这个任务的项目，本来就在草稿页的保持所选
     fn enter_draft(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
         self.active_session_id = None;
         self.diff_stat = None;
         self.sidebar
             .update(cx, |sb, cx| sb.set_active_session(None, cx));
         self.timeline.update(cx, |tl, cx| {
-            tl.set_session_snapshot(None, vec![], vec![], cx);
-            if let Some(project) = project {
-                tl.set_draft_project(ProjectChoice::Project(project), cx);
+            // 换页之前先选好：换过去之后就不知道刚才看的是哪个任务了
+            if let Some(choice) = project.map(ProjectChoice::Project).or_else(|| tl.shown_project()) {
+                tl.set_draft_project(choice, cx);
             }
+            tl.set_session_snapshot(None, vec![], vec![], cx);
         });
         self.inspector
             .update(cx, |ins, cx| ins.set_snapshot(None, vec![], cx));
@@ -2580,6 +2581,62 @@ mod tests {
             assert_eq!(shown, (None, "另一件事".into()));
             assert!(workspace.read_with(cx, |ws, _| ws.sessions_cache.contains_key(&ready.id)));
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_task_uses_the_project_the_user_is_in(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let projects = ["一", "二"].map(|name| Project {
+            id: ProjectId::new(),
+            name: name.into(),
+            root_path: format!("/tmp/{name}"),
+            created_at_ms: 0,
+        });
+        timeline.update(cx, |tl, cx| tl.set_projects(projects.to_vec(), cx));
+        let [first, second] = projects.map(|project| project.id);
+        let (in_first, in_second) = (task("一", &first), task("二", &second));
+        let loose = Session { project_id: None, ..task("随便问问", &first) };
+        let orphan = task("项目已经移除", &ProjectId::new());
+        let view = |cx: &mut TestAppContext, sess: &Session| {
+            workspace.update(cx, |ws, cx| {
+                ws.apply_session_update(sess.clone(), cx);
+                ws.select_session(sess.id.clone(), cx);
+            });
+        };
+        let start = |cx: &mut TestAppContext| {
+            frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| ws.start_new_task(window, cx)));
+            timeline.read_with(cx, |tl, _| tl.draft_project().clone())
+        };
+        let pick = |cx: &mut TestAppContext, choice: ProjectChoice| {
+            timeline.update(cx, |tl, cx| tl.set_draft_project(choice, cx));
+        };
+        let (first, second) = (ProjectChoice::Project(first), ProjectChoice::Project(second));
+
+        // 上一次选了不使用项目，换到哪个项目的任务，新建的就用哪个项目
+        pick(cx, ProjectChoice::NoProject);
+        view(cx, &in_second);
+        assert_eq!(start(cx), second);
+        pick(cx, ProjectChoice::NoProject);
+        view(cx, &in_first);
+        assert_eq!(start(cx), first);
+        // 眼前的任务没有项目，新建的也没有
+        view(cx, &loose);
+        assert_eq!(start(cx), ProjectChoice::NoProject);
+        // 已经在新建任务页：刚选的就是当前的
+        pick(cx, second.clone());
+        assert_eq!(start(cx), second);
+        // 项目已经不在了，不能选它
+        view(cx, &orphan);
+        assert_eq!(start(cx), second);
+
+        // 移除了最后一个任务，回到新建任务页也一样
+        pick(cx, ProjectChoice::NoProject);
+        workspace.update(cx, |ws, _| ws.sessions_cache.clear());
+        view(cx, &in_first);
+        workspace.update(cx, |ws, cx| ws.forget_session(&in_first.id, cx));
+        let shown = timeline.read_with(cx, |tl, _| (tl.shown_session().cloned(), tl.draft_project().clone()));
+        assert_eq!(shown, (None, first));
     }
 
     #[gpui_kit::test]
