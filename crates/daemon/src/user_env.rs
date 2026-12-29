@@ -18,6 +18,8 @@ use tokio::time::{timeout, Instant};
 use tracing::{info, warn};
 
 type Vars = Arc<Vec<(String, String)>>;
+/// 要来的变量，和什么时候要到的。还在等 shell、先用猜的，没有时间
+type Answer = Option<(Vars, Option<Instant>)>;
 
 /// 这么久还没要到，就先用猜的，不让用户一直等。要比客户端等一个请求的时间短
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -30,9 +32,9 @@ const MARK: &str = "__AGENT_ORCH_ENV__";
 /// 向登录 shell 要来的环境
 struct ShellEnv {
     shell: String,
-    known: watch::Sender<Option<Vars>>,
-    /// 上次问完是什么时候。问的时候一直锁着，不会同时问好几次
-    asked: Mutex<Instant>,
+    known: watch::Sender<Answer>,
+    /// 重新问的时候一直锁着，不会同时问好几次
+    asking: Mutex<()>,
 }
 
 /// 从终端启动时环境本来就是完整的，不去动它，返回 None
@@ -44,7 +46,7 @@ fn shell_env() -> Option<&'static ShellEnv> {
         in_bundle.then(|| {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
             let known = look_up(shell.clone(), PATIENCE, LIMIT, process_var);
-            ShellEnv { shell, known, asked: Mutex::new(Instant::now()) }
+            ShellEnv { shell, known, asking: Mutex::default() }
         })
     })
     .as_ref()
@@ -74,8 +76,8 @@ pub async fn refresh() -> bool {
 pub fn refresh_in_background() {
     if let Some(env) = shell_env() {
         // 在这里就占住，紧接着来等的才等得到。占不住就是已经在问了
-        if let Ok(asked) = env.asked.try_lock() {
-            tokio::spawn(env.ask_again(asked, PATIENCE, FRESH, process_var));
+        if let Ok(asking) = env.asking.try_lock() {
+            tokio::spawn(env.ask_again(asking, PATIENCE, FRESH, process_var));
         }
     }
 }
@@ -83,37 +85,48 @@ pub fn refresh_in_background() {
 /// 正在重新问的话，等它问完
 pub async fn settled() {
     if let Some(env) = shell_env() {
-        drop(env.asked.lock().await);
+        drop(env.asking.lock().await);
     }
 }
 
 impl ShellEnv {
     async fn refresh(&self, patience: Duration, fresh: Duration, current: impl Fn(&str) -> Option<String>) -> bool {
         let before = latest(self.known.subscribe()).await;
-        self.ask_again(self.asked.lock().await, patience, fresh, current).await;
+        self.ask_again(self.asking.lock().await, patience, fresh, current).await;
         *latest(self.known.subscribe()).await != *before
     }
 
     async fn ask_again(
         &self,
-        mut asked: MutexGuard<'_, Instant>,
+        _asking: MutexGuard<'_, ()>,
         patience: Duration,
         fresh: Duration,
         current: impl Fn(&str) -> Option<String>,
     ) {
         // 第一次还没问完，等它就好
-        latest(self.known.subscribe()).await;
-        if asked.elapsed() < fresh {
+        let mut known = self.known.subscribe();
+        latest(known.clone()).await;
+        if known.borrow_and_update().as_ref().is_some_and(|(_, at)| at.is_some_and(|at| at.elapsed() < fresh)) {
             return;
         }
-        let printed = timeout(patience, ask(&self.shell)).await.context("it is taking too long").flatten();
-        *asked = Instant::now();
+        let printed = tokio::select! {
+            printed = timeout(patience, ask(&self.shell)) => printed.context("it is taking too long").flatten(),
+            // 第一次问的这时才答复，同样是刚要到的
+            _ = known.changed() => return,
+        };
         match printed {
             Ok(printed) => {
-                self.known.send_replace(Some(Arc::new(vars_to_add(&printed, current))));
+                self.known.send_replace(answer(vars_to_add(&printed, current)));
             }
-            // 之前要到的还能用
-            Err(e) => warn!("could not refresh the environment from {}: {e:#}", self.shell),
+            Err(e) => {
+                warn!("could not refresh the environment from {}: {e:#}", self.shell);
+                // 之前要到的还能用，也不用马上再问
+                self.known.send_modify(|known| {
+                    if let Some((_, at)) = known {
+                        *at = Some(Instant::now());
+                    }
+                });
+            }
         }
     }
 }
@@ -137,11 +150,15 @@ pub async fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-async fn latest(mut answer: watch::Receiver<Option<Vars>>) -> Vars {
-    match answer.wait_for(Option::is_some).await {
-        Ok(vars) => vars.clone().unwrap_or_default(),
+async fn latest(mut known: watch::Receiver<Answer>) -> Vars {
+    match known.wait_for(Option::is_some).await {
+        Ok(answer) => answer.as_ref().map(|(vars, _)| vars.clone()).unwrap_or_default(),
         Err(_) => Vars::default(),
     }
+}
+
+fn answer(vars: Vec<(String, String)>) -> Answer {
+    Some((Arc::new(vars), Some(Instant::now())))
 }
 
 /// 去问 shell。等得太久就先给出猜的，它答复之后再换成真的
@@ -150,33 +167,47 @@ fn look_up(
     patience: Duration,
     limit: Duration,
     current: impl Fn(&str) -> Option<String> + Send + 'static,
-) -> watch::Sender<Option<Vars>> {
+) -> watch::Sender<Answer> {
     let (known, _) = watch::channel(None);
-    let answer = known.clone();
+    let sender = known.clone();
     tokio::spawn(async move {
         let started = Instant::now();
         let asking = ask(&shell);
         tokio::pin!(asking);
+        let mut guess = None;
         let printed = match timeout(patience, &mut asking).await {
             Ok(printed) => printed,
             Err(_) => {
                 warn!("{shell} is taking long to start, guessing its environment for now");
-                known.send_replace(Some(Arc::new(usual_places(&current))));
+                guess = Some((Arc::new(usual_places(&current)), None));
+                known.send_replace(guess.clone());
                 timeout(limit, asking).await.context("it never finished starting").flatten()
             }
         };
-        match printed {
+        let found = match printed {
             Ok(printed) => {
                 info!("got the environment from {shell} in {:.1?}", started.elapsed());
-                known.send_replace(Some(Arc::new(vars_to_add(&printed, &current))));
+                answer(vars_to_add(&printed, &current))
             }
             Err(e) => {
                 warn!("could not get the environment from {shell}: {e:#}");
-                known.send_replace(Some(Arc::new(usual_places(&current))));
+                if guess.is_some() {
+                    return;
+                }
+                answer(usual_places(&current))
             }
-        }
+        };
+        // 等得太久的话，这期间可能已经重新问过、要到了。那份更新，不能拿这份换掉
+        known.send_if_modified(|known| {
+            let vars = |answer: &Answer| answer.as_ref().map(|(vars, _)| Arc::as_ptr(vars));
+            let untouched = vars(known) == vars(&guess);
+            if untouched {
+                *known = found;
+            }
+            untouched
+        });
     });
-    answer
+    sender
 }
 
 /// 让登录 shell 把它的环境打印出来
@@ -314,7 +345,7 @@ mod tests {
         let slower = shell("slower", "sleep 1; export FROM_CONFIG=1");
         let mut answer = look_up(slower, short, long, current).subscribe();
         assert_eq!(*latest(answer.clone()).await, guess);
-        let real = |vars: &Option<Vars>| vars.as_ref().is_some_and(|vars| vars.contains(&from_config));
+        let real = |known: &Answer| known.as_ref().is_some_and(|(vars, _)| vars.contains(&from_config));
         assert!(answer.wait_for(real).await.is_ok());
 
         // 卡死的、什么也没说就退出的、根本不存在的：一直用猜的
@@ -323,6 +354,67 @@ mod tests {
             while answer.changed().await.is_ok() {}
             assert_eq!(*latest(answer).await, guess);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_was_slow_once_does_not_spoil_later_answers() {
+        let dir = std::env::temp_dir().join(format!("orch-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 第一次启动做 `first`，之后做 `later`；每启动一次记一笔
+        let start = |name: &str, first: &str, later: &str, patience: u64, limit: u64| {
+            let path = dir.join(name);
+            let config = format!("if mkdir \"$0.first\" 2>/dev/null; then {first}; else {later}; fi; export PROXY; echo >> \"$0.starts\"");
+            std::fs::write(&path, format!("#!/bin/sh\n[ $# = 0 ] && exit\n{config}\neval \"$2\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // macOS 头一次启动一个新写的脚本可能要好几秒，先空跑一次，不算在下面的时间里
+            assert!(std::process::Command::new(&path).status().unwrap().success());
+            let path = path.to_string_lossy().into_owned();
+            let known = look_up(path.clone(), Duration::from_millis(patience), Duration::from_millis(limit), current);
+            ShellEnv { shell: path, known, asking: Mutex::default() }
+        };
+        let proxy = async |env: &ShellEnv| {
+            let vars = latest(env.known.subscribe()).await;
+            vars.iter().find(|(name, _)| name == "PROXY").map(|(_, value)| value.clone())
+        };
+        let long = Duration::from_secs(20);
+        // 第一次的真的开始了，再去重新问
+        let started = async |name: &str| {
+            for _ in 0..2000 {
+                if dir.join(format!("{name}.first")).exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("{name} never started");
+        };
+
+        // 等不及先用猜的，重新问到了。第一次的后来才放弃，或者才答复，都不能把新的换掉
+        for (name, first) in [("stuck", "exec sleep 30"), ("late", "sleep 2; PROXY=first")] {
+            let env = start(name, first, "PROXY=later", 100, 3000);
+            assert_eq!(proxy(&env).await, None);
+            started(name).await;
+            // 猜的不算刚问过，马上就要重新问
+            assert!(env.refresh(long, long, current).await);
+            assert_eq!(proxy(&env).await.as_deref(), Some("later"));
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            assert_eq!(proxy(&env).await.as_deref(), Some("later"), "{name}");
+        }
+
+        // 每次启动都很慢的：重新问的还没答复，第一次的先到了，就用它，不接着等
+        let env = start("slower", "sleep 1; PROXY=first", "exec sleep 30", 100, 20_000);
+        assert_eq!(proxy(&env).await, None);
+        started("slower").await;
+        let asked = Instant::now();
+        assert!(env.refresh(long, long, current).await);
+        assert!(asked.elapsed() < long / 2, "waited for the second one too");
+        assert_eq!(proxy(&env).await.as_deref(), Some("first"));
+
+        // 启动本来就慢的，刚答复完也算刚问过，不会马上又启动一次
+        let env = start("slow", "sleep 1; PROXY=first", "PROXY=later", 20_000, 20_000);
+        assert!(!env.refresh(long, Duration::from_millis(900), current).await);
+        assert_eq!(proxy(&env).await.as_deref(), Some("first"));
+        assert_eq!(std::fs::read_to_string(dir.join("slow.starts")).unwrap().lines().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -339,7 +431,7 @@ mod tests {
         configure("export PROXY=old");
         let path = shell.to_string_lossy().into_owned();
         let known = look_up(path.clone(), long, long, current);
-        let env = ShellEnv { shell: path, known, asked: Mutex::new(Instant::now()) };
+        let env = ShellEnv { shell: path, known, asking: Mutex::default() };
         let proxy = async || {
             let vars = latest(env.known.subscribe()).await;
             vars.iter().find(|(name, _)| name == "PROXY").map(|(_, value)| value.clone())
@@ -354,9 +446,9 @@ mod tests {
         assert_eq!(proxy().await.as_deref(), Some("new"));
         // 在后台问的时候，要等的就等它问完
         configure("sleep 0.3; export PROXY=newer");
-        let asking = env.ask_again(env.asked.try_lock().unwrap(), long, Duration::ZERO, current);
+        let asking = env.ask_again(env.asking.try_lock().unwrap(), long, Duration::ZERO, current);
         let waiting = async {
-            drop(env.asked.lock().await);
+            drop(env.asking.lock().await);
             proxy().await
         };
         assert_eq!(tokio::join!(asking, waiting).1.as_deref(), Some("newer"));

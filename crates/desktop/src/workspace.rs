@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
     AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SessionStatus, SubmitMode, TurnId, TurnStatus,
-    DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT,
+    RpcError, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -35,6 +35,11 @@ pub const HEADER_HEIGHT: Pixels = px(44.);
 /// 连不上后台多久之后才说原因。刚断开时多半马上就好，比如它还在启动
 const OFFLINE_GRACE: Duration = Duration::from_secs(1);
 
+/// 旧版本的后台服务遇到不认识的请求不会答复，等这么久就够了
+const OUTDATED_PATIENCE: Duration = Duration::from_secs(5);
+const TOO_OLD_FOR_NO_PROJECT: &str =
+    "后台服务还是旧版本，不能新建不使用项目的任务。等任务、暂停的消息和留在后台的命令都结束后，重开应用就会更新";
+
 /// 消息为什么没发出去，接在「消息」两个字后面读
 fn unsent_reason(error: &ClientError) -> String {
     match error {
@@ -55,6 +60,17 @@ fn failure_reason(error: ClientError) -> String {
         ClientError::NotConnected => "还没连上后台服务".into(),
         ClientError::Disconnected | ClientError::Timeout => "后台服务没有回应".into(),
         other => other.to_string(),
+    }
+}
+
+/// 移除没有成功时说什么。`what` 是「项目」或「任务」
+fn removal_failure(what: &str, error: ClientError) -> String {
+    match error {
+        // 请求已经发出去了，那边可能还在做
+        ClientError::Disconnected | ClientError::Timeout => {
+            format!("没有等到移除{what}的结果，可能还在进行。过一会儿看看它还在不在列表里")
+        }
+        other => format!("无法移除{what}：{}", failure_reason(other)),
     }
 }
 
@@ -799,14 +815,16 @@ impl WorkspaceView {
                 });
                 answer.await.inspect_err(|e| tracing::warn!("failed to load providers: {e}")).ok()
             };
-            let mut shown = Vec::new();
+            let mut shown = None;
             // 有没找到的就再问一次：可能是刚装上的，这一次 daemon 会等到用户的 shell 重新答复
             for _ in 0..2 {
                 let Some(providers) = ask().await else {
                     return;
                 };
-                let available: Vec<bool> = providers.iter().map(|provider| provider.available).collect();
-                if available != shown {
+                let complete = providers.iter().all(|provider| provider.available);
+                // 找到的还是那几个也可能有变化，比如这次才问出它有哪些模型
+                if shown.as_ref() != Some(&providers) {
+                    shown = Some(providers.clone());
                     let _ = this.update(cx, |ws, cx| {
                         ws.settings
                             .update(cx, |st, cx| st.set_providers(providers.clone(), cx));
@@ -814,10 +832,9 @@ impl WorkspaceView {
                             .update(cx, |tl, cx| tl.set_providers(providers, cx));
                     });
                 }
-                if available.iter().all(|available| *available) {
+                if complete {
                     return;
                 }
-                shown = available;
             }
         })
         .detach();
@@ -896,8 +913,10 @@ impl WorkspaceView {
     fn start_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.enter_draft(None, cx);
-        self.timeline
-            .update(cx, |tl, cx| tl.focus_composer(window, cx));
+        self.timeline.update(cx, |tl, cx| {
+            tl.start_another_draft();
+            tl.focus_composer(window, cx)
+        });
     }
 
     /// 草稿页提交：先建任务，再把指令作为第一轮发出（daemon 以第一个问题作为任务标题）
@@ -919,22 +938,30 @@ impl WorkspaceView {
         // 建任务时还没有提问，返回的会话标题为空；这里按同一规则先填上，
         // 免得它晚于 daemon 推来的带标题会话写入缓存时把标题冲掉
         let title = agent_protocol::title_from_prompt(&prompt);
+        // 旧版本的后台服务不认识不使用项目的任务，也不会答复。能做的话马上就建好了，不用等到超时
+        let outdated = matches!(self.connection_state, ConnectionState::Connected { daemon_outdated: true, .. });
+        let doubtful = outdated && project_id.is_none();
         // 不用独立 Worktree 的马上就能建好，不用说
+        let draft = self.timeline.read(cx).draft_number();
         let creating = use_worktree
             .then(|| self.timeline.update(cx, |tl, cx| tl.start_creating(prompt.clone(), cx)));
         cx.spawn_in(window, async move |this, cx| {
             let created = run_on_tokio(&rt, async move {
-                let mut sess = client
-                    .create_session(
-                        project_id,
-                        None,
-                        provider_id,
-                        model,
-                        Some(reasoning_effort),
-                        access_mode,
-                        use_worktree,
-                    )
-                    .await?;
+                let creating = client.create_session(
+                    project_id,
+                    None,
+                    provider_id,
+                    model,
+                    Some(reasoning_effort),
+                    access_mode,
+                    use_worktree,
+                );
+                let mut sess = if doubtful {
+                    let answer = tokio::time::timeout(OUTDATED_PATIENCE, creating).await;
+                    answer.map_err(|_| ClientError::Rpc(RpcError::invalid_params(TOO_OLD_FOR_NO_PROJECT)))??
+                } else {
+                    creating.await?
+                };
                 let sent = client
                     .submit_turn(sess.id.clone(), prompt, attachments, SubmitMode::NormalOrQueue)
                     .await;
@@ -952,7 +979,7 @@ impl WorkspaceView {
                 match created {
                     Ok((sess, sent)) => {
                         let failed = sent.err().map(|e| (message, e));
-                        ws.open_new_task(sess, failed, window, cx)
+                        ws.open_new_task(sess, draft, failed, window, cx)
                     }
                     Err(e) => {
                         let reason = match e {
@@ -971,10 +998,12 @@ impl WorkspaceView {
     }
 
     /// 任务建好了，打开它。第一条消息没跟上时，留在这个任务里重发。
-    /// 等的时候用户已经去看别的任务了，就不打开：可能正写到一半，后半句会写到新任务里去
+    /// 等的时候用户已经去看别的任务、或者在写另一个新任务了，就不打开：可能正写到一半，后半句会写到这个任务里去。
+    /// `draft` 是它发出时的编号
     fn open_new_task(
         &mut self,
         sess: Session,
+        draft: usize,
         failed: Option<(Message, ClientError)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -982,7 +1011,7 @@ impl WorkspaceView {
         let sid = sess.id.clone();
         self.sessions_cache.insert(sid.clone(), sess.clone());
         self.sidebar.update(cx, |sb, cx| sb.upsert_session(sess.clone(), cx));
-        if self.active_session_id.is_none() {
+        if self.active_session_id.is_none() && self.timeline.read(cx).draft_number() == draft {
             self.timeline.update(cx, |tl, cx| tl.carry_draft_into(&sid, cx));
             self.select_session(sid.clone(), cx);
         }
@@ -1316,16 +1345,7 @@ impl WorkspaceView {
                     notify_worktree_backups(&backup_refs, window, cx);
                     ws.forget_session(&session_id, cx)
                 }
-                Err(e) => {
-                    let reason = match e {
-                        ClientError::Rpc(error) => error.message,
-                        other => other.to_string(),
-                    };
-                    window.push_notification(
-                        Notification::error(format!("无法移除任务：{reason}")),
-                        cx,
-                    );
-                }
+                Err(e) => window.push_notification(Notification::error(removal_failure("任务", e)), cx),
             });
         })
         .detach();
@@ -1383,33 +1403,28 @@ impl WorkspaceView {
     fn delete_project(&self, project_id: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
+        self.settings.update(cx, |st, cx| st.set_removing(&project_id, true, cx));
         cx.spawn_in(window, async move |this, cx| {
             let pid = project_id.clone();
             let deleted = run_on_tokio(&rt, async move { client.delete_project(pid).await }).await;
-            let _ = this.update_in(cx, |ws, window, cx| match deleted {
-                Ok(backup_refs) => {
-                    let removed: Vec<SessionId> = ws
-                        .sessions_cache
-                        .values()
-                        .filter(|s| s.project_id.as_ref() == Some(&project_id))
-                        .map(|s| s.id.clone())
-                        .collect();
-                    for sid in &removed {
-                        ws.timeline.update(cx, |tl, cx| tl.forget_session(sid, cx));
-                        ws.clear_alert(sid, cx);
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.settings.update(cx, |st, cx| st.set_removing(&project_id, false, cx));
+                match deleted {
+                    Ok(backup_refs) => {
+                        let removed: Vec<SessionId> = ws
+                            .sessions_cache
+                            .values()
+                            .filter(|s| s.project_id.as_ref() == Some(&project_id))
+                            .map(|s| s.id.clone())
+                            .collect();
+                        for sid in &removed {
+                            ws.timeline.update(cx, |tl, cx| tl.forget_session(sid, cx));
+                            ws.clear_alert(sid, cx);
+                        }
+                        notify_worktree_backups(&backup_refs, window, cx);
+                        ws.load_initial_data(cx)
                     }
-                    notify_worktree_backups(&backup_refs, window, cx);
-                    ws.load_initial_data(cx)
-                }
-                Err(e) => {
-                    let reason = match e {
-                        ClientError::Rpc(error) => error.message,
-                        other => other.to_string(),
-                    };
-                    window.push_notification(
-                        Notification::error(format!("无法移除项目：{reason}")),
-                        cx,
-                    );
+                    Err(e) => window.push_notification(Notification::error(removal_failure("项目", e)), cx),
                 }
             });
         })
@@ -1468,6 +1483,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.timeline.read(cx).is_rewinding(&session_id) {
+            window.push_notification(Notification::warning("这个任务正在回退，请等它完成"), cx);
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let warning = self.rewind_warning(&session_id, &turn_id, cx);
         let description: SharedString = warning.description().into();
@@ -1503,12 +1522,14 @@ impl WorkspaceView {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
         let sid = session_id.clone();
+        self.timeline.update(cx, |tl, cx| tl.set_rewinding(&sid, true, cx));
 
         cx.spawn_in(window, async move |this, cx| {
             let rewound = run_on_tokio(&rt, async move {
                 client.rewind_to_turn(session_id, turn_id, despite_others).await
             })
             .await;
+            let _ = this.update(cx, |ws, cx| ws.timeline.update(cx, |tl, cx| tl.set_rewinding(&sid, false, cx)));
             let _ = this.update_in(cx, |ws, window, cx| match rewound {
                 Ok(rewound) => {
                     if let Some(backup) = &rewound.backup_ref {
@@ -2210,8 +2231,13 @@ mod tests {
         assert_eq!(click(cx, "projects".into()), (false, 0));
         assert_eq!(click(cx, remove.clone()), (true, 0));
         assert_eq!(click(cx, "cancel".into()), (false, 0));
-        assert_eq!(click(cx, remove), (true, 0));
+        assert_eq!(click(cx, remove.clone()), (true, 0));
         assert_eq!(click(cx, "ok".into()), (false, 1));
+        // 没移除成，可以再来一次；正在移除时不能
+        assert_eq!(click(cx, remove.clone()), (true, 1));
+        assert_eq!(click(cx, "cancel".into()), (false, 1));
+        workspace.update(cx, |ws, cx| ws.settings.update(cx, |st, cx| st.set_removing(&project.id, true, cx)));
+        assert_eq!(click(cx, remove), (false, 1));
     }
 
     #[test]
@@ -2274,7 +2300,7 @@ mod tests {
         let message = Message { prompt: "第一条".into(), attachments: vec![], sent_at: Instant::now() };
         cx.update_window(window.into(), |_, window, cx| {
             workspace.update(cx, |ws, cx| {
-                ws.open_new_task(sess.clone(), Some((message, ClientError::Disconnected)), window, cx)
+                ws.open_new_task(sess.clone(), 0, Some((message, ClientError::Disconnected)), window, cx)
             })
         })
         .unwrap();
@@ -2515,7 +2541,7 @@ mod tests {
         let project = ProjectId::new();
         let (first, other, second) = (task("一", &project), task("别的", &project), task("二", &project));
         let open = |cx: &mut TestAppContext, sess: &Session| {
-            frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| ws.open_new_task(sess.clone(), None, window, cx)));
+            frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| ws.open_new_task(sess.clone(), 0, None, window, cx)));
         };
         let shown = |cx: &mut TestAppContext| timeline.read_with(cx, |tl, _| tl.shown_session().cloned());
         // 还在新建任务页：打开它，等的时候写的跟过去
@@ -2532,6 +2558,87 @@ mod tests {
         open(cx, &second);
         assert_eq!((shown(cx), timeline.read_with(cx, |tl, cx| tl.written(cx))), (Some(other.id.clone()), "写到一半".into()));
         assert!(workspace.read_with(cx, |ws, _| ws.sessions_cache.contains_key(&second.id)));
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_for_another_task_stays_where_it_is(cx: &mut TestAppContext) {
+        // 上一个任务还在创建时换了项目，或者点了「新建任务」：写的是另一件事，不能跑到那个任务里去
+        let another: [&dyn Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>); 2] = [
+            &|ws, _, cx| ws.timeline.update(cx, |tl, cx| tl.set_draft_project(ProjectChoice::NoProject, cx)),
+            &|ws, window, cx| ws.start_new_task(window, cx),
+        ];
+        for start in another {
+            let (_rt, window, workspace) = offline_workspace(cx);
+            let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+            frame(window, cx, |window, cx| workspace.update(cx, |ws, cx| start(ws, window, cx)));
+            frame(window, cx, |window, cx| window.input("另一件事", cx));
+            let ready = task("建好了", &ProjectId::new());
+            frame(window, cx, |window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_new_task(ready.clone(), 0, None, window, cx))
+            });
+            let shown = timeline.read_with(cx, |tl, cx| (tl.shown_session().cloned(), tl.written(cx)));
+            assert_eq!(shown, (None, "另一件事".into()));
+            assert!(workspace.read_with(cx, |ws, _| ws.sessions_cache.contains_key(&ready.id)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn two_new_tasks_in_a_row_are_not_mixed_up(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let agent = serde_json::json!([{
+            "id": "claude_code", "display_name": "Claude", "available": true, "binary_path": null, "default_access_mode": "manual",
+            "models": [{ "id": "opus", "display_name": "Opus" }],
+            "access_modes": [{ "id": "manual", "label": "手动", "description": "" }],
+        }]);
+        timeline.update(cx, |tl, cx| {
+            tl.set_providers(serde_json::from_value(agent).unwrap(), cx);
+            tl.set_draft_project(ProjectChoice::NoProject, cx);
+        });
+        let mut send = |prompt: &str| {
+            frame(window, cx, |window, cx| window.input(prompt, cx));
+            frame(window, cx, |window, cx| window.press("enter", cx));
+            timeline.read_with(cx, |tl, cx| (tl.written(cx), tl.draft_number()))
+        };
+        // 第一个还在创建，又发了一个，接着给第二个补一句
+        let ((left, first), (_, second)) = (send("第一件事"), send("第二件事"));
+        assert_eq!(left, "");
+        frame(window, cx, |window, cx| window.input("给第二件的补充", cx));
+        let mut open = |title: &str, draft: usize| {
+            let ready = task(title, &ProjectId::new());
+            frame(window, cx, |window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_new_task(ready.clone(), draft, None, window, cx))
+            });
+            timeline.read_with(cx, |tl, cx| (tl.shown_session() == Some(&ready.id), tl.written(cx)))
+        };
+        assert_eq!(open("一", first), (false, "给第二件的补充".into()));
+        assert_eq!(open("二", second), (true, "给第二件的补充".into()));
+    }
+
+    #[gpui_kit::test]
+    fn a_rewind_that_takes_a_while_says_so(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let (mine, other) = (task("在回退", &ProjectId::new()), task("别的", &ProjectId::new()));
+        let shown = |window: &mut Window, cx: &mut App, sess: &Session| {
+            workspace.update(cx, |ws, cx| {
+                ws.apply_session_update(sess.clone(), cx);
+                ws.select_session(sess.id.clone(), cx);
+            });
+            window.render_frame(cx);
+            window.try_find("rewinding").and_then(|el| el.label().map(String::from))
+        };
+        let seen = frame(window, cx, |window, cx| {
+            let before = shown(window, cx, &mine);
+            workspace.update(cx, |ws, cx| ws.rewind_to_turn(mine.id.clone(), TurnId::new(), false, window, cx));
+            // 又点了一次：后台不会答应，也就不问了
+            workspace.update(cx, |ws, cx| ws.confirm_rewind(mine.id.clone(), TurnId::new(), window, cx));
+            assert_eq!((window.has_active_dialog(cx), window.notifications(cx).len()), (false, 1));
+            [before, shown(window, cx, &mine), shown(window, cx, &other), shown(window, cx, &mine)]
+        });
+        let text = Some("正在回退…".to_string());
+        assert_eq!(seen, [None, text.clone(), None, text]);
+        // 没做成也要收掉
+        wait_until(window, cx, &|window, _| window.try_find("rewinding").is_none());
     }
 
     #[gpui_kit::test]

@@ -31,7 +31,22 @@ pub enum ActorCommand {
 
 struct PendingCall {
     resp_tx: oneshot::Sender<Result<RpcResponseData, ClientError>>,
-    created_at: Instant,
+    /// 到这时还没有答复，就算没有回应
+    give_up_at: Instant,
+}
+
+/// 要备份、签出或删掉很多文件的请求，大的仓库里可能要好几分钟。不等的话会说成失败，其实那边还在做。
+/// 后台服务要是真的没了，靠心跳就能发现
+const SLOW_REQUEST: Duration = Duration::from_secs(15 * 60);
+
+fn may_be_slow(method: &RpcMethod) -> bool {
+    matches!(
+        method,
+        RpcMethod::DeleteProject { .. }
+            | RpcMethod::DeleteSession { .. }
+            | RpcMethod::RewindToTurn { .. }
+            | RpcMethod::CreateSession { use_worktree: true, .. }
+    )
 }
 
 struct ActorRuntime {
@@ -296,6 +311,7 @@ impl ActorRuntime {
                     match cmd {
                         Some(ActorCommand::Rpc { method, resp_tx }) => {
                             let id = Uuid::new_v4().to_string();
+                            let patience = if may_be_slow(&method) { SLOW_REQUEST } else { self.config.request_timeout };
                             let msg = ClientMessage::Request { id: id.clone(), method };
                             if let Err(e) = send_ws(&mut ws_tx, &msg).await {
                                 let _ = resp_tx.send(Err(ClientError::Disconnected));
@@ -305,7 +321,7 @@ impl ActorRuntime {
                                 id,
                                 PendingCall {
                                     resp_tx,
-                                    created_at: Instant::now(),
+                                    give_up_at: Instant::now() + patience,
                                 },
                             );
                         }
@@ -369,10 +385,9 @@ impl ActorRuntime {
 
                 _ = heartbeat.tick() => {
                     // 清理超时 RPC 请求
-                    let timeout = self.config.request_timeout;
                     let expired_ids: Vec<String> = pending
                         .iter()
-                        .filter(|(_, call)| call.created_at.elapsed() > timeout)
+                        .filter(|(_, call)| call.give_up_at <= Instant::now())
                         .map(|(id, _)| id.clone())
                         .collect();
                     for id in expired_ids {
@@ -739,6 +754,46 @@ mod tests {
         let connected = |state: &ConnectionState| matches!(state, ConnectionState::Connected { .. });
         tokio::time::timeout(Duration::from_secs(20), client.connection_state().wait_for(connected)).await.unwrap().unwrap();
         assert_eq!(client.list_projects().await.unwrap()[0].name.len(), 20 << 20);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removing_a_lot_is_not_reported_as_a_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = ws.next().await;
+            let ack = ServerMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_id: "d".into(),
+                current_seq: 0,
+                build: None,
+                pid: None,
+            };
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
+            // 只答复移除，而且很慢
+            while let Some(Ok(message)) = ws.next().await {
+                let Message::Text(text) = message else { continue };
+                if let Ok(ClientMessage::Request { id, method: RpcMethod::DeleteProject { .. } }) = serde_json::from_str(&text) {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let data = RpcResponseData::Removed { backup_refs: vec!["refs/x".into()] };
+                    let response = ServerMessage::Response { id, result: RpcResult::Ok { data } };
+                    ws.send(Message::Text(serde_json::to_string(&response).unwrap().into())).await.unwrap();
+                }
+            }
+        });
+        let client = DaemonClient::start(ClientConfig {
+            request_timeout: Duration::from_millis(300),
+            heartbeat_interval: Duration::from_millis(50),
+            ..config(port)
+        });
+        let connected = |state: &ConnectionState| matches!(state, ConnectionState::Connected { .. });
+        tokio::time::timeout(Duration::from_secs(20), client.connection_state().wait_for(connected)).await.unwrap().unwrap();
+        let (removed, listed) = tokio::join!(client.delete_project(agent_protocol::ProjectId::new()), client.list_projects());
+        assert_eq!(removed.unwrap(), ["refs/x"]);
+        assert!(matches!(listed, Err(ClientError::Timeout)));
         client.shutdown().await;
     }
 

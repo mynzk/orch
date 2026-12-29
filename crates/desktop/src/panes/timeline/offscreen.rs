@@ -2,6 +2,7 @@
 //! 每打一个字、每收到一段输出都会重画，要是每次都把整个对话排一遍，几十轮之后就跟不上了。
 use std::ops::Range;
 
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::text::{TextView, TextViewState};
 
 use super::transcript::Block;
@@ -18,8 +19,6 @@ pub(super) struct Drawn {
     turns: HashSet<TurnId>,
     /// 哪些块只留了空白
     pub(super) blank: Vec<usize>,
-    /// 从第一个画出来的到最后一个
-    span: Range<usize>,
     /// 有几次画完才发现看得见的地方是空白
     #[cfg(test)]
     misses: usize,
@@ -33,6 +32,23 @@ impl Drawn {
     pub(super) fn turn_changed(&mut self, id: &TurnId) {
         self.turns.insert(id.clone());
     }
+}
+
+/// 用户在哪几块上按下、拖过鼠标，选中的文字就在这个范围里。
+///
+/// 这几块滚远了也要画着：没画出来的不算选中，复制时会少一段；只是点了一下的也要留着，
+/// 之后按住 Shift 再点一处，是从那里选起。记的是每一块属于谁，前面多了或少了内容也找得到
+pub(super) struct Pressed {
+    at: Place,
+    from: Place,
+    to: Place,
+}
+
+/// 哪一项内容，在哪一轮
+#[derive(Clone)]
+struct Place {
+    turn: TurnId,
+    item: ItemId,
 }
 
 /// 画过的一段 Markdown。滚远了再回来不用重新解析：长的要在后台解析，那一会儿没有高度，眼前的内容会跳一下
@@ -80,23 +96,13 @@ impl TimelinePane {
                 })
                 .collect()
         };
-        let span = |heights: &[Option<Pixels>]| {
-            let first = heights.iter().position(Option::is_none).unwrap_or(heights.len());
-            let end = heights.iter().rposition(Option::is_none).map_or(first, |ix| ix + 1);
-            first..end
-        };
-        if selecting {
-            // 选中的文字没画出来就不算选中了，中间少画一段，复制时也会少一段。
-            // 所以画过的都留着，一直到取消选中
-            let now = span(&heights);
-            let end = now.end.max(last.span.end).min(heights.len());
-            heights[now.start.min(last.span.start)..end].fill(None);
+        for ix in self.held_blocks(blocks, selecting) {
+            heights[ix] = None;
         }
         self.drawn = Drawn {
             blocks: blocks.to_vec(),
             width: view.size.width,
             blank: (0..heights.len()).filter(|&ix| heights[ix].is_some()).collect(),
-            span: span(&heights),
             #[cfg(test)]
             misses: last.misses,
             ..Default::default()
@@ -104,27 +110,146 @@ impl TimelinePane {
         heights
     }
 
+    /// 因为选中了文字、或者可能要从那里选起，滚远了也要画着的
+    fn held_blocks(&self, blocks: &[Block], selecting: bool) -> Range<usize> {
+        let held = self.pressed.as_ref().and_then(|Pressed { at, from, to }| {
+            let (from, to) = if selecting { (from, to) } else { (at, at) };
+            self.blocks_between(blocks, from, to)
+        });
+        // 没在对话里按过鼠标，选中的就是别处的
+        let Some(held) = held else {
+            return 0..0;
+        };
+        // 按在没有字的地方时，是从上面最近的一段字选起；上面没有，就从下面的。所以两头都到有正文的一块为止
+        let has_text = |block: &Block| {
+            matches!(block, Block::Item(ix) if matches!(self.items[*ix].payload, TimelineItemPayload::AssistantText { .. }))
+        };
+        let start = blocks[..=held.start].iter().rposition(has_text).unwrap_or(0);
+        let last = held.end - 1;
+        let end = blocks[last..].iter().position(has_text).map_or(blocks.len(), |more| last + more + 1);
+        start..end
+    }
+
+    /// 从一处到另一处的各块。已经不在对话里的返回 None
+    fn blocks_between(&self, blocks: &[Block], from: &Place, to: &Place) -> Option<Range<usize>> {
+        let find = |place: &Place| {
+            let span = |here: &dyn Fn(&Block) -> bool| {
+                Some(blocks.iter().position(here)?..blocks.iter().rposition(here)? + 1)
+            };
+            // 那一项可能收起来了，剩下的还在它那一轮里
+            span(&|block| self.items_of(block).iter().any(|&ix| self.items[ix].id == place.item))
+                .or_else(|| span(&|block| *self.turn_of(block) == place.turn))
+        };
+        let (from, to) = (find(from)?, find(to)?);
+        // 排队的消息会改变先后
+        Some(from.start.min(to.start)..from.end.max(to.end))
+    }
+
+    fn items_of<'a>(&self, block: &'a Block) -> &'a [usize] {
+        match block {
+            Block::Question(ix) | Block::Item(ix) => std::slice::from_ref(ix),
+            Block::Activities { items, .. } => items,
+            Block::Divider { .. } | Block::Working { .. } | Block::Footer { .. } => &[],
+        }
+    }
+
+    fn turn_of(&self, block: &Block) -> &TurnId {
+        match block {
+            Block::Question(ix) | Block::Item(ix) => &self.items[*ix].turn_id,
+            Block::Activities { items, .. } => &self.items[items[0]].turn_id,
+            Block::Divider { turn, .. } | Block::Working { turn } | Block::Footer { turn, .. } => &self.turns[*turn].id,
+        }
+    }
+
+    /// 窗口里高度 `y` 的地方是哪一项内容。落在空隙里，或者用时、结尾这些没有内容的行上，
+    /// 算上面最近的一项；上面没有，就算第一项
+    fn place_at(&self, y: Pixels) -> Option<Place> {
+        let (scroll, blocks) = (&self.scroll_handle, self.blocks());
+        let above = |ix: &usize| scroll.bounds_for_item(*ix).is_some_and(|block| block.top() + scroll.offset().y <= y);
+        let here = (0..blocks.len()).rfind(above).map_or(0, |ix| ix + 1);
+        let item = |block: &Block| self.items_of(block).first().map(|&ix| &self.items[ix]);
+        let item = blocks[..here].iter().rev().find_map(item).or_else(|| blocks.iter().find_map(item))?;
+        Some(Place { turn: item.turn_id.clone(), item: item.id.clone() })
+    }
+
+    /// 鼠标在 `place` 按下了，或者按着拖到了这里。`extends` 表示之前选的还在，只是变多了
+    fn press(&mut self, place: Place, extends: bool, cx: &mut Context<Self>) {
+        let blocks = self.blocks();
+        let held = self.held_blocks(&blocks, true);
+        let Some(here) = self.blocks_between(&blocks, &place, &place) else {
+            return;
+        };
+        match &mut self.pressed {
+            Some(pressed) if extends && !held.is_empty() => {
+                let (before, after) = (here.start < held.start, here.end > held.end);
+                if !before && !after {
+                    return;
+                }
+                if before {
+                    pressed.from = place.clone();
+                }
+                if after {
+                    pressed.to = place;
+                }
+            }
+            pressed => *pressed = Some(Pressed { at: place.clone(), from: place.clone(), to: place }),
+        }
+        cx.notify();
+    }
+
     /// 内容变了，要重新排才知道多高
     fn must_draw(&self, block: &Block, last: &Drawn) -> bool {
-        let (turn, items): (&TurnId, &[usize]) = match block {
-            Block::Question(ix) | Block::Item(ix) => (&self.items[*ix].turn_id, std::slice::from_ref(ix)),
-            Block::Activities { items, .. } => (&self.items[items[0]].turn_id, items),
-            Block::Divider { turn, .. } | Block::Working { turn } | Block::Footer { turn, .. } => {
-                (&self.turns[*turn].id, &[])
-            }
-        };
         // 等用户处理的一直画着：可能正在里面写字，不画的话焦点就丢了
         let waits = |item: &TimelineItem| {
             matches!(item.payload, TimelineItemPayload::ApprovalRequest { decision: ApprovalDecision::Pending, .. })
         };
-        last.turns.contains(turn)
-            || items.iter().map(|&ix| &self.items[ix]).any(|item| last.items.contains(item.id.as_str()) || waits(item))
+        last.turns.contains(self.turn_of(block))
+            || self.items_of(block).iter().map(|&ix| &self.items[ix]).any(|item| last.items.contains(item.id.as_str()) || waits(item))
+    }
+
+    /// 记下鼠标按在哪里、拖到了哪里。拖出对话的范围也算，所以不看鼠标在不在上面
+    fn watch_presses(pane: WeakEntity<Self>, window: &mut Window) {
+        let dragged = pane.clone();
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+            if !phase.capture() || ev.button != MouseButton::Left {
+                return;
+            }
+            let (pane, shift) = (pane.clone(), ev.modifiers.shift);
+            let Ok(Some(place)) = pane.read_with(cx, |pane, _| pane.place_at(ev.position.y)) else {
+                return;
+            };
+            // 按下之后，原来选中的多半就取消了，但有的按钮会留着它。等处理完了再看
+            window.defer(cx, move |window, cx| {
+                let extends = shift || TextSelection::has_selection(window, cx);
+                let _ = pane.update(cx, |pane, cx| pane.press(place, extends, cx));
+            });
+        });
+        let reached = move |y: Pixels, cx: &mut App| {
+            let _ = dragged.update(cx, |pane, cx| {
+                if let Some(place) = pane.place_at(y) {
+                    pane.press(place, true, cx);
+                }
+            });
+        };
+        let released = reached.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+            if phase.capture() && ev.pressed_button == Some(MouseButton::Left) {
+                reached(ev.position.y, cx);
+            }
+        });
+        // 按着不动、用滚轮滚的，松开时才知道选到了哪里
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+            if phase.capture() && ev.button == MouseButton::Left {
+                released(ev.position.y, cx);
+            }
+        });
     }
 
     /// 排好之后再看一眼：栏宽变了（比如收起侧边栏），或者看得见的地方是空白，就马上全部重画一次。
     /// 要放在滚动区域后面，那时才知道各块在哪里
     pub(super) fn check_drawn(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (pane, scroll) = (cx.weak_entity(), self.scroll_handle.clone());
+        let pressed = pane.clone();
         let (width, blank) = (self.drawn.width, self.drawn.blank.clone());
         canvas(
             move |bounds, window, cx| {
@@ -142,7 +267,7 @@ impl TimelinePane {
                     });
                 });
             },
-            |_, _, _, _| {},
+            move |_, _, window, _| Self::watch_presses(pressed.clone(), window),
         )
         .absolute()
         .size_full()
@@ -246,6 +371,15 @@ mod tests {
                 pane.scroll_handle.set_offset(point(px(0.), -y));
             });
             self.frame(cx);
+        }
+
+        /// 看得见的第一个回答，第一行字的开头
+        fn in_text(&self, cx: &mut TestAppContext) -> Point<Pixels> {
+            self.pane.read_with(cx, |pane, _| {
+                let scroll = &pane.scroll_handle;
+                let tops = (1..pane.blocks().len()).step_by(3).map(|ix| scroll.bounds_for_item(ix).unwrap().origin + scroll.offset());
+                tops.into_iter().find(|top| top.y > px(100.)).unwrap() + point(COLUMN_PADDING, px(10.))
+            })
         }
 
         /// 整个对话有多长
@@ -478,11 +612,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn what_is_selected_stays_selected_out_of_sight(cx: &mut TestAppContext) {
-        use gpui_kit::base::TextSelection;
-
         let ui = Fixture::new(cx);
         let task = session();
-        ui.load(cx, &task, conversation(&task, 30, 4));
+        let (turns, items) = conversation(&task, 30, 4);
+        ui.load(cx, &task, (turns.clone(), items.clone()));
         ui.scroll_to(cx, px(3_000.));
         let before = ui.blank(cx);
         let selected = |cx: &mut TestAppContext| {
@@ -491,12 +624,8 @@ mod tests {
         };
         let mut window = VisualTestContext::from_window(ui.window.into(), cx);
         // 从看得见的第一个回答的开头，到它下面一点
-        let start = ui.pane.read_with(cx, |pane, _| {
-            let scroll = &pane.scroll_handle;
-            let tops = (1..pane.blocks().len()).step_by(3).map(|ix| scroll.bounds_for_item(ix).unwrap().origin + scroll.offset());
-            tops.into_iter().find(|top| top.y > px(100.)).unwrap()
-        });
-        let (left, right) = (start + point(COLUMN_PADDING, px(10.)), start + point(COLUMN_PADDING + px(200.), px(90.)));
+        let left = ui.in_text(cx);
+        let right = left + point(px(200.), px(80.));
 
         // 选中之后滚得很远，再滚回来
         window.simulate_mouse_down(left, MouseButton::Left, Modifiers::default());
@@ -507,8 +636,22 @@ mod tests {
         for y in [6_000., 9_000., 0., 3_000.] {
             ui.scroll_to(cx, px(y));
             assert_eq!(selected(cx), text, "at {y}");
-            assert!(!ui.sees_blank(cx));
+            // 多画的只有选中的那一块
+            assert!(!ui.sees_blank(cx) && ui.blank(cx) + 4 > before, "{} {before}", ui.blank(cx));
         }
+        // 栏宽变了、对话重新加载了，都要全部重画一次。之后还是只画附近的，不能一直全画
+        ui.scroll_to(cx, px(9_000.));
+        let full = cx.update_window(ui.window.into(), |_, window, _| window.viewport_size()).unwrap();
+        window.simulate_resize(size(px(700.), full.height));
+        for _ in 0..2 {
+            ui.settle(cx);
+            assert_eq!(selected(cx), text);
+            assert!(ui.blank(cx) + 6 > before, "{} {before}", ui.blank(cx));
+            ui.load(cx, &task, (turns.clone(), items.clone()));
+        }
+        window.simulate_resize(full);
+        ui.settle(cx);
+        ui.scroll_to(cx, px(3_000.));
         // 取消选中，又只画附近的了
         cx.update_window(ui.window.into(), |_, window, cx| TextSelection::clear(window, cx)).unwrap();
         ui.frame(cx);
@@ -530,6 +673,138 @@ mod tests {
         // 全部画出来时选中的也是这些
         let all = ui.real_length(cx);
         assert!(all > 0. && selected(cx) == text);
+        // 滚得很快，两次移动鼠标之间就过了好几屏
+        ui.scroll_to(cx, px(3_000.));
+        window.simulate_mouse_up(right, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_down(left, MouseButton::Left, Modifiers::default());
+        ui.scroll_to(cx, px(3_000. + 8. * 600.));
+        window.simulate_mouse_move(right + point(px(8.), px(0.)), MouseButton::Left, Modifiers::default());
+        assert_eq!(selected(cx), text);
+        window.simulate_mouse_up(right, MouseButton::Left, Modifiers::default());
+
+        // 按着不动、用滚轮滚了好几屏才松开：滚得再远也还在
+        ui.scroll_to(cx, px(3_000.));
+        window.simulate_mouse_down(left, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_move(right, MouseButton::Left, Modifiers::default());
+        for step in 1..=8 {
+            let wheel = ScrollEvent { position: right, delta: ScrollDelta::Pixels(point(px(0.), px(-600.))), ..Default::default() };
+            window.simulate_event(wheel);
+            ui.scroll_to(cx, px(3_000. + step as f32 * 600.));
+        }
+        window.simulate_mouse_up(right, MouseButton::Left, Modifiers::default());
+        let text = selected(cx);
+        assert!(!text.is_empty());
+        for y in [0., 15_000.] {
+            ui.scroll_to(cx, px(y));
+            assert_eq!(selected(cx), text, "at {y}");
+        }
+
+        // 点一下，滚过好几屏，按住 Shift 再点一下：两处之间的都选中。往上选也一样
+        let mut both = Vec::new();
+        for (from, to) in [(3_000., 7_800.), (7_800., 3_000.)] {
+            ui.scroll_to(cx, px(from));
+            window.simulate_click(ui.in_text(cx), Modifiers::default());
+            assert_eq!(selected(cx), "");
+            ui.scroll_to(cx, px(to));
+            ui.frame(cx);
+            assert!(ui.blank(cx) + 4 > before, "{} {before}", ui.blank(cx));
+            let there = ui.in_text(cx);
+            window.simulate_click(there, Modifiers::shift());
+            both.push(selected(cx));
+        }
+        assert!(both[0].len() > 4_000 && both[0] == both[1], "{} {}", both[0].len(), both[1].len());
+        // 换了任务，原来的就不留着了
+        let other = session();
+        ui.load(cx, &other, conversation(&other, 30, 4));
+        assert_eq!((selected(cx), ui.pane.read_with(cx, |pane, _| pane.pressed.is_none())), (String::new(), true));
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_can_end_anywhere(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let task = session();
+        ui.load(cx, &task, conversation(&task, 30, 4));
+        ui.scroll_to(cx, px(8_000.));
+        let mut window = VisualTestContext::from_window(ui.window.into(), cx);
+        let selected = |cx: &mut TestAppContext| {
+            ui.frame(cx);
+            cx.update_window(ui.window.into(), |_, window, cx| TextSelection::selected_text(window, cx)).unwrap()
+        };
+        // 第一个回答，以及它前后的问题、结尾，还有它们上面的空隙。空隙里没有字，选到的是更上面的回答
+        let text = ui.in_text(cx) + point(px(60.), px(0.));
+        let spots = ui.pane.read_with(cx, |pane, _| {
+            let scroll = &pane.scroll_handle;
+            let place = |ix| scroll.bounds_for_item(ix).unwrap() + scroll.offset();
+            let answer = (0..pane.blocks().len()).find(|&ix| place(ix).contains(&text)).unwrap();
+            let around = |ix| [place(ix).origin - point(px(0.), px(8.)), place(ix).center()];
+            (answer - 2..answer + 3).flat_map(around).map(|at| point(text.x + px(100.), at.y)).collect::<Vec<_>>()
+        });
+        for (nth, spot) in spots.into_iter().enumerate() {
+            for (from, to) in [(text, spot), (spot, text)] {
+                ui.scroll_to(cx, px(8_000.));
+                window.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+                window.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+                window.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+                let before = selected(cx);
+                assert!(!before.is_empty(), "{nth}");
+                for y in [1_000., 15_000.] {
+                    ui.scroll_to(cx, px(y));
+                    assert!(ui.blank(cx) > 50 && selected(cx) == before, "{nth} at {y}");
+                }
+            }
+        }
+
+        // 从步骤下面拖到最后。这一轮说完，步骤收起来了，选中的还在
+        let (mut turns, mut items) = conversation(&task, 20, 4);
+        let running = Turn { created_at_ms: 100, ..turn(&task, "做一件大事", TurnStatus::Running) };
+        let done = Turn { status: TurnStatus::Completed, finished_at_ms: Some(200), ..running.clone() };
+        turns.push(running.clone());
+        items.extend([question(&running), step(&running), step(&running), answer(&running, "做完了")]);
+        ui.load(cx, &task, (turns, items));
+        let steps = |pane: &TimelinePane| pane.blocks().iter().position(|block| matches!(block, Block::Activities { .. }));
+        let (from, to) = ui.pane.read_with(cx, |pane, _| {
+            let place = |ix| pane.scroll_handle.bounds_for_item(ix).unwrap() + pane.scroll_handle.offset();
+            let steps = steps(pane).unwrap();
+            let x = place(steps).left() + COLUMN_PADDING + px(20.);
+            (point(x, place(steps).bottom() + px(4.)), point(x, place(steps + 1).center().y))
+        });
+        window.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert!("做完了".starts_with(selected(cx).trim()) && !selected(cx).trim().is_empty(), "{:?}", selected(cx));
+        let before = selected(cx);
+        ui.pane.update(cx, |pane, cx| pane.apply_turn_updates(vec![done], cx));
+        ui.settle(cx);
+        assert_eq!(ui.pane.read_with(cx, |pane, _| steps(pane)), None);
+        ui.scroll_to(cx, px(1_000.));
+        assert!(ui.blank(cx) > 30 && selected(cx) == before);
+    }
+
+    #[gpui_kit::test]
+    fn a_click_beside_a_long_turn_does_not_bring_all_of_it_back(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let task = Session { status: SessionStatus::Running, ..session() };
+        let (mut turns, mut items) = conversation(&task, 10, 4);
+        let running = Turn { created_at_ms: 100, ..turn(&task, "做一件大事", TurnStatus::Running) };
+        turns.push(running.clone());
+        items.push(question(&running));
+        items.extend((0..100).flat_map(|_| [answer(&running, "先看看\n\n".repeat(4)), step(&running)]));
+        ui.load(cx, &task, (turns, items));
+        let drawn = |cx: &mut TestAppContext| ui.pane.read_with(cx, |pane, _| pane.blocks().len()) - ui.blank(cx);
+        let before = drawn(cx);
+        assert!(before < 60, "{before}");
+        // 点对话下面的输入框，或者最后「工作中」那一行，只是高度对着这一轮的末尾
+        let mut window = VisualTestContext::from_window(ui.window.into(), cx);
+        let bottom = cx.update_window(ui.window.into(), |_, window, _| window.viewport_size().height).unwrap();
+        let working = ui.pane.read_with(cx, |pane, _| {
+            let last = pane.scroll_handle.bounds_for_item(pane.blocks().len() - 1).unwrap() + pane.scroll_handle.offset();
+            last.center().y
+        });
+        for y in [bottom - px(60.), working] {
+            window.simulate_click(point(px(700.), y), Modifiers::default());
+            ui.settle(cx);
+            assert!(drawn(cx) <= before + 3, "{} {before}", drawn(cx));
+        }
     }
 
     #[gpui_kit::test]

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_protocol::{
     AgentMemory, ApprovalDecision, ApprovalId, ApprovalReply, CommandInfo, ItemId, Plan, ProviderId, ProviderInfo, Question, ServerEvent,
@@ -17,6 +18,9 @@ use crate::adapters::{AdapterContext, AgentAdapter, LiveAgent, LiveNews, TurnEmi
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database, TurnStart};
 use crate::{git, user_env};
+
+/// 打断一轮之前，最多等它这么久来听到用户的话。平时一两秒就够；更久多半是启动时卡住了
+const HEARING: Duration = Duration::from_secs(30);
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
@@ -183,6 +187,8 @@ struct SessionLoop {
     wake: Arc<Notify>,
     /// 没有轮次在执行，只是在等后台的命令。用它让命令停下，停好之后收到的那一头会关闭
     stop_background: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    /// 要打断前面的、还没轮到的纠偏。打断要等一会儿，这期间可能又来了几条，前面的每一条都要让开
+    cutting_in: Vec<TurnId>,
 }
 
 /// 说完了、但后台还有命令在跑的一轮。命令结束后 Agent 接着说的话也算在它里面
@@ -349,12 +355,48 @@ impl TurnRunner {
         let _ = stopped_rx.await;
     }
 
-    /// 打断正在执行的，好让已经排到最前面的 `next` 马上开始
+    /// 打断正在执行的，好让已经排到普通消息前面的 `next` 尽快开始
     pub async fn make_way_for(&self, session_id: &SessionId, next: &TurnId) {
-        // 原来那一轮刚好做完的话，执行着的可能已经是它自己了
-        if let Some(handle) = self.active_turns.lock().await.get(session_id).filter(|handle| handle.turn_id != *next) {
-            let _ = handle.cancel_tx.send(true);
+        // 先记下来，再去看正在执行的是谁。反过来的话，正好在这时开始的一轮会两头都错过
+        if let Some(looping) = self.loops.lock().await.get_mut(session_id) {
+            looping.cutting_in.push(next.clone());
         }
+        self.give_way(session_id).await;
+    }
+
+    /// 有没有纠偏在等着。轮到了的、用户又不要了的都不算
+    async fn is_cut_in(&self, session_id: &SessionId) -> bool {
+        let waiting = self.loops.lock().await.get(session_id).map(|looping| looping.cutting_in.clone());
+        for turn in waiting.unwrap_or_default() {
+            if matches!(self.db.get_turn(turn).await, Ok(Some(turn)) if turn.status == TurnStatus::Queued) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 等 Agent 听到了正在执行的这一轮，就打断它
+    async fn give_way(&self, session_id: &SessionId) {
+        let active_turns = self.active_turns.lock().await;
+        let Some(handle) = active_turns.get(session_id) else {
+            return;
+        };
+        let (emitter, cancel_tx) = (handle.emitter.clone(), handle.cancel_tx.clone());
+        let (runner, session_id) = (self.clone(), session_id.clone());
+        tokio::spawn(async move {
+            // 刚开始的一轮，Agent 可能还没收到用户的话。这时就打断，那句话它再也听不到了，
+            // 接下来这一条却是接着那句说的
+            tokio::select! {
+                _ = tokio::time::timeout(HEARING, emitter.wait_until_heard()) => {
+                    // 等的时候用户可能把纠偏撤回了，那就让它接着做
+                    if runner.is_cut_in(&session_id).await {
+                        let _ = cancel_tx.send(true);
+                    }
+                }
+                // 这一轮自己结束了
+                _ = cancel_tx.closed() => {}
+            }
+        });
     }
 
     /// 用户要停下 `turn_id` 这一轮：排在后面的也先停住，不会紧接着就开始。返回它是不是正在执行
@@ -368,6 +410,10 @@ impl TurnRunner {
         }
         if let Err(e) = self.db.hold_queue(session_id.clone()).await {
             warn!("could not hold the queue of session {}: {e:#}", session_id.as_str());
+        }
+        // 停住的以后接着做时，按顺序一条一条来
+        if let Some(looping) = self.loops.lock().await.get_mut(session_id) {
+            looping.cutting_in.clear();
         }
         // 不在这里告诉客户端：等这一轮停好、任务空闲下来，会一起说
         match running {
@@ -681,6 +727,11 @@ impl TurnRunner {
             return claimed.map(|_| ());
         };
 
+        // 前面连着来了几条纠偏的话，刚开始的这一条也要让开
+        if self.is_cut_in(&session_id).await {
+            self.give_way(&session_id).await;
+        }
+
         // 2. 告诉客户端 Session & Turn 开始运行。开始时间要等检查点存好才写进库，界面上先从现在算起
         running_turn.started_at_ms = Some(now_ms());
         self.set_session_status(&session_id, SessionStatus::Running).await;
@@ -851,6 +902,13 @@ mod tests {
             emitter: TurnEmitter,
             mut cancel: watch::Receiver<bool>,
         ) -> Result<TurnEnd> {
+            // 真的 CLI 启动要一两秒，这期间停下它，它就什么也没听到
+            if ctx.prompt.starts_with("启动慢") {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                    _ = cancel.changed() => bail!("cancelled by user"),
+                }
+            }
             let mut end = TurnEnd::default();
             let id = ctx.provider_session_id.clone().unwrap_or_else(|| ItemId::new().0);
             let mut log = std::fs::read_to_string(self.log(&id)).unwrap_or_default();
@@ -868,6 +926,7 @@ mod tests {
             std::fs::create_dir_all(&self.logs)?;
             std::fs::write(self.log(&id), log)?;
             emitter.set_provider_session_id(id).await?;
+            emitter.prompt_heard();
 
             let thinking = emitter.start_thinking(String::new(), true).await?;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1042,6 +1101,7 @@ mod tests {
             runner,
             db,
             bus,
+            closed: Default::default(),
         })
     }
 
@@ -1348,6 +1408,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_is_heard_before_it_is_interrupted() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &new_repo(&base)).await;
+        // 上一条才刚开始，就接着纠偏，纠偏的刚开始，又纠偏了一次：都要传到 Agent 那里，后说的是接着先说的
+        let begins = async |turn: Turn| {
+            while state.db.get_turn(turn.id.clone()).await.unwrap().unwrap().status != TurnStatus::Running {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        // Agent 听到了这一轮，要打断的话也已经打断了
+        let settles = async |turn: &Turn| {
+            let is_heard = async || {
+                let active = state.runner.active_turns.lock().await;
+                active.get(&session.id).is_some_and(|handle| handle.turn_id == turn.id && handle.emitter.was_heard())
+            };
+            while !is_heard().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            state.db.get_turn(turn.id.clone()).await.unwrap().unwrap().status
+        };
+        begins(submit(&state, &session, "说到一半").await).await;
+        begins(submit_as(&state, &session, "说到一半", SubmitMode::SteerInterrupt).await).await;
+        submit_as(&state, &session, "记得什么", SubmitMode::SteerInterrupt).await;
+        wait_until_idle(&state, &session).await;
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert_eq!(turns.iter().map(|turn| turn.status).collect::<Vec<_>>(), [TurnStatus::Cancelled, TurnStatus::Cancelled, TurnStatus::Completed]);
+        assert_eq!(texts(&items, &turns[2]).0, ["说到一半、说到一半"]);
+
+        // 第一条还没听到，就接连又说了几条，每一条都要打断前面的：最后说的不用等前面的做完
+        let slow = "启动慢\n说到一半";
+        let steer = async |prompt| submit_as(&state, &session, prompt, SubmitMode::SteerInterrupt).await;
+        let first = submit(&state, &session, slow).await;
+        submit(&state, &session, "说到一半").await;
+        for prompt in [slow, slow, "记得什么"] {
+            steer(prompt).await;
+        }
+        // 不要了的不算
+        let regretted = steer("不要了").await;
+        call(&state, RpcMethod::RemoveQueuedTurn { session_id: session.id.clone(), turn_id: regretted.id }).await;
+        // 排队的最后才轮到，没有谁来打断它
+        let ends = async || {
+            let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            let new: Vec<Turn> = turns.into_iter().skip_while(|turn| turn.id != first.id).collect();
+            (new.iter().map(|turn| turn.status).collect::<Vec<_>>(), new, items)
+        };
+        use TurnStatus::*;
+        for _ in 0..400 {
+            if ends().await.0.last() == Some(&Running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (statuses, turns, items) = ends().await;
+        assert_eq!(statuses, [Cancelled, Cancelled, Cancelled, Completed, Running]);
+        assert_eq!(texts(&items, &turns[3]).0[0].matches(slow).count(), 3);
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turns[4].id.clone() }).await;
+        wait_until_idle(&state, &session).await;
+
+        // 还没听到时就把纠偏撤回了：不打断，接着做
+        let turn = submit(&state, &session, slow).await;
+        begins(turn.clone()).await;
+        let regretted = steer("不要了").await;
+        call(&state, RpcMethod::RemoveQueuedTurn { session_id: session.id.clone(), turn_id: regretted.id }).await;
+        assert_eq!(settles(&turn).await, Running);
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id }).await;
+        wait_until_idle(&state, &session).await;
+
+        // 点了停止，之后再接着做：按顺序来，不再打断
+        let first = submit(&state, &session, slow).await;
+        begins(first.clone()).await;
+        let second = steer(slow).await;
+        steer("记得什么").await;
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: first.id.clone() }).await;
+        submit(&state, &session, "看看").await;
+        assert_eq!(settles(&second).await, Running);
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: second.id }).await;
+        call(&state, RpcMethod::ResumeQueue { session_id: session.id.clone() }).await;
+        wait_until_idle(&state, &session).await;
+
+        // 用户点的停止不用等
+        let turn = submit(&state, &session, "说到一半").await;
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: turn.id.clone() }).await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(state.db.get_turn(turn.id).await.unwrap().unwrap().status, TurnStatus::Cancelled);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_during_a_rewind_is_not_lost() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let repo = new_repo(&base);
+        let session = new_session(&state, &repo).await;
+        submit(&state, &session, "a.txt=原来").await;
+        let turn = submit(&state, &session, "a.txt=改了").await;
+        wait_until_idle(&state, &session).await;
+        // 仓库很大，还原文件要好一会儿
+        let started = base.join("started");
+        std::fs::write(repo.join(".git/info/attributes"), "*.txt filter=slow\n").unwrap();
+        let restoring = format!("echo > '{}'; sleep 1; cat", started.display());
+        let git = std::process::Command::new("git").arg("-C").arg(&repo).args(["config", "filter.slow.smudge", &restoring]).status();
+        assert!(git.unwrap().success());
+        let rewind = RpcMethod::RewindToTurn { session_id: session.id.clone(), turn_id: turn.id, despite_others: false };
+        let rewinding = tokio::spawn({ let state = state.clone(); async move { call(&state, rewind).await } });
+        while !started.exists() {
+            assert!(!rewinding.is_finished(), "nothing had to be restored");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // 收下的话，回退完会连它一起删掉，Agent 却在干活
+        let submit_now = RpcMethod::SubmitTurn {
+            session_id: session.id.clone(), prompt: "b.txt=1".into(), attachments: vec![], mode: SubmitMode::NormalOrQueue,
+        };
+        let RpcResult::Err { error } = dispatch(state.clone(), submit_now).await else { panic!("it was accepted") };
+        assert_eq!(error.message, "这个任务正在回退");
+        let RpcResponseData::Timeline { turns, .. } = rewinding.await.unwrap() else { panic!() };
+        assert_eq!((turns.len(), state.runner.is_session_busy(&session.id).await), (1, false));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "原来\n");
+        // 回退好了，就可以发了
+        submit(&state, &session, "b.txt=1").await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(state.db.get_session_timeline(session.id.clone()).await.unwrap().0.len(), 2);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
     async fn interrupting_goes_ahead_of_what_is_queued() {
         let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
         let state = start_daemon(&{ std::fs::create_dir_all(&base).unwrap(); base.clone() });
@@ -1410,6 +1600,22 @@ mod tests {
         submit_as(&state, &session, "c.txt=1", SubmitMode::SteerInterrupt).await;
         wait_until_idle(&state, &session).await;
         assert_eq!(shown().await.1[5..], ["说到一半", "b.txt=1", "c.txt=1"]);
+
+        // 停止之后连着纠偏两次：第一次只是接着做，第二次才打断。还是按说的先后，都在普通的前面
+        let running = submit(&state, &session, "说到一半").await;
+        let next = submit(&state, &session, "说到一半").await;
+        submit(&state, &session, "c.txt=2").await;
+        call(&state, RpcMethod::CancelTurn { session_id: session.id.clone(), turn_id: running.id }).await;
+        wait_until_idle(&state, &session).await;
+        submit_as(&state, &session, "b.txt=三", SubmitMode::SteerInterrupt).await;
+        // 等它真的开始了再打断
+        while !shown().await.0.iter().any(|(prompt, status)| *prompt == next.user_prompt && *status == Running) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        submit_as(&state, &session, "b.txt=四", SubmitMode::SteerInterrupt).await;
+        wait_until_idle(&state, &session).await;
+        assert_eq!(shown().await.1[8..], ["说到一半", "说到一半", "b.txt=三", "b.txt=四", "c.txt=2"]);
+        assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap(), "四\n");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

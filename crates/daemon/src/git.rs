@@ -88,8 +88,7 @@ pub async fn create_worktree(
     tokio::fs::create_dir_all(&worktrees_dir).await?;
 
     let wt_path = worktrees_dir.join(session_id);
-    let short_id = &session_id[..session_id.len().min(8)];
-    let branch_name = format!("agent-orch/{short_id}");
+    let branch_name = worktree_branch(session_id);
 
     let wt_str = wt_path.to_string_lossy().to_string();
     run_git(
@@ -105,6 +104,22 @@ pub async fn create_worktree(
     let subdir = Some(subdir).filter(|subdir| !subdir.is_empty() && wt_path.join(subdir).is_dir());
     let subdir = subdir.map(str::to_string);
     Ok((wt_path, subdir))
+}
+
+fn worktree_branch(session_id: &str) -> String {
+    format!("agent-orch/{}", &session_id[..session_id.len().min(8)])
+}
+
+/// 刚建好的 Worktree 用不上了，连同它的分支一起去掉。里面还什么都没做过，不用备份
+pub async fn discard_worktree(repo_root: &Path, worktree: &Path) {
+    let branch = worktree_branch(&worktree.file_name().unwrap_or_default().to_string_lossy());
+    let removed = async {
+        remove_worktree(repo_root, worktree).await?;
+        run_git(repo_root, &["branch", "-D", &branch], &[]).await
+    };
+    if let Err(e) = removed.await {
+        tracing::warn!("could not remove the unused worktree {}: {e:#}", worktree.display());
+    }
 }
 
 /// 仓库的最上层目录。Git 报告的路径都是从这里算起的，项目可能只是里面的一个子文件夹

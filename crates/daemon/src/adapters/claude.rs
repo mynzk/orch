@@ -661,6 +661,10 @@ async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnSt
             if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                 emitter.set_provider_session_id(sid.to_string()).await?;
             }
+            // 每收到一条消息，都会先这样说一声再开始
+            if v.get("subtype").and_then(Value::as_str) == Some("init") {
+                emitter.prompt_heard();
+            }
             if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
                 // 只算了摘要，没算每次都要带上的系统提示词，下次调用模型时会更正
                 let left = v.pointer("/compact_metadata/post_tokens").and_then(Value::as_u64);
@@ -998,6 +1002,7 @@ say '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}'
         let turn = crate::adapters::testing::Turn::start(cli, "s1").await;
         let (_cancel, cancel_rx) = watch::channel(false);
         run_turn_with(&turn.cli, turn.context("看看"), turn.emitter.clone(), cancel_rx).await.unwrap();
+        assert!(turn.emitter.was_heard());
         let tools: Vec<_> = turn
             .items()
             .await

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +9,13 @@ use agent_protocol::{
     TurnId, TurnStatus,
 };
 
+use tokio::sync::RwLock;
+
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
 use crate::git;
 use crate::runner::TurnRunner;
 
-#[derive(Clone)]
 pub struct AppState {
     pub daemon_id: String,
     /// 本进程可执行文件在启动时的指纹，握手时告诉客户端自己是哪一版
@@ -23,6 +25,10 @@ pub struct AppState {
     pub db: Database,
     pub bus: EventBus,
     pub runner: TurnRunner,
+    /// 正在移除的项目和任务、正在回退的任务的 id，和正在做的是哪一样。备份、还原文件、删 Worktree 要花时间，
+    /// 这期间不能再有新的任务和消息进来：记录随后就删掉了，Agent 却还在跑，用户看不到它，也停不了它。
+    /// 拿着读锁时，不会有移除和回退从中间开始
+    pub closed: RwLock<Closed>,
 }
 
 pub async fn dispatch(state: Arc<AppState>, method: RpcMethod) -> RpcResult {
@@ -108,6 +114,218 @@ impl Traces {
             tracing::warn!("could not remove the events of removed tasks: {e:#}");
         }
     }
+}
+
+type Closed = HashMap<String, &'static str>;
+const REMOVING: &str = "正在移除";
+const REWINDING: &str = "正在回退";
+
+/// 任务要用的、或者要移除的项目。没有、或者正在移除时说明原因
+async fn open_project(state: &AppState, closed: &Closed, project_id: ProjectId) -> std::result::Result<Project, RpcError> {
+    if let Some(doing) = closed.get(project_id.as_str()) {
+        return Err(RpcError::not_found(format!("这个项目{doing}")));
+    }
+    let found = state.db.get_project(project_id).await.map_err(|e| RpcError::internal(e.to_string()))?;
+    found.ok_or_else(|| RpcError::not_found("这个项目已经移除了"))
+}
+
+/// 要发消息、移除或回退的任务。没有、或者它和它的项目正在移除或回退时说明原因
+async fn open_session(state: &AppState, closed: &Closed, session_id: &SessionId) -> std::result::Result<Session, RpcError> {
+    let found = state.db.get_session(session_id.clone()).await.map_err(|e| RpcError::internal(e.to_string()))?;
+    let session = found.ok_or_else(|| RpcError::not_found("session not found"))?;
+    let ids = [Some(session.id.as_str()), session.project_id.as_ref().map(|id| id.as_str())];
+    if let Some(doing) = ids.into_iter().flatten().find_map(|id| closed.get(id)) {
+        return Err(RpcError::invalid_params(format!("这个任务{doing}")));
+    }
+    Ok(session)
+}
+
+/// 开始移除或回退一个任务。做完之后，不管成没成，都要从 `closed` 里去掉
+async fn close_session(
+    state: &AppState,
+    session_id: &SessionId,
+    doing: &'static str,
+) -> std::result::Result<Session, RpcError> {
+    let mut closed = state.closed.write().await;
+    let session = open_session(state, &closed, session_id).await?;
+    closed.insert(session_id.as_str().into(), doing);
+    Ok(session)
+}
+
+async fn remove_project(state: &Arc<AppState>, project: Project) -> std::result::Result<RpcResponseData, RpcError> {
+    let sessions = state
+        .db
+        .list_sessions(Some(project.id.clone()))
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+
+    let all_idle = || async {
+        for s in &sessions {
+            if let Some(doing) = state.closed.read().await.get(s.id.as_str()) {
+                return Err(RpcError::invalid_params(format!("该项目中有任务{doing}，请等它完成后再移除")));
+            }
+            if state.runner.is_session_busy(&s.id).await {
+                return Err(RpcError::invalid_params(
+                    "该项目中有正在运行的会话，请先停止任务后再移除",
+                ));
+            }
+        }
+        Ok(())
+    };
+    all_idle().await?;
+    for s in &sessions {
+        state.runner.stop_background(&s.id).await;
+    }
+    // 去停的时候，Agent 可能正好接着说起来了
+    all_idle().await?;
+
+    // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
+    let backup_refs = backup_worktrees(&sessions).await?;
+    let folder = PathBuf::from(project.root_path);
+    remove_worktrees(&folder, &sessions).await;
+    let traces = Traces::of(state, folder, &sessions).await;
+
+    state
+        .db
+        .delete_project(project.id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    tokio::spawn(traces.wipe(state.clone()));
+    Ok(RpcResponseData::Removed { backup_refs })
+}
+
+async fn rewind(
+    state: &Arc<AppState>,
+    session: Session,
+    turn_id: TurnId,
+    despite_others: bool,
+) -> std::result::Result<RpcResponseData, RpcError> {
+    if state.runner.is_session_busy(&session.id).await {
+        return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
+    }
+    let folder = state
+        .runner
+        .folder_of(&session)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let Some(target_turn) = state
+        .db
+        .get_turn(turn_id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?
+    else {
+        return Err(RpcError::not_found("turn not found"));
+    };
+    if target_turn.session_id != session.id {
+        return Err(RpcError::invalid_params("turn does not belong to session"));
+    }
+
+    // 目标可能是一条没轮到执行的消息：文件和 Agent 的记忆都以第一个真正执行过的轮次为准
+    let start = state
+        .db
+        .first_start_from(&target_turn)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+
+    let checkpoint = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref());
+    if checkpoint.is_some() && !despite_others {
+        let others = others_at_work(state, &session).await?;
+        if !others.is_empty() {
+            let names: Vec<String> = others.iter().map(|title| format!("「{title}」")).collect();
+            return Err(RpcError::invalid_params(format!(
+                "同一个文件夹里还有别的任务在运行：{}。回退会把它们改的文件一起还原，等它们做完或停止后再回退",
+                names.join("、")
+            )));
+        }
+    }
+
+    // 后台的命令可能还在改文件；它们属于要回退掉的对话，Agent 之后也管不着了
+    state.runner.stop_background(&session.id).await;
+    if state.runner.is_session_busy(&session.id).await {
+        return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
+    }
+
+    let mut backup_ref = None;
+    if let Some(cp_ref) = checkpoint {
+        let workdir = session.checkout(&folder);
+        backup_ref = Some(
+            git::restore_checkpoint(&workdir, cp_ref)
+                .await
+                .map_err(|e| {
+                    RpcError::internal(format!("checkpoint restore failed: {e:#}"))
+                })?,
+        );
+    }
+
+    let (provider_session_id, agent_memory) = state
+        .runner
+        .forget_from(&session, start.as_ref())
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+
+    let mut gone = state
+        .db
+        .turns_of(vec![session.id.clone()])
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    gone.retain(|turn| turn.created_at_ms >= target_turn.created_at_ms);
+    if let Some(updated_sess) = state
+        .db
+        .rewind_session_to_turn(session.id.clone(), target_turn, provider_session_id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?
+    {
+        let _ = state
+            .bus
+            .emit(ServerEvent::SessionUpdated {
+                session: updated_sess,
+            })
+            .await;
+    }
+    forget_snapshots(&folder, &gone).await;
+
+    let (turns, items) = state
+        .db
+        .get_session_timeline(session.id)
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(RpcResponseData::Timeline {
+        turns,
+        items,
+        backup_ref,
+        agent_memory,
+    })
+}
+
+async fn remove_session(state: &Arc<AppState>, session: Session) -> std::result::Result<RpcResponseData, RpcError> {
+    state.runner.stop_background(&session.id).await;
+    if state.runner.is_session_busy(&session.id).await {
+        return Err(RpcError::invalid_params(
+            "任务正在运行，请先停止后再移除",
+        ));
+    }
+
+    let sessions = std::slice::from_ref(&session);
+    let backup_refs = backup_worktrees(sessions).await?;
+    let mut traces = None;
+    if let Ok(folder) = state.runner.folder_of(&session).await {
+        remove_worktrees(&folder, sessions).await;
+        traces = Some(Traces::of(state, folder, sessions).await);
+    }
+
+    state
+        .db
+        .delete_session(session.id.clone())
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    // 任务自己的文件夹里要是有东西，那是做出来的成果，留给用户；空的才删得掉
+    if session.project_id.is_none() {
+        let _ = std::fs::remove_dir(session.own_folder(&state.data_dir));
+    }
+    if let Some(traces) = traces {
+        tokio::spawn(traces.wipe(state.clone()));
+    }
+    Ok(RpcResponseData::Removed { backup_refs })
 }
 
 async fn forget_snapshots(repo: &Path, turns: &[Turn]) {
@@ -229,51 +447,13 @@ async fn dispatch_inner(
         }
 
         RpcMethod::DeleteProject { project_id } => {
-            let Some(project) = state
-                .db
-                .get_project(project_id.clone())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("project not found"));
-            };
-
-            let sessions = state
-                .db
-                .list_sessions(Some(project_id.clone()))
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-
-            let all_idle = || async {
-                for s in &sessions {
-                    if state.runner.is_session_busy(&s.id).await {
-                        return Err(RpcError::invalid_params(
-                            "该项目中有正在运行的会话，请先停止任务后再移除",
-                        ));
-                    }
-                }
-                Ok(())
-            };
-            all_idle().await?;
-            for s in &sessions {
-                state.runner.stop_background(&s.id).await;
-            }
-            // 去停的时候，Agent 可能正好接着说起来了
-            all_idle().await?;
-
-            // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
-            let backup_refs = backup_worktrees(&sessions).await?;
-            let folder = PathBuf::from(project.root_path);
-            remove_worktrees(&folder, &sessions).await;
-            let traces = Traces::of(&state, folder, &sessions).await;
-
-            state
-                .db
-                .delete_project(project_id)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            tokio::spawn(traces.wipe(state.clone()));
-            Ok(RpcResponseData::Removed { backup_refs })
+            let mut closed = state.closed.write().await;
+            let project = open_project(&state, &closed, project_id.clone()).await?;
+            closed.insert(project_id.as_str().into(), REMOVING);
+            drop(closed);
+            let removed = remove_project(&state, project).await;
+            state.closed.write().await.remove(project_id.as_str());
+            removed
         }
 
         RpcMethod::ListProjects => {
@@ -296,15 +476,15 @@ async fn dispatch_inner(
         } => {
             let project = match project_id.clone() {
                 Some(id) => {
-                    let found = state.db.get_project(id).await.map_err(|e| RpcError::internal(e.to_string()))?;
-                    Some(found.ok_or_else(|| RpcError::not_found("project not found"))?)
+                    let closed = state.closed.read().await;
+                    Some(open_project(&state, &closed, id).await?)
                 }
                 None => None,
             };
 
             let session_id = SessionId::new();
             let (worktree_path, worktree_subdir) = if use_worktree {
-                let Some(project) = project else {
+                let Some(project) = &project else {
                     return Err(RpcError::invalid_params("独立 Worktree 要从一个项目创建，请先选择项目"));
                 };
                 let (wt, subdir) = git::create_worktree(
@@ -322,7 +502,7 @@ async fn dispatch_inner(
             let now = now_ms();
             let session = Session {
                 id: session_id,
-                project_id,
+                project_id: project_id.clone(),
                 // 留空表示没有显式标题，读取时以第一个问题作为标题
                 title: title.map(|t| t.trim().to_string()).unwrap_or_default(),
                 provider_id,
@@ -340,11 +520,22 @@ async fn dispatch_inner(
                 created_at_ms: now,
                 updated_at_ms: now,
             };
-            let saved = state
-                .db
-                .insert_session(session)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
+            // 建 Worktree 的这一会儿，项目可能已经移除了，或者正在移除
+            let closed = state.closed.read().await;
+            let still_there = match project_id {
+                Some(id) => open_project(&state, &closed, id).await.map(|_| ()),
+                None => Ok(()),
+            };
+            let worktree = session.worktree_path.clone();
+            let saved = match still_there {
+                Ok(()) => state.db.insert_session(session).await.map_err(|e| RpcError::internal(e.to_string())),
+                Err(gone) => Err(gone),
+            };
+            drop(closed);
+            if let (Err(_), Some(project), Some(worktree)) = (&saved, &project, worktree) {
+                git::discard_worktree(Path::new(&project.root_path), Path::new(&worktree)).await;
+            }
+            let saved = saved?;
             let _ = state
                 .bus
                 .emit(ServerEvent::SessionUpdated {
@@ -397,42 +588,10 @@ async fn dispatch_inner(
         }
 
         RpcMethod::DeleteSession { session_id } => {
-            let Some(session) = state
-                .db
-                .get_session(session_id.clone())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("session not found"));
-            };
-            state.runner.stop_background(&session_id).await;
-            if state.runner.is_session_busy(&session_id).await {
-                return Err(RpcError::invalid_params(
-                    "任务正在运行，请先停止后再移除",
-                ));
-            }
-
-            let sessions = std::slice::from_ref(&session);
-            let backup_refs = backup_worktrees(sessions).await?;
-            let mut traces = None;
-            if let Ok(folder) = state.runner.folder_of(&session).await {
-                remove_worktrees(&folder, sessions).await;
-                traces = Some(Traces::of(&state, folder, sessions).await);
-            }
-
-            state
-                .db
-                .delete_session(session_id)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            // 任务自己的文件夹里要是有东西，那是做出来的成果，留给用户；空的才删得掉
-            if session.project_id.is_none() {
-                let _ = std::fs::remove_dir(session.own_folder(&state.data_dir));
-            }
-            if let Some(traces) = traces {
-                tokio::spawn(traces.wipe(state.clone()));
-            }
-            Ok(RpcResponseData::Removed { backup_refs })
+            let session = close_session(&state, &session_id, REMOVING).await?;
+            let removed = remove_session(&state, session).await;
+            state.closed.write().await.remove(session_id.as_str());
+            removed
         }
 
         RpcMethod::ListSessions { project_id } => {
@@ -529,18 +688,14 @@ async fn dispatch_inner(
             attachments,
             mode,
         } => {
-            let Some(session) = state
-                .db
-                .get_session(session_id.clone())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("session not found"));
-            };
+            // 一直拿到排好队、开始执行为止
+            let closed = state.closed.read().await;
+            let session = open_session(&state, &closed, &session_id).await?;
 
             // 打断纠偏说的是眼下这件事，不能等排队的都做完才轮到它。
             // 没有在执行的，或者已经停住了，就和普通消息一样排在后面
-            let interrupts = mode == SubmitMode::SteerInterrupt
+            let steers = mode == SubmitMode::SteerInterrupt;
+            let interrupts = steers
                 && !session.queue_held
                 && state.runner.is_session_busy(&session_id).await;
             // 之前点过停止的话，发新消息就是接着做：停住的排在它前面，按顺序执行
@@ -564,8 +719,8 @@ async fn dispatch_inner(
                 finished_at_ms: None,
                 changes: None,
             };
-            let inserted = if interrupts {
-                state.db.insert_interruption(turn).await
+            let inserted = if steers {
+                state.db.insert_interruption(turn, interrupts).await
             } else {
                 state.db.insert_turn(turn).await.map(|turn| (turn, Vec::new(), Vec::new()))
             };
@@ -651,6 +806,8 @@ async fn dispatch_inner(
         }
 
         RpcMethod::ResumeQueue { session_id } => {
+            let closed = state.closed.read().await;
+            open_session(&state, &closed, &session_id).await?;
             state
                 .runner
                 .release_queue(&session_id)
@@ -702,109 +859,10 @@ async fn dispatch_inner(
             turn_id,
             despite_others,
         } => {
-            if state.runner.is_session_busy(&session_id).await {
-                return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
-            }
-            let Some(session) = state
-                .db
-                .get_session(session_id.clone())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("session not found"));
-            };
-            let folder = state
-                .runner
-                .folder_of(&session)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            let Some(target_turn) = state
-                .db
-                .get_turn(turn_id)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("turn not found"));
-            };
-            if target_turn.session_id != session_id {
-                return Err(RpcError::invalid_params("turn does not belong to session"));
-            }
-
-            // 目标可能是一条没轮到执行的消息：文件和 Agent 的记忆都以第一个真正执行过的轮次为准
-            let start = state
-                .db
-                .first_start_from(&target_turn)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-
-            let checkpoint = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref());
-            if checkpoint.is_some() && !despite_others {
-                let others = others_at_work(&state, &session).await?;
-                if !others.is_empty() {
-                    let names: Vec<String> = others.iter().map(|title| format!("「{title}」")).collect();
-                    return Err(RpcError::invalid_params(format!(
-                        "同一个文件夹里还有别的任务在运行：{}。回退会把它们改的文件一起还原，等它们做完或停止后再回退",
-                        names.join("、")
-                    )));
-                }
-            }
-
-            // 后台的命令可能还在改文件；它们属于要回退掉的对话，Agent 之后也管不着了
-            state.runner.stop_background(&session_id).await;
-            if state.runner.is_session_busy(&session_id).await {
-                return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
-            }
-
-            let mut backup_ref = None;
-            if let Some(cp_ref) = checkpoint {
-                let workdir = session.checkout(&folder);
-                backup_ref = Some(
-                    git::restore_checkpoint(&workdir, cp_ref)
-                        .await
-                        .map_err(|e| {
-                            RpcError::internal(format!("checkpoint restore failed: {e:#}"))
-                        })?,
-                );
-            }
-
-            let (provider_session_id, agent_memory) = state
-                .runner
-                .forget_from(&session, start.as_ref())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-
-            let mut gone = state
-                .db
-                .turns_of(vec![session_id.clone()])
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            gone.retain(|turn| turn.created_at_ms >= target_turn.created_at_ms);
-            if let Some(updated_sess) = state
-                .db
-                .rewind_session_to_turn(session_id.clone(), target_turn, provider_session_id)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            {
-                let _ = state
-                    .bus
-                    .emit(ServerEvent::SessionUpdated {
-                        session: updated_sess,
-                    })
-                    .await;
-            }
-            forget_snapshots(&folder, &gone).await;
-
-            let (turns, items) = state
-                .db
-                .get_session_timeline(session_id)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            Ok(RpcResponseData::Timeline {
-                turns,
-                items,
-                backup_ref,
-                agent_memory,
-            })
+            let session = close_session(&state, &session_id, REWINDING).await?;
+            let rewound = rewind(&state, session, turn_id, despite_others).await;
+            state.closed.write().await.remove(session_id.as_str());
+            rewound
         }
     }
 }
@@ -847,6 +905,7 @@ mod tests {
             data_dir,
             db,
             bus,
+            closed: Default::default(),
         });
         let created = dispatch_inner(
             state.clone(),
@@ -1054,6 +1113,102 @@ mod tests {
         for backup in &backup_refs {
             assert_eq!(git(&repo, &["show", &format!("{backup}:new.txt")]), "agent work");
         }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_new_gets_in_while_something_is_being_removed() {
+        let (base, state, repo, project_id) = setup().await;
+        let (task, worktree) = worktree_task(&state, &project_id).await;
+        let ask = |method| {
+            let state = state.clone();
+            async move { dispatch_inner(state, method).await.map_err(|e| e.message) }
+        };
+        let submit = || RpcMethod::SubmitTurn {
+            session_id: task.clone(),
+            prompt: "看看".into(),
+            attachments: vec![],
+            mode: SubmitMode::NormalOrQueue,
+        };
+        let create = || RpcMethod::CreateSession {
+            project_id: Some(project_id.clone()),
+            title: None,
+            provider_id: ProviderId::ClaudeCode,
+            model: "opus".into(),
+            reasoning_effort: None,
+            access_mode: "manual".into(),
+            use_worktree: true,
+        };
+        let remove_task = || RpcMethod::DeleteSession { session_id: task.clone() };
+        let remove_project = || RpcMethod::DeleteProject { project_id: project_id.clone() };
+        let rewind = || RpcMethod::RewindToTurn { session_id: task.clone(), turn_id: TurnId::new(), despite_others: true };
+        for (id, doing) in [(project_id.as_str(), REMOVING), (task.as_str(), REMOVING), (task.as_str(), REWINDING)] {
+            state.closed.write().await.insert(id.into(), doing);
+            for method in [submit(), RpcMethod::ResumeQueue { session_id: task.clone() }, remove_task(), rewind()] {
+                assert_eq!(ask(method).await.unwrap_err(), format!("这个任务{doing}"));
+            }
+            let reason = ask(remove_project()).await.unwrap_err();
+            if id == task.as_str() {
+                assert_eq!(reason, format!("该项目中有任务{doing}，请等它完成后再移除"));
+            } else {
+                assert_eq!((reason.as_str(), ask(create()).await.unwrap_err().as_str()), ("这个项目正在移除", "这个项目正在移除"));
+            }
+            // 没做成的，不影响正在做的那一样
+            assert_eq!(state.closed.write().await.drain().collect::<Vec<_>>(), [(id.to_string(), doing)]);
+        }
+        assert_eq!((task_count(&state).await, worktree.exists()), (1, true));
+
+        // 正在签出文件时，项目被移除了：说明原因，不留下 Worktree 和它的分支
+        let (hook, started) = (repo.join(".git/hooks/post-checkout"), base.join("started"));
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\necho > '{}'\nsleep 1\n", started.display())).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let creating = tokio::spawn(ask(create()));
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ask(remove_project()).await.unwrap();
+        assert_eq!(creating.await.unwrap().unwrap_err(), "这个项目已经移除了");
+        assert_eq!(task_count(&state).await, 0);
+        assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+        // 移除了的任务，分支留着：里面可能有提交
+        let branches = git(&repo, &["branch", "--list", "agent-orch/*"]);
+        assert_eq!(branches.trim(), format!("agent-orch/{}", &task.as_str()[..8]));
+        // 移除完了，就不再记着
+        assert!(state.closed.read().await.is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_from_a_newer_app_is_answered() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (base, state, ..) = setup().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(crate::server::run(listener, state));
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let hello = serde_json::json!({
+            "type": "hello", "protocol_version": agent_protocol::PROTOCOL_VERSION, "token": "test", "client_name": "t", "last_seq": null
+        });
+        // 没有 id 的没法答复，也不能因此断开
+        for message in [hello.to_string(), "{}".into(), r#"{"type":"request","id":"7","method":"from_the_future"}"#.into()] {
+            ws.send(Message::Text(message.into())).await.unwrap();
+        }
+        let answer = async {
+            loop {
+                let Message::Text(text) = ws.next().await.unwrap().unwrap() else { continue };
+                let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if message["type"] == "response" {
+                    return message;
+                }
+            }
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(10), answer).await.unwrap();
+        assert_eq!((answer["id"].as_str(), answer["result"]["ok"].as_str()), (Some("7"), Some("err")), "{answer}");
+        assert!(answer.to_string().contains("版本不一样"), "{answer}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

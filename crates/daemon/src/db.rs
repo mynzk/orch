@@ -667,18 +667,19 @@ impl Database {
         .await
     }
 
-    /// 新的一轮是打断纠偏，排到普通的前面。返回往后挪了的那些轮次和它们的内容。
+    /// 新的一轮是打断纠偏。`ahead` 时排到普通的前面，返回往后挪了的那些轮次和它们的内容；
+    /// 不然就排在最后，之后再有纠偏时才跟着一起往前。
     ///
     /// 上一次纠偏还没轮到的话（正在执行的那一轮停下来要一会儿），排在它后面：后说的要后做，才算数。
     /// 对话的先后、回退到哪里都看提交时间，所以挪的是时间：新的是现在，还在排队的依次排在它后面
-    pub async fn insert_interruption(&self, mut turn: Turn) -> Result<(Turn, Vec<Turn>, Vec<TimelineItem>)> {
+    pub async fn insert_interruption(&self, mut turn: Turn, ahead: bool) -> Result<(Turn, Vec<Turn>, Vec<TimelineItem>)> {
         self.run_blocking(move |conn| {
             let tx = conn.transaction()?;
             let queued: Vec<TurnId> = tx
-                .prepare("SELECT id FROM turns WHERE session_id = ?1 AND status_json = ?2 AND NOT interrupts
+                .prepare("SELECT id FROM turns WHERE session_id = ?1 AND status_json = ?2 AND NOT interrupts AND ?3
                           ORDER BY created_at_ms, rowid")?
                 .query_map(
-                    params![turn.session_id.as_str(), serde_json::to_string(&TurnStatus::Queued)?],
+                    params![turn.session_id.as_str(), serde_json::to_string(&TurnStatus::Queued)?, ahead],
                     |row| row.get(0).map(TurnId),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
@@ -1711,9 +1712,9 @@ mod tests {
         // 轮到第一条了，正要开始，这时有一条插到了最前面
         let next = db.next_queued_turn(task.id.clone()).await.unwrap().unwrap();
         assert_eq!(next.id, first.id);
-        let (urgent, _, _) = db.insert_interruption(turn(&task.id, "急", 5)).await.unwrap();
+        let (urgent, _, _) = db.insert_interruption(turn(&task.id, "急", 5), true).await.unwrap();
         // 紧接着又来一条：在上一条后面，还是在普通的前面
-        let (_, moved, items) = db.insert_interruption(turn(&task.id, "更急", 5)).await.unwrap();
+        let (_, moved, items) = db.insert_interruption(turn(&task.id, "更急", 5), true).await.unwrap();
         assert!(db.leave_queue(next.id, TurnStatus::Running, None).await.unwrap().is_none());
         let next = db.next_queued_turn(task.id.clone()).await.unwrap().unwrap();
         assert_eq!(next.id, urgent.id);

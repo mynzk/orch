@@ -71,6 +71,7 @@ async fn serve() -> Result<()> {
         db,
         bus,
         runner,
+        closed: Default::default(),
     });
 
     let port: u16 = std::env::var("AGENT_DAEMON_PORT")

@@ -103,7 +103,7 @@ pub struct CommandInfo {
     pub builtin: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderInfo {
     pub id: ProviderId,
     pub display_name: String,

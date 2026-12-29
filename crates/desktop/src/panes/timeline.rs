@@ -39,7 +39,7 @@ use self::activity::EditDiff;
 use self::ask::AnswerForm;
 use self::command_menu::CommandMenu;
 use self::drafts::{Draft, Saving};
-use self::offscreen::{Drawn, Parsed};
+use self::offscreen::{Drawn, Parsed, Pressed};
 use self::plan::PlanForm;
 use self::transcript::{format_duration, now_ms, Segment};
 use crate::bridge::CoalescedDelta;
@@ -398,6 +398,8 @@ pub struct TimelinePane {
     parsed: RefCell<HashMap<String, Parsed>>,
     /// 上一次画了什么
     drawn: Drawn,
+    /// 上一次在对话的哪里按下鼠标、拖到了哪里
+    pressed: Option<Pressed>,
     /// 有任务在进行时每秒重画一次，让「工作中」的计时走起来
     clock: Option<Task<()>>,
     /// 鼠标停在左侧第几个问题的横条上
@@ -423,6 +425,8 @@ pub struct TimelinePane {
     submit_when_saved: Option<SubmitMode>,
     /// 正在创建、要等一会儿才能打开的任务：编号和第一条消息
     creating: Vec<(usize, String)>,
+    /// 正在回退的任务
+    rewinding: HashSet<SessionId>,
     /// 一共创建过几个，用作编号
     creations: usize,
     /// 正在填的对 Agent 提问的回答
@@ -441,6 +445,9 @@ pub struct TimelinePane {
     branch: Option<String>,
     // 以下几项只在「新建任务」页（session 为 None）生效
     draft_project: ProjectChoice,
+    /// 正在写的是第几个新任务。发出之后再写的，还算接着它说；又发出一个、选了别的项目，
+    /// 或者点了「新建任务」，才是另一件事
+    draft_number: usize,
     /// Agent 列表加载出来之前为 None
     draft_model: Option<ModelKey>,
     /// 用户手动选过模型后，重新加载 Agent 列表时不再改回默认
@@ -556,6 +563,7 @@ impl TimelinePane {
             edit_diffs: RefCell::default(),
             parsed: RefCell::default(),
             drawn: Drawn::default(),
+            pressed: None,
             clock: None,
             hovered_question: None,
             context_open: false,
@@ -570,6 +578,7 @@ impl TimelinePane {
             saves: 0,
             submit_when_saved: None,
             creating: Vec::new(),
+            rewinding: HashSet::new(),
             creations: 0,
             answer_forms: HashMap::new(),
             plan_forms: HashMap::new(),
@@ -580,6 +589,7 @@ impl TimelinePane {
             projects: Vec::new(),
             branch: None,
             draft_project: ProjectChoice::default(),
+            draft_number: 0,
             draft_model: None,
             draft_model_touched: false,
             draft_effort: String::new(),
@@ -604,12 +614,13 @@ impl TimelinePane {
         self.providers = providers;
 
         // 新建任务页的预选：第一个可用的 Agent 的默认模型。
-        // 用户手动选过、且选的模型还在，就不动它。
+        // 用户手动选过，或者正在写，且原来的模型还在，就不动它：不能写完一发，才发现换了 Agent。
         let still_listed = self.draft_model.as_ref().is_some_and(|key| {
             self.provider(&key.provider)
                 .is_some_and(|p| p.available && p.models.iter().any(|m| m.id == key.model))
         });
-        if !self.draft_model_touched || !still_listed {
+        let settled = self.draft_model_touched || self.is_writing(cx);
+        if !settled || !still_listed {
             self.draft_model = self.providers.iter().find(|p| p.available).and_then(|p| {
                 resolve_model(p, "").map(|m| ModelKey {
                     provider: p.id.clone(),
@@ -702,7 +713,11 @@ impl TimelinePane {
                 });
             }
             Some(_) => {}
-            None => self.draft_effort = effort,
+            // 强度和访问模式是配着眼前这个 Agent 选的
+            None => {
+                self.draft_effort = effort;
+                self.draft_model_touched = true;
+            }
         }
     }
 
@@ -717,7 +732,10 @@ impl TimelinePane {
                 });
             }
             Some(_) => {}
-            None => self.draft_access = mode,
+            None => {
+                self.draft_access = mode;
+                self.draft_model_touched = true;
+            }
         }
     }
 
@@ -741,8 +759,20 @@ impl TimelinePane {
         self.draft_project_changed(cx);
     }
 
+    /// 用户要写另一个任务了
+    pub fn start_another_draft(&mut self) {
+        self.draft_number += 1;
+    }
+
+    pub fn draft_number(&self) -> usize {
+        self.draft_number
+    }
+
     /// 只管接下来新建的任务，已有的任务不受影响
     pub fn set_draft_project(&mut self, choice: ProjectChoice, cx: &mut Context<Self>) {
+        if self.draft_project != choice {
+            self.start_another_draft();
+        }
         self.draft_project = choice;
         self.composer_error = None;
         self.draft_project_changed(cx);
@@ -786,6 +816,7 @@ impl TimelinePane {
             self.open_changes.clear();
             self.detail_scrolls.get_mut().clear();
             self.parsed.get_mut().clear();
+            self.pressed = None;
             self.switch_draft(session.as_ref().map(|s| &s.id), cx);
         }
         self.load_error = None;
@@ -1088,6 +1119,7 @@ impl TimelinePane {
                     cx.notify();
                     return false;
                 };
+                self.start_another_draft();
                 TimelineEvent::StartTask {
                     // 没有项目就没有能建 Worktree 的仓库
                     use_worktree: self.draft_worktree && project_id.is_some(),
@@ -1168,13 +1200,35 @@ impl TimelinePane {
         cx.notify();
     }
 
-    fn render_creating(&self, cx: &App) -> Vec<impl IntoElement + use<>> {
-        let here = if self.session.is_none() { self.creating.as_slice() } else { &[] };
-        here.iter()
-            .map(|(id, prompt)| {
-                let text = format!("正在创建任务：{}", prompt.split_whitespace().collect::<Vec<_>>().join(" "));
+    /// 大的仓库要还原好一会儿，也要说一声
+    pub fn set_rewinding(&mut self, session_id: &SessionId, rewinding: bool, cx: &mut Context<Self>) {
+        if rewinding {
+            self.rewinding.insert(session_id.clone());
+        } else {
+            self.rewinding.remove(session_id);
+        }
+        cx.notify();
+    }
+
+    pub fn is_rewinding(&self, session_id: &SessionId) -> bool {
+        self.rewinding.contains(session_id)
+    }
+
+    /// 眼前要等一会儿的事
+    fn render_waiting(&self, cx: &App) -> Vec<impl IntoElement + use<>> {
+        let waiting: Vec<(ElementId, String)> = match &self.session {
+            Some(sess) if self.is_rewinding(&sess.id) => vec![("rewinding".into(), "正在回退…".into())],
+            Some(_) => Vec::new(),
+            None => {
+                let text = |prompt: &str| format!("正在创建任务：{}", prompt.split_whitespace().collect::<Vec<_>>().join(" "));
+                self.creating.iter().map(|(id, prompt)| (("creating", *id).into(), text(prompt))).collect()
+            }
+        };
+        waiting
+            .into_iter()
+            .map(|(id, text)| {
                 h_flex()
-                    .id(("creating", *id))
+                    .id(id)
                     .test_support()
                     .role(Role::Status)
                     .aria_label(text.clone())
@@ -1591,7 +1645,7 @@ impl TimelinePane {
         column()
             .pb_3()
             .gap_2()
-            .children(self.render_creating(cx))
+            .children(self.render_waiting(cx))
             .children(self.render_background(is_running, cx))
             .children(self.render_held_queue(cx))
             .child(self.with_command_menu(card, window, cx))
@@ -1948,8 +2002,20 @@ mod tests {
         assert_eq!(error(cx).as_deref(), Some(NO_AGENT));
 
         // 加载完成：预选第一个 Agent 标为默认的模型和它的默认访问模式
-        pane.update(cx, |pane, cx| pane.set_providers(providers(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.set_providers(providers(), cx);
+        });
         submit(cx, "");
+        // 发出之后再写的，算接着这个任务说；换了项目才是另一件事
+        let another = pane.update(cx, |pane, cx| {
+            let mut pick = |choice| {
+                let before = pane.draft_number();
+                pane.set_draft_project(choice, cx);
+                pane.draft_number() != before
+            };
+            [pick(ProjectChoice::Project(project.id.clone())), pick(ProjectChoice::NoProject)]
+        });
+        assert_eq!(another, [false, true]);
         match events.borrow().as_slice() {
             [TimelineEvent::StartTask {
                 project_id,
@@ -2182,6 +2248,38 @@ mod tests {
         // 重新加载 Agent 列表不会覆盖用户手动选的模型
         pane.update(cx, |pane, cx| pane.set_providers(providers(), cx));
         assert_eq!(draft(cx).0, "gpt");
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_found_later_does_not_replace_the_one_in_use(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // 先只找到 Codex，过一会儿又找到了排在前面的 Claude
+        let agent_after = |cx: &mut TestAppContext, act: &dyn Fn(&mut TimelinePane, &mut Window, &mut Context<TimelinePane>)| {
+            let window = cx.add_window(|window, cx| TimelinePane::new(scratch_dir(), window, cx));
+            let pane = window.root(cx).unwrap();
+            let only_codex = providers().into_iter().map(|p| ProviderInfo { available: p.id == ProviderId::Codex, ..p }).collect();
+            pane.update(cx, |pane, cx| pane.set_providers(only_codex, cx));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                pane.update(cx, |pane, cx| act(pane, window, cx));
+            })
+            .unwrap();
+            pane.update(cx, |pane, cx| {
+                pane.set_providers(providers(), cx);
+                (pane.draft_model.clone().unwrap().provider, pane.draft_effort.clone(), pane.draft_access.clone())
+            })
+        };
+        // 还没有动过：换成排在前面的
+        assert_eq!(agent_after(cx, &|_, _, _| {}).0, ProviderId::ClaudeCode);
+        // 正在写，或者已经配好了强度、访问模式：不能写完一发，才发现换了 Agent
+        let write = |pane: &mut TimelinePane, window: &mut Window, cx: &mut Context<TimelinePane>| {
+            pane.composer.update(cx, |composer, cx| composer.set_value("整理一下", window, cx))
+        };
+        assert_eq!(agent_after(cx, &write).0, ProviderId::Codex);
+        let kept = agent_after(cx, &|pane, _, cx| pane.choose_access("read-only".into(), cx));
+        assert_eq!((kept.0, kept.2.as_str()), (ProviderId::Codex, "read-only"));
+        let kept = agent_after(cx, &|pane, _, cx| pane.choose_effort("low".into(), cx));
+        assert_eq!((kept.0, kept.1.as_str()), (ProviderId::Codex, "low"));
     }
 
     #[gpui_kit::test]

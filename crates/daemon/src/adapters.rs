@@ -110,6 +110,8 @@ pub struct TurnEmitter {
     items: Arc<Mutex<HashMap<ItemId, TimelineItem>>>,
     /// 正在问用户的这件事，Agent 是不是已经不问了
     withdrawn: Option<watch::Receiver<bool>>,
+    /// Agent 有没有收到这一轮的消息
+    heard: Arc<watch::Sender<bool>>,
 }
 
 impl TurnEmitter {
@@ -128,7 +130,23 @@ impl TurnEmitter {
             turn_id,
             items: Arc::new(Mutex::new(HashMap::new())),
             withdrawn: None,
+            heard: Arc::default(),
         }
+    }
+
+    /// Agent 收到了这一轮的消息，会记进它的会话：从现在起打断它，它也还记得用户说过什么
+    pub fn prompt_heard(&self) {
+        self.heard.send_replace(true);
+    }
+
+    #[cfg(test)]
+    pub fn was_heard(&self) -> bool {
+        *self.heard.borrow()
+    }
+
+    /// 等到它收到。已经收到了就马上返回
+    pub async fn wait_until_heard(&self) {
+        let _ = self.heard.subscribe().wait_for(|heard| *heard).await;
     }
 
     pub async fn set_provider_session_id(&self, provider_session_id: String) -> Result<()> {

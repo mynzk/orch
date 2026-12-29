@@ -672,6 +672,7 @@ async fn handle_codex_line(
                 emitter.set_provider_session_id(tid.to_string()).await?;
             }
         }
+        "turn.started" => emitter.prompt_heard(),
         "item.started" | "item.updated" | "item.completed" => {
             let Some(item) = v.get("item") else {
                 return Ok(None);
@@ -867,6 +868,7 @@ dir=$(dirname "$0")
 printf '%s\n' "$@" > "$dir/args"
 cat > "$dir/message"
 echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"turn.started"}'
 echo '{"type":"turn.completed"}'
 "#;
         // 像选项的、像子命令的，还有长得放不进命令行的
@@ -881,6 +883,7 @@ echo '{"type":"turn.completed"}'
                 ..turn.context(message)
             };
             run_turn_with(&turn.cli, ctx, turn.emitter.clone(), cancel_rx).await.unwrap();
+            assert!(turn.emitter.was_heard());
             let read = |name: &str| std::fs::read_to_string(turn.cli.with_file_name(name)).unwrap();
             assert!(read("message") == message, "{:.20}", read("message"));
             let args = read("args");

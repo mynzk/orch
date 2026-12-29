@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use agent_protocol::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
+use agent_protocol::{ClientMessage, RpcError, RpcResult, ServerMessage, PROTOCOL_VERSION};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -145,6 +145,12 @@ async fn handle_connection(
                             Ok(ClientMessage::Hello { .. }) => {}
                             Err(e) => {
                                 warn!("invalid client message from {peer}: {e}");
+                                // 应用比这个 daemon 新，用了它还不认识的功能。要答复，不然应用会一直等到超时
+                                if let Some(id) = request_id(text.as_str()) {
+                                    let error = RpcError::invalid_params(NOT_UNDERSTOOD);
+                                    let result = RpcResult::Err { error };
+                                    let _ = out_tx.send(ServerMessage::Response { id, result }).await;
+                                }
                             }
                         }
                     }
@@ -182,6 +188,15 @@ async fn handle_connection(
     let _ = writer_handle.await;
     info!("client '{client_name}' ({peer}) disconnected");
     Ok(())
+}
+
+const NOT_UNDERSTOOD: &str = "后台服务和应用的版本不一样，看不懂这个请求";
+
+/// 看不懂的消息要是一个请求，它的 id
+fn request_id(text: &str) -> Option<String> {
+    let message: serde_json::Value = serde_json::from_str(text).ok()?;
+    let id = message.get("id")?.as_str()?;
+    (message.get("type")? == "request").then(|| id.to_string())
 }
 
 async fn replay_until_caught_up<S>(

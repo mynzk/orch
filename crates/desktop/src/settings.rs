@@ -3,6 +3,7 @@
 //!
 //! 偏好存放在数据目录下的 `desktop-settings.json`，背景图片复制到 `backgrounds/` 里，
 //! 与 daemon 的数据放在一起。
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -399,6 +400,8 @@ pub struct SettingsView {
     /// Agent 列表是否已经从 daemon 拿到过
     providers_loaded: bool,
     projects: Vec<Project>,
+    /// 正在移除的。要先备份再删掉各个 Worktree，任务多时可能要好几分钟
+    removing: HashSet<ProjectId>,
     connection: (Hsla, SharedString),
     /// 为什么没连上 daemon
     connection_problem: Option<SharedString>,
@@ -452,6 +455,7 @@ impl SettingsView {
             providers: Vec::new(),
             providers_loaded: false,
             projects: Vec::new(),
+            removing: HashSet::new(),
             connection: (gpui_kit::transparent_black(), SharedString::default()),
             connection_problem: None,
             importing_background: false,
@@ -463,6 +467,15 @@ impl SettingsView {
     pub fn set_providers(&mut self, providers: Vec<ProviderInfo>, cx: &mut Context<Self>) {
         self.providers = providers;
         self.providers_loaded = true;
+        cx.notify();
+    }
+
+    pub fn set_removing(&mut self, project: &ProjectId, removing: bool, cx: &mut Context<Self>) {
+        if removing {
+            self.removing.insert(project.clone());
+        } else {
+            self.removing.remove(project);
+        }
         cx.notify();
     }
 
@@ -678,10 +691,12 @@ impl SettingsView {
             .enumerate()
             .map(|(ix, project)| {
                 let id = project.id.clone();
+                let removing = self.removing.contains(&id);
                 let remove = Button::new(("remove-project", ix))
                     .outline()
                     .small()
-                    .label("移除…")
+                    .loading(removing)
+                    .label(if removing { "正在移除…" } else { "移除…" })
                     .accessibility_label(format!("移除项目：{}", project.name))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::RemoveProject(id.clone()))));
                 Row::new(project.name.clone(), project.root_path.clone(), remove)
