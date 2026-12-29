@@ -157,7 +157,7 @@ impl DaemonClient {
 
     pub async fn create_session(
         &self,
-        project_id: ProjectId,
+        project_id: Option<ProjectId>,
         title: Option<String>,
         provider_id: ProviderId,
         model: impl Into<String>,

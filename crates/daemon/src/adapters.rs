@@ -813,7 +813,7 @@ pub mod testing {
             db.insert_project(project).await.unwrap();
             let session = Session {
                 id: session_id.clone(),
-                project_id,
+                project_id: Some(project_id),
                 title: String::new(),
                 provider_id: ProviderId::ClaudeCode,
                 model: String::new(),

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
     AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SessionStatus, SubmitMode, TurnId, TurnStatus,
+    DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -20,6 +21,7 @@ use gpui_kit::*;
 
 use crate::bridge::{run_on_tokio, spawn_stream_pump, UiBatch};
 use crate::panes::inspector::{InspectorEvent, InspectorPane};
+use crate::panes::project_picker::ProjectChoice;
 use crate::panes::sidebar::{display_title, SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
 use crate::panes::timeline::{CommandTarget, Message, TimelineEvent, TimelinePane, Unsent};
 use crate::settings::{panel_bg, DesktopSettings, SettingsEvent, SettingsView};
@@ -156,6 +158,7 @@ impl WorkspaceView {
             window,
             |this, _, ev: &SettingsEvent, window, cx| match ev {
                 SettingsEvent::Back => this.close_settings(window, cx),
+                SettingsEvent::RemoveProject(pid) => this.confirm_delete_project(pid.clone(), window, cx),
             },
         );
 
@@ -264,7 +267,6 @@ impl WorkspaceView {
                 cx.notify();
             }
             TimelineEvent::OpenFolder => this.open_folder_dialog(cx),
-            TimelineEvent::DeleteProject(pid) => this.confirm_delete_project(pid.clone(), window, cx),
             TimelineEvent::CancelTurn {
                 session_id,
                 turn_id,
@@ -841,6 +843,7 @@ impl WorkspaceView {
                     sb.set_projects(&projects, cx);
                     sb.set_sessions(sessions.clone(), cx);
                 });
+                ws.settings.update(cx, |st, cx| st.set_projects(projects.clone(), cx));
                 ws.projects = projects;
                 ws.sessions_cache = sessions
                     .iter()
@@ -873,7 +876,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// 切到「新建任务」草稿页；`project` 指定时预选该项目
+    /// 切到「新建任务」草稿页；`project` 指定时预选该项目，否则还是上次选的
     fn enter_draft(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
         self.active_session_id = None;
         self.diff_stat = None;
@@ -881,8 +884,8 @@ impl WorkspaceView {
             .update(cx, |sb, cx| sb.set_active_session(None, cx));
         self.timeline.update(cx, |tl, cx| {
             tl.set_session_snapshot(None, vec![], vec![], cx);
-            if project.is_some() {
-                tl.set_draft_project(project, cx);
+            if let Some(project) = project {
+                tl.set_draft_project(ProjectChoice::Project(project), cx);
             }
         });
         self.inspector
@@ -900,7 +903,7 @@ impl WorkspaceView {
     /// 草稿页提交：先建任务，再把指令作为第一轮发出（daemon 以第一个问题作为任务标题）
     fn start_task(
         &self,
-        project_id: ProjectId,
+        project_id: Option<ProjectId>,
         provider_id: ProviderId,
         model: String,
         reasoning_effort: String,
@@ -1090,15 +1093,18 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 任务的文件夹：项目的，或者不属于任何项目时它自己的
+    fn folder_of(&self, session: &Session, cx: &App) -> Option<PathBuf> {
+        match &session.project_id {
+            Some(id) => self.projects.iter().find(|p| &p.id == id).map(|p| p.root_path.clone().into()),
+            None => DesktopSettings::data_dir(cx).map(|dir| session.own_folder(&dir)),
+        }
+    }
+
     /// 读取任务工作目录当前所在的 Git 分支，显示在输入框下方
     fn refresh_branch(&self, session: &Session, cx: &mut Context<Self>) {
-        let dir = session.worktree_path.clone().or_else(|| {
-            self.projects
-                .iter()
-                .find(|p| p.id == session.project_id)
-                .map(|p| p.root_path.clone())
-        });
-        let Some(dir) = dir else {
+        let dir = session.worktree_path.clone().map(PathBuf::from).or_else(|| self.folder_of(session, cx));
+        let Some(dir) = dir.filter(|dir| session.may_use_git(dir)) else {
             return;
         };
         let sid = session.id.clone();
@@ -1145,9 +1151,11 @@ impl WorkspaceView {
                         return;
                     }
                 };
-                ws.diff_stat = Some(files.iter().fold((0, 0), |(add, del), f| {
-                    (add + f.additions, del + f.deletions)
-                }));
+                // 不是 Git 仓库、没有检查点时，不知道改了什么，不能说「无改动」
+                let known = ![DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT].contains(&summary.as_str());
+                ws.diff_stat = known.then(|| {
+                    files.iter().fold((0, 0), |(add, del), f| (add + f.additions, del + f.deletions))
+                });
                 ws.inspector
                     .update(cx, |ins, cx| ins.set_diff(files, summary, scope, cx));
                 cx.notify();
@@ -1244,6 +1252,30 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 移除任务前告诉用户会失去什么
+    fn task_removal_note(&self, session_id: &SessionId, cx: &App) -> String {
+        let session = self.sessions_cache.get(session_id);
+        let title = session
+            .map(|s| crate::panes::sidebar::display_title(&s.title))
+            .unwrap_or_else(|| "新任务".into());
+        if session.is_some_and(|s| s.worktree_path.is_some()) {
+            return format!(
+                "「{title}」的对话记录和它的独立 Worktree 目录会被删除，对话记录无法恢复。\n\n\
+                 目录里没提交的改动会先存成一份 Git 快照，已提交的内容保留在分支上；\
+                 被 .gitignore 忽略的文件不会保留。"
+            );
+        }
+        let Some(session) = session.filter(|s| s.project_id.is_none()) else {
+            return format!("「{title}」的对话记录会被删除且无法恢复，项目里的文件不受影响。");
+        };
+        let mut note = format!("「{title}」的对话记录会被删除且无法恢复。");
+        let made = |folder: &PathBuf| std::fs::read_dir(folder).is_ok_and(|mut files| files.next().is_some());
+        if let Some(folder) = self.folder_of(session, cx).filter(made) {
+            note.push_str(&format!("\n\n它做出来的文件不会删除，留在 {}", folder.display()));
+        }
+        note
+    }
+
     /// 移除不可撤销，先问一句
     fn confirm_delete_session(
         &mut self,
@@ -1251,19 +1283,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let session = self.sessions_cache.get(&session_id);
-        let title = session
-            .map(|s| crate::panes::sidebar::display_title(&s.title))
-            .unwrap_or_else(|| "新任务".into());
-        let description = if session.is_some_and(|s| s.worktree_path.is_some()) {
-            format!(
-                "「{title}」的对话记录和它的独立 Worktree 目录会被删除，对话记录无法恢复。\n\n\
-                 目录里没提交的改动会先存成一份 Git 快照，已提交的内容保留在分支上；\
-                 被 .gitignore 忽略的文件不会保留。"
-            )
-        } else {
-            format!("「{title}」的对话记录会被删除且无法恢复，项目里的文件不受影响。")
-        };
+        let description = self.task_removal_note(&session_id, cx);
         let workspace = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let workspace = workspace.clone();
@@ -1337,7 +1357,7 @@ impl WorkspaceView {
     /// 移除项目会连它的全部任务一起删掉，不可撤销，先问一句
     fn confirm_delete_project(&mut self, project_id: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.projects.iter().find(|p| p.id == project_id).map(|p| p.name.as_str()).unwrap_or_default();
-        let tasks = self.sessions_cache.values().filter(|s| s.project_id == project_id);
+        let tasks = self.sessions_cache.values().filter(|s| s.project_id.as_ref() == Some(&project_id));
         let worktrees = tasks.clone().filter(|s| s.worktree_path.is_some()).count();
         let description = project_removal_note(name, tasks.count(), worktrees);
         let workspace = cx.entity().downgrade();
@@ -1371,7 +1391,7 @@ impl WorkspaceView {
                     let removed: Vec<SessionId> = ws
                         .sessions_cache
                         .values()
-                        .filter(|s| s.project_id == project_id)
+                        .filter(|s| s.project_id.as_ref() == Some(&project_id))
                         .map(|s| s.id.clone())
                         .collect();
                     for sid in &removed {
@@ -1413,19 +1433,18 @@ impl WorkspaceView {
             restores_files,
             background: background.unwrap_or_default(),
             others: match session {
-                Some(session) if restores_files => self.others_at_work(session),
+                Some(session) if restores_files => self.others_at_work(session, cx),
                 _ => Vec::new(),
             },
         }
     }
 
     /// 和 `session` 在同一个文件夹里工作、现在正在运行的其他任务的标题。
-    /// 一个项目的文件夹在另一个里面时也算；独立 Worktree 里的任务谁也不影响
-    fn others_at_work(&self, session: &Session) -> Vec<SharedString> {
+    /// 一个任务的文件夹在另一个的里面时也算；独立 Worktree 里的任务谁也不影响
+    fn others_at_work(&self, session: &Session, cx: &App) -> Vec<SharedString> {
         let folder = |session: &Session| {
-            let project = self.projects.iter().find(|p| p.id == session.project_id)?;
-            let path = PathBuf::from(&project.root_path);
-            Some(path.canonicalize().unwrap_or(path)).filter(|_| session.worktree_path.is_none())
+            let path = self.folder_of(session, cx).filter(|_| session.worktree_path.is_none())?;
+            Some(path.canonicalize().unwrap_or(path))
         };
         let Some(here) = folder(session) else {
             return Vec::new();
@@ -1838,6 +1857,8 @@ impl Render for WorkspaceView {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use agent_client::ClientConfig;
     use agent_protocol::Turn;
     use gpui_kit::component::Root;
@@ -1877,7 +1898,7 @@ mod tests {
     fn task(title: &str, project_id: &ProjectId) -> Session {
         Session {
             id: SessionId::new(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: title.into(),
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
@@ -1906,7 +1927,11 @@ mod tests {
             root_path: base.join(path).to_string_lossy().into(),
             created_at_ms: 0,
         };
-        let projects = [project("repo"), project("repo/web"), project("repo-2")];
+        // 不使用项目的任务各有各的文件夹。后来又把其中一个的打开成了项目
+        cx.update(|cx| cx.set_global(DesktopSettings::load(&base)));
+        let loose = Session { project_id: None, status: SessionStatus::Running, ..task("不使用项目", &ProjectId::new()) };
+        let opened = loose.own_folder(Path::new("")).to_string_lossy().into_owned();
+        let projects = [project("repo"), project("repo/web"), project("repo-2"), project(&opened)];
         let running = |title: &str, project: &Project, at: i64| Session {
             status: SessionStatus::Running,
             updated_at_ms: at,
@@ -1928,6 +1953,7 @@ mod tests {
             task("闲着", &projects[0].id),
             Session { worktree_path: Some("/tmp/wt".into()), ..running("有 Worktree", &projects[0], 3) },
             running("名字像", &projects[2], 4),
+            loose.clone(),
         ];
         let at = |checkpoint: Option<&str>, status: TurnStatus| agent_protocol::Turn {
             id: TurnId::new(),
@@ -1974,6 +2000,9 @@ mod tests {
         let apart = Session { worktree_path: Some("/tmp/mine".into()), background: vec![], ..mine.clone() };
         let warning = warn(cx, &apart, 2);
         assert_eq!(warning, RewindWarning { restores_files: true, background: vec![], others: vec![] });
+
+        let there = Session { project_id: Some(projects[3].id.clone()), ..mine.clone() };
+        assert_eq!(warn(cx, &there, 2).others, ["不使用项目"]);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2122,6 +2151,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn removing_a_task_without_a_project_says_what_happens_to_its_files(cx: &mut TestAppContext) {
+        let (_rt, _window, workspace) = offline_workspace(cx);
+        let base = std::env::temp_dir().join(format!("orch-loose-{}", uuid::Uuid::new_v4()));
+        cx.update(|cx| cx.set_global(DesktopSettings::load(&base)));
+        let loose = Session { project_id: None, ..task("查汇率", &ProjectId::new()) };
+        workspace.update(cx, |ws, _| ws.sessions_cache.insert(loose.id.clone(), loose.clone()));
+        let note = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, cx| ws.task_removal_note(&loose.id, cx));
+        // 只聊了聊，什么文件都没有，就不用提
+        assert_eq!(note(cx), "「查汇率」的对话记录会被删除且无法恢复。");
+        let folder = loose.own_folder(&base);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(!note(cx).contains("文件"));
+        std::fs::write(folder.join("rates.csv"), "1").unwrap();
+        assert!(note(cx).ends_with(&format!("它做出来的文件不会删除，留在 {}", folder.display())), "{}", note(cx));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_project_is_only_removed_after_confirming(cx: &mut TestAppContext) {
         let (_rt, window, workspace) = offline_workspace(cx);
         let project =
@@ -2129,16 +2176,17 @@ mod tests {
         workspace.update(cx, |ws, cx| {
             ws.apply_session_update(task("任务", &project.id), cx);
             ws.projects = vec![project.clone()];
-            ws.timeline.update(cx, |tl, cx| {
-                tl.set_projects(vec![project.clone()], cx);
-                tl.set_draft_project(Some(project.id.clone()), cx);
-            });
+            ws.settings.update(cx, |st, cx| st.set_projects(vec![project.clone()], cx));
         });
+        cx.update_window(window.into(), |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_settings(window, cx));
+        })
+        .unwrap();
         // 点一下，再画一帧；返回是否开着确认框、弹出了几条通知
-        let click = |cx: &mut TestAppContext, id: String| -> (bool, usize) {
+        let click = |cx: &mut TestAppContext, id: ElementId| -> (bool, usize) {
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
-                window.click(SharedString::from(id), cx);
+                window.click(id, cx);
             })
             .unwrap();
             let started = Instant::now();
@@ -2158,7 +2206,8 @@ mod tests {
             }
         };
 
-        let remove = format!("del-proj-{}", project.id.as_str());
+        let remove: ElementId = ("remove-project", 0usize).into();
+        assert_eq!(click(cx, "projects".into()), (false, 0));
         assert_eq!(click(cx, remove.clone()), (true, 0));
         assert_eq!(click(cx, "cancel".into()), (false, 0));
         assert_eq!(click(cx, remove), (true, 0));
@@ -2205,7 +2254,7 @@ mod tests {
 
         // 新建任务页：就在眼前，说明原因，不用再弹通知
         let start = TimelineEvent::StartTask {
-            project_id: ProjectId::new(),
+            project_id: Some(ProjectId::new()),
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
             reasoning_effort: String::new(),

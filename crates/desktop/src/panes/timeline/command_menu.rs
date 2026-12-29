@@ -140,12 +140,12 @@ impl TimelinePane {
         Some(match &self.session {
             Some(session) => CommandTarget {
                 provider_id: session.provider_id.clone(),
-                project_id: Some(session.project_id.clone()),
+                project_id: session.project_id.clone(),
                 session_id: Some(session.id.clone()),
             },
             None => CommandTarget {
                 provider_id: self.draft_model.as_ref()?.provider.clone(),
-                project_id: self.draft_project.clone(),
+                project_id: self.draft_project.project().cloned(),
                 session_id: None,
             },
         })

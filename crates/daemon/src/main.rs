@@ -62,7 +62,7 @@ async fn serve() -> Result<()> {
     let db_path = data_dir.join("state.db");
     let db = Database::open(&db_path).with_context(|| format!("打不开数据库 {}", db_path.display()))?;
     let bus = EventBus::new(db.clone());
-    let runner = crate::runner::TurnRunner::new(db.clone(), bus.clone());
+    let runner = crate::runner::TurnRunner::new(db.clone(), bus.clone(), data_dir.clone());
     let state = Arc::new(AppState {
         daemon_id: Uuid::new_v4().to_string(),
         build,

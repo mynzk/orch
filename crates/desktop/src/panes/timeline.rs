@@ -44,11 +44,14 @@ use self::plan::PlanForm;
 use self::transcript::{format_duration, now_ms, Segment};
 use crate::bridge::CoalescedDelta;
 use crate::panes::model_picker::{ModelEntry, ModelKey, ModelPicker, ModelPickerEvent, NO_AGENT};
+use crate::panes::project_picker::{ProjectChoice, ProjectPicker, ProjectPickerEvent, NO_PROJECT};
 
 /// 对话内容与输入框所在居中栏的最大宽度
 const COLUMN_WIDTH: Pixels = px(720.);
 /// 居中栏左右的内边距
 const COLUMN_PADDING: Pixels = px(24.);
+/// 输入卡片下方的小选项有多高
+const CHIP_HEIGHT: Pixels = px(26.);
 
 /// 下拉菜单里的一行：主标题 + 可选的「默认」之类的标记 + 一行说明
 #[derive(Debug, Clone)]
@@ -322,7 +325,8 @@ pub enum TimelineEvent {
     },
     /// 在「新建任务」页提交：需要先创建任务，再把指令作为第一轮发出
     StartTask {
-        project_id: ProjectId,
+        /// 为空表示不使用项目
+        project_id: Option<ProjectId>,
         provider_id: ProviderId,
         model: String,
         /// 空串表示不指定
@@ -333,7 +337,6 @@ pub enum TimelineEvent {
         attachments: Vec<String>,
     },
     OpenFolder,
-    DeleteProject(ProjectId),
     CancelTurn {
         session_id: SessionId,
         turn_id: TurnId,
@@ -437,7 +440,7 @@ pub struct TimelinePane {
     /// 当前任务工作目录所在的 Git 分支
     branch: Option<String>,
     // 以下几项只在「新建任务」页（session 为 None）生效
-    draft_project: Option<ProjectId>,
+    draft_project: ProjectChoice,
     /// Agent 列表加载出来之前为 None
     draft_model: Option<ModelKey>,
     /// 用户手动选过模型后，重新加载 Agent 列表时不再改回默认
@@ -445,6 +448,7 @@ pub struct TimelinePane {
     draft_effort: String,
     draft_access: String,
     draft_worktree: bool,
+    project_picker: Entity<ProjectPicker>,
     model_picker: Entity<ModelPicker>,
     effort_select: Entity<EffortSelect>,
     access_select: Entity<AccessSelect>,
@@ -465,6 +469,7 @@ impl TimelinePane {
                 .submit_on_enter(true)
         });
 
+        let project_picker = cx.new(|cx| ProjectPicker::new(window, cx));
         // 模型、强度和访问模式的内容都来自 daemon 报告的 Agent 能力，加载出来之前是空的
         let model_picker = cx.new(|cx| ModelPicker::new(window, cx));
         let effort_select =
@@ -487,6 +492,19 @@ impl TimelinePane {
 
         // 输入法还没上屏的字不会发出 Change 事件，所以观察整个输入框
         let sub_composer = cx.observe(&composer, |this, _, cx| this.sync_command_menu(cx));
+
+        let sub_project = cx.subscribe_in(
+            &project_picker,
+            window,
+            |this, _, ev: &ProjectPickerEvent, window, cx| {
+                // 选完接着写指令
+                this.focus_composer(window, cx);
+                match ev {
+                    ProjectPickerEvent::Pick(choice) => this.set_draft_project(choice.clone(), cx),
+                    ProjectPickerEvent::OpenFolder => cx.emit(TimelineEvent::OpenFolder),
+                }
+            },
+        );
 
         let sub_model = cx.subscribe_in(
             &model_picker,
@@ -561,18 +579,19 @@ impl TimelinePane {
             attachments_dir,
             projects: Vec::new(),
             branch: None,
-            draft_project: None,
+            draft_project: ProjectChoice::default(),
             draft_model: None,
             draft_model_touched: false,
             draft_effort: String::new(),
             draft_access: String::new(),
             draft_worktree: false,
+            project_picker,
             model_picker,
             effort_select,
             access_select,
             show_effort: false,
             needs_select_sync: false,
-            _subscriptions: vec![sub_enter, sub_composer, sub_model, sub_effort, sub_access],
+            _subscriptions: vec![sub_enter, sub_composer, sub_project, sub_model, sub_effort, sub_access],
         }
     }
 
@@ -709,19 +728,31 @@ impl TimelinePane {
     }
 
     pub fn set_projects(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
-        let still_exists = self
-            .draft_project
-            .as_ref()
-            .is_some_and(|pid| projects.iter().any(|p| &p.id == pid));
-        if !still_exists {
-            self.draft_project = projects.first().map(|p| p.id.clone());
+        let still_valid = match &self.draft_project {
+            // 用户说了不使用项目，列表重新加载多少次都一样
+            ProjectChoice::NoProject => true,
+            ProjectChoice::Project(id) => projects.iter().any(|p| &p.id == id),
+            ProjectChoice::Undecided => false,
+        };
+        if !still_valid {
+            self.draft_project = projects.first().map_or(ProjectChoice::Undecided, |p| ProjectChoice::Project(p.id.clone()));
         }
         self.projects = projects;
-        cx.notify();
+        self.draft_project_changed(cx);
     }
 
-    pub fn set_draft_project(&mut self, project_id: Option<ProjectId>, cx: &mut Context<Self>) {
-        self.draft_project = project_id;
+    /// 只管接下来新建的任务，已有的任务不受影响
+    pub fn set_draft_project(&mut self, choice: ProjectChoice, cx: &mut Context<Self>) {
+        self.draft_project = choice;
+        self.composer_error = None;
+        self.draft_project_changed(cx);
+    }
+
+    fn draft_project_changed(&mut self, cx: &mut Context<Self>) {
+        let (projects, choice) = (self.projects.clone(), self.draft_project.clone());
+        self.project_picker.update(cx, |picker, cx| picker.set_projects(projects, choice, cx));
+        // 项目里可能有自己的指令
+        self.sync_command_menu(cx);
         cx.notify();
     }
 
@@ -1042,11 +1073,12 @@ impl TimelinePane {
                 mode,
             },
             None => {
-                let Some(project_id) = self.draft_project.clone() else {
-                    self.composer_error = Some("请先在下方选择或打开一个项目".into());
+                if self.draft_project == ProjectChoice::Undecided {
+                    self.composer_error = Some("请先在下方打开一个项目，或者选「不使用项目」".into());
                     cx.notify();
                     return false;
-                };
+                }
+                let project_id = self.draft_project.project().cloned();
                 let Some(model) = self.draft_model.clone() else {
                     self.composer_error = Some(if self.providers.is_empty() {
                         "模型列表还在加载，请稍候再试".into()
@@ -1057,12 +1089,13 @@ impl TimelinePane {
                     return false;
                 };
                 TimelineEvent::StartTask {
+                    // 没有项目就没有能建 Worktree 的仓库
+                    use_worktree: self.draft_worktree && project_id.is_some(),
                     project_id,
                     provider_id: model.provider,
                     model: model.model,
                     reasoning_effort: self.draft_effort.clone(),
                     access_mode: self.draft_access.clone(),
-                    use_worktree: self.draft_worktree,
                     prompt: trimmed,
                     attachments: self.take_attachments(),
                 }
@@ -1295,12 +1328,12 @@ impl TimelinePane {
         }
     }
 
-    /// 输入卡片下方的一个小选项：新建任务页用来选项目、Agent 等
+    /// 输入卡片下方的一个小选项
     fn chip(id: impl Into<ElementId>, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let muted = cx.theme().muted;
         h_flex()
             .id(id)
-            .h(px(26.))
+            .h(CHIP_HEIGHT)
             .px_2()
             .gap_1p5()
             .items_center()
@@ -1351,75 +1384,37 @@ impl TimelinePane {
 
         let Some(sess) = self.session.as_ref() else {
             return h_flex()
+                // 收起右边的选项时不要变矮，输入框会跟着跳一下
+                .h(CHIP_HEIGHT)
                 .px_1()
                 .gap_1()
-                .flex_wrap()
+                .justify_between()
                 .items_center()
-                .children(self.projects.iter().map(|proj| {
-                    let active = self.draft_project.as_ref() == Some(&proj.id);
-                    let pid_sel = proj.id.clone();
-                    let pid_del = proj.id.clone();
-                    Self::chip(
-                        SharedString::from(format!("proj-{}", proj.id.as_str())),
-                        active,
-                        cx,
+                .child(self.project_picker.clone())
+                // 没有项目就没有能建 Worktree 的仓库。打开过的话先记着，换回项目时还在
+                .when(self.draft_project != ProjectChoice::NoProject, |el| {
+                    el.child(
+                        Self::chip("toggle-worktree", self.draft_worktree, cx)
+                            .test_support()
+                            .child(Icon::new(Lucide::GitBranch).xsmall())
+                            .child(if self.draft_worktree {
+                                "独立 Worktree ✓"
+                            } else {
+                                "独立 Worktree"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.draft_worktree = !this.draft_worktree;
+                                this.focus_composer(window, cx);
+                                cx.notify();
+                            })),
                     )
-                    .child(Icon::new(IconName::Folder).xsmall())
-                    .child(proj.name.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.draft_project = Some(pid_sel.clone());
-                        this.composer_error = None;
-                        this.focus_composer(window, cx);
-                        cx.notify();
-                    }))
-                    // 删除入口只挂在已选中的项目上，避免误触
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("del-proj-{}", proj.id.as_str())))
-                                .test_support()
-                                .px_0p5()
-                                .rounded_sm()
-                                .text_color(muted_fg)
-                                .hover(|style| style.text_color(cx.theme().danger))
-                                .child(Icon::new(IconName::Close).xsmall())
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.emit(TimelineEvent::DeleteProject(pid_del.clone()));
-                                })),
-                        )
-                    })
-                }))
-                .child(
-                    Self::chip("open-folder-chip", false, cx)
-                        .child(Icon::new(Lucide::FolderPlus).xsmall())
-                        .child("打开文件夹…")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(TimelineEvent::OpenFolder))),
-                )
-                .child(div().flex_1())
-                .child(
-                    Self::chip("toggle-worktree", self.draft_worktree, cx)
-                        .test_support()
-                        .child(Icon::new(Lucide::GitBranch).xsmall())
-                        .child(if self.draft_worktree {
-                            "独立 Worktree ✓"
-                        } else {
-                            "独立 Worktree"
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.draft_worktree = !this.draft_worktree;
-                            this.focus_composer(window, cx);
-                            cx.notify();
-                        })),
-                );
+                });
         };
 
-        let project = self
-            .projects
-            .iter()
-            .find(|p| p.id == sess.project_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
+        let project = match &sess.project_id {
+            Some(id) => self.projects.iter().find(|p| &p.id == id).map(|p| p.name.clone()).unwrap_or_default(),
+            None => NO_PROJECT.into(),
+        };
         let hint: SharedString = match (self.attachments.len(), is_running) {
             (0, true) => "Enter 排队 · ⌘Enter 打断纠偏".into(),
             (0, false) => "Enter 发送 · Shift+Enter 换行".into(),
@@ -1745,7 +1740,7 @@ mod tests {
     pub(super) fn session() -> Session {
         Session {
             id: SessionId::new(),
-            project_id: ProjectId::new(),
+            project_id: Some(ProjectId::new()),
             title: "t".into(),
             provider_id: ProviderId::ClaudeCode,
             model: "smart".into(),
@@ -1965,7 +1960,7 @@ mod tests {
                 prompt,
                 ..
             }] => {
-                assert_eq!(project_id, &project.id);
+                assert_eq!(project_id.as_ref(), Some(&project.id));
                 assert_eq!(provider_id, &ProviderId::ClaudeCode);
                 assert_eq!(model, "smart");
                 assert_eq!(reasoning_effort, "");
@@ -1978,6 +1973,86 @@ mod tests {
             assert!(pane.composer_error.is_none());
             assert_eq!(pane.composer.read(cx).value(), "");
         });
+    }
+
+    #[gpui_kit::test]
+    fn not_using_a_project_only_concerns_the_task_being_written(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| TimelinePane::new(scratch_dir(), window, cx));
+        let pane = window.root(cx).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&pane, move |_, ev: &TimelineEvent, _| events.borrow_mut().push(ev.clone())).detach();
+        });
+        let act = |cx: &mut TestAppContext, act: &dyn Fn(&mut Window, &mut App)| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                act(window, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let pick = |cx: &mut TestAppContext, id: ElementId| {
+            act(cx, &|window, cx| window.click("project-picker", cx));
+            act(cx, &|window, cx| window.click(id.clone(), cx));
+        };
+        // 新任务用哪个项目、用不用独立 Worktree、写了什么
+        let started = || {
+            let events: Vec<TimelineEvent> = events.take();
+            match events.as_slice() {
+                [TimelineEvent::StartTask { project_id, use_worktree, prompt, .. }] => {
+                    (project_id.clone(), *use_worktree, prompt.clone())
+                }
+                other => panic!("unexpected events: {other:?}"),
+            }
+        };
+        let projects = ["demo", "other"].map(|name| Project {
+            id: ProjectId::new(),
+            name: name.into(),
+            root_path: format!("/tmp/{name}"),
+            created_at_ms: 0,
+        });
+        pane.update(cx, |pane, cx| {
+            pane.set_providers(providers(), cx);
+            pane.set_projects(projects.to_vec(), cx);
+        });
+        act(cx, &|window, cx| pane.update(cx, |pane, cx| pane.focus_composer(window, cx)));
+        act(cx, &|window, cx| window.click("toggle-worktree", cx));
+
+        // 写到一半改成不使用项目：写了的还在，接着写。除了新任务，什么都没有发生
+        act(cx, &|window, cx| window.input("查一下", cx));
+        pick(cx, "no-project".into());
+        act(cx, &|window, cx| {
+            assert!(window.try_find("toggle-worktree").is_none());
+            window.input("汇率", cx);
+        });
+        // 项目列表重新加载，不会把它换回原来的项目
+        pane.update(cx, |pane, cx| pane.set_projects(projects.to_vec(), cx));
+        act(cx, &|window, cx| window.press("enter", cx));
+        assert_eq!(started(), (None, false, "查一下汇率".into()));
+
+        // 选回项目，之前打开的独立 Worktree 也还在
+        pick(cx, ("project-row", 1usize).into());
+        act(cx, &|window, cx| window.input("修一下", cx));
+        act(cx, &|window, cx| window.press("enter", cx));
+        assert_eq!(started(), (Some(projects[1].id.clone()), true, "修一下".into()));
+
+        // 选中的项目被移除了，换成剩下的
+        pane.update(cx, |pane, cx| pane.set_projects(projects[..1].to_vec(), cx));
+        pane.read_with(cx, |pane, _| assert_eq!(pane.draft_project.project(), Some(&projects[0].id)));
+
+        // 一个项目都没有，也可以直接开始
+        pane.update(cx, |pane, cx| pane.set_projects(vec![], cx));
+        act(cx, &|window, cx| window.input("随便问问", cx));
+        act(cx, &|window, cx| window.press("enter", cx));
+        assert!(events.borrow().is_empty());
+        pane.read_with(cx, |pane, _| assert!(pane.composer_error.as_ref().unwrap().contains("「不使用项目」")));
+        pick(cx, "no-project".into());
+        pane.read_with(cx, |pane, _| assert_eq!(pane.composer_error, None));
+        act(cx, &|window, cx| window.press("enter", cx));
+        assert_eq!(started(), (None, false, "随便问问".into()));
     }
 
     #[gpui_kit::test]

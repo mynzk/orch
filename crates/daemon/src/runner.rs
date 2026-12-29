@@ -169,6 +169,7 @@ impl PendingApproval {
 pub struct TurnRunner {
     db: Database,
     bus: EventBus,
+    data_dir: PathBuf,
     adapters: Arc<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
     active_turns: Arc<Mutex<HashMap<SessionId, ActiveTurnHandle>>>,
     loops: Arc<Mutex<HashMap<SessionId, SessionLoop>>>,
@@ -201,7 +202,7 @@ struct StartedTurn {
 }
 
 impl TurnRunner {
-    pub fn new(db: Database, bus: EventBus) -> Self {
+    pub fn new(db: Database, bus: EventBus, data_dir: PathBuf) -> Self {
         let mut adapters: HashMap<ProviderId, Arc<dyn AgentAdapter>> = HashMap::new();
         let list: Vec<Arc<dyn AgentAdapter>> = vec![
             Arc::new(ClaudeCodeAdapter::default()),
@@ -214,6 +215,7 @@ impl TurnRunner {
         Self {
             db,
             bus,
+            data_dir,
             adapters: Arc::new(adapters),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             loops: Arc::new(Mutex::new(HashMap::new())),
@@ -262,6 +264,15 @@ impl TurnRunner {
             Some(adapter) => adapter.list_commands(workdir).await,
             None => Ok(Vec::new()),
         }
+    }
+
+    /// 任务的文件夹：项目的，或者不属于任何项目时它自己的
+    pub async fn folder_of(&self, session: &Session) -> Result<PathBuf> {
+        let Some(project_id) = session.project_id.clone() else {
+            return Ok(session.own_folder(&self.data_dir));
+        };
+        let project = self.db.get_project(project_id).await?.context("project not found")?;
+        Ok(project.root_path.into())
     }
 
     /// 任务现在的全部对话，包括正输出到一半的文字
@@ -642,11 +653,10 @@ impl TurnRunner {
         let turn_id = turn.id.clone();
 
         let session = self.db.get_session(session_id.clone()).await?.context("session not found")?;
-        let project =
-            self.db.get_project(session.project_id.clone()).await?.context("project not found")?;
+        let folder = self.folder_of(&session).await?;
 
-        let workdir = session.workdir(&project.root_path);
-        let checkout = session.checkout(&project.root_path);
+        let workdir = session.workdir(&folder);
+        let checkout = session.checkout(&folder);
 
         // 1. 先注册取消通道，再把这一轮从队列里领走：领走之后，用户随时都能停下它
         let emitter = TurnEmitter::new(
@@ -677,7 +687,12 @@ impl TurnRunner {
         let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: running_turn }).await;
 
         // 3. Pre-turn Git Checkpoint，然后调度对应 Adapter
-        started.checkpoint = match git::create_checkpoint(&checkout, turn_id.as_str()).await {
+        let saved = if session.may_use_git(&checkout) {
+            git::create_checkpoint(&checkout, turn_id.as_str()).await
+        } else {
+            Ok(None)
+        };
+        started.checkpoint = match saved {
             Ok(checkpoint) => checkpoint,
             Err(e) => {
                 warn!("could not save a checkpoint before turn {}: {e:#}", turn_id.as_str());
@@ -699,8 +714,16 @@ impl TurnRunner {
         }
 
         let mut live = parked.take().map(|parked| parked.live);
+        // 不属于任何项目的任务，自己的文件夹到这时才建
+        let ready = match session.project_id {
+            Some(_) => Ok(()),
+            None => std::fs::create_dir_all(&workdir)
+                .with_context(|| format!("建不了任务的文件夹 {}", workdir.display())),
+        };
         let end = if *cancel_rx.borrow() {
             Err(anyhow::anyhow!("cancelled before the agent started"))
+        } else if let Err(e) = ready {
+            Err(e)
         } else if !workdir.is_dir() {
             Err(anyhow::anyhow!("找不到工作目录 {}。它可能被移动、改名或删除了", workdir.display()))
         } else if let Some(adapter) = self.adapters.get(&session.provider_id) {
@@ -1009,7 +1032,7 @@ mod tests {
         adapters.insert(ProviderId::ClaudeCode, Arc::new(FakeAgent { logs: base.join("agent") }));
         let runner = TurnRunner {
             adapters: Arc::new(adapters),
-            ..TurnRunner::new(db.clone(), bus.clone())
+            ..TurnRunner::new(db.clone(), bus.clone(), base.to_path_buf())
         };
         Arc::new(AppState {
             daemon_id: "test".into(),
@@ -1031,8 +1054,13 @@ mod tests {
         };
         // 登记过的文件夹用原来那个项目
         let project = state.db.insert_project(project).await.unwrap();
+        new_session_in(state, Some(project.id)).await
+    }
+
+    /// 没有给项目，就是不使用项目的任务
+    async fn new_session_in(state: &Arc<AppState>, project_id: Option<ProjectId>) -> Session {
         let create = RpcMethod::CreateSession {
-            project_id: project.id,
+            project_id,
             title: None,
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
@@ -2069,6 +2097,58 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Failed);
         let (said, _) = texts(&items, &turn);
         assert!(said[0].starts_with(&format!("找不到工作目录 {}", folder.display())), "{said:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_without_a_project_works_in_a_folder_of_its_own() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        // 有人把整个主目录放进了 Git，数据目录就在那里面
+        let home = new_repo(&base);
+        std::fs::write(home.join("private.txt"), "1\n").unwrap();
+        let state = start_daemon(&home);
+        let (task, other) = (new_session_in(&state, None).await, new_session_in(&state, None).await);
+        let folder = task.own_folder(&home);
+        let read = |task: &Session| std::fs::read_to_string(task.own_folder(&home).join("a.txt")).unwrap();
+        let diff = async |scope: DiffScope| {
+            let diff = RpcMethod::GetSessionDiff { session_id: task.id.clone(), scope };
+            let RpcResponseData::SessionDiff { files, summary } = call(&state, diff).await else { panic!() };
+            (files.into_iter().map(|file| file.path).collect::<Vec<_>>(), summary)
+        };
+
+        // 各写各的，互不影响
+        submit(&state, &task, "a.txt=1").await;
+        submit(&state, &other, "a.txt=2").await;
+        wait_until_idle(&state, &task).await;
+        wait_until_idle(&state, &other).await;
+        assert_eq!((read(&task), read(&other)), ("1\n".into(), "2\n".into()));
+        // 外面那个仓库和任务没有关系：不去存它的快照，也不把它的改动算进来
+        let (turns, _) = state.db.get_session_timeline(task.id.clone()).await.unwrap();
+        assert_eq!((turns[0].status, &turns[0].checkpoint_ref), (TurnStatus::Completed, &None));
+        for scope in [DiffScope::Uncommitted, DiffScope::Branch, DiffScope::LastTurn] {
+            assert_eq!(diff(scope).await, (vec![], agent_protocol::DIFF_NOT_A_REPO.into()));
+        }
+
+        // 它自己的文件夹成了仓库，就和别的仓库一样看改动、回退
+        let init = std::process::Command::new("git").arg("-C").arg(&folder).args(["init", "-q"]).status();
+        assert!(init.unwrap().success());
+        let edit = submit(&state, &task, "a.txt=3").await;
+        wait_until_idle(&state, &task).await;
+        assert_eq!(diff(DiffScope::LastTurn).await.0, ["a.txt"]);
+        // 后来又把这个文件夹打开成了项目，那边有任务在跑，要先提醒
+        let opened = new_session(&state, &folder).await;
+        let busy = submit(&state, &opened, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        let rewind = || {
+            let (session_id, turn_id) = (task.id.clone(), edit.id.clone());
+            dispatch(state.clone(), RpcMethod::RewindToTurn { session_id, turn_id, despite_others: false })
+        };
+        let RpcResult::Err { error } = rewind().await else { panic!("rewound") };
+        assert!(error.message.contains("「说到一半」"), "{}", error.message);
+        assert!(state.runner.stop_turn(&opened.id, &busy.id).await);
+        wait_until_idle(&state, &opened).await;
+        assert!(matches!(rewind().await, RpcResult::Ok { .. }));
+        assert_eq!((read(&task), read(&other)), ("1\n".into(), "2\n".into()));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

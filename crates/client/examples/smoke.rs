@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let session = client
         .create_session(
-            project.id.clone(),
+            Some(project.id.clone()),
             Some("Client 冒烟测试".into()),
             provider.id.clone(),
             model.id.clone(),

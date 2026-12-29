@@ -47,49 +47,38 @@ async fn backup_worktrees(sessions: &[Session]) -> std::result::Result<Vec<Strin
 
 /// 和 `session` 在同一个文件夹里工作、现在正在运行的其他任务的标题。
 ///
-/// 两个项目的文件夹一个套着另一个时也算；独立 Worktree 里的任务谁也不影响
+/// 两个任务的文件夹一个套着另一个时也算；独立 Worktree 里的任务谁也不影响
 async fn others_at_work(
     state: &AppState,
     session: &Session,
-    project: &Project,
 ) -> std::result::Result<Vec<String>, RpcError> {
     if session.worktree_path.is_some() {
         return Ok(Vec::new());
     }
     let internal = |e: anyhow::Error| RpcError::internal(e.to_string());
-    let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-    let here = real(&project.root_path);
-    let nearby: Vec<ProjectId> = state
-        .db
-        .list_projects()
-        .await
-        .map_err(internal)?
-        .into_iter()
-        .filter(|other| {
-            let there = real(&other.root_path);
-            here.starts_with(&there) || there.starts_with(&here)
-        })
-        .map(|other| other.id)
-        .collect();
+    let real = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+    let here = real(state.runner.folder_of(session).await.map_err(internal)?);
     let mut titles = Vec::new();
     for other in state.db.list_sessions(None).await.map_err(internal)? {
-        if other.id != session.id
-            && other.worktree_path.is_none()
-            && nearby.contains(&other.project_id)
-            && state.runner.is_session_busy(&other.id).await
+        if other.id == session.id
+            || other.worktree_path.is_some()
+            || !state.runner.is_session_busy(&other.id).await
         {
+            continue;
+        }
+        let there = real(state.runner.folder_of(&other).await.map_err(internal)?);
+        if here.starts_with(&there) || there.starts_with(&here) {
             titles.push(if other.title.is_empty() { "新任务".into() } else { other.title });
         }
     }
     Ok(titles)
 }
 
-/// 仅清理工具在 data_dir/worktrees 下创建的隔离目录，绝不碰用户的 project.root_path。
+/// 仅清理工具在 data_dir/worktrees 下创建的隔离目录，绝不碰任务的文件夹 `folder`。
 /// 清理不掉（比如原仓库已经不在了）只是留下一个目录，不妨碍移除任务。
-async fn remove_worktrees(project: &Project, sessions: &[Session]) {
+async fn remove_worktrees(folder: &Path, sessions: &[Session]) {
     for worktree in sessions.iter().filter_map(|s| s.worktree_path.as_deref()) {
-        let root = Path::new(&project.root_path);
-        if let Err(e) = git::remove_worktree(root, Path::new(worktree)).await {
+        if let Err(e) = git::remove_worktree(folder, Path::new(worktree)).await {
             tracing::warn!("failed to remove worktree {worktree}: {e:#}");
         }
     }
@@ -104,10 +93,10 @@ struct Traces {
 
 impl Traces {
     /// 任务删掉之后就查不到了，要在那之前记下
-    async fn of(state: &AppState, project: &Project, sessions: &[Session]) -> Self {
+    async fn of(state: &AppState, repo: PathBuf, sessions: &[Session]) -> Self {
         let sessions: Vec<SessionId> = sessions.iter().map(|session| session.id.clone()).collect();
         let turns = state.db.turns_of(sessions.clone()).await.unwrap_or_default();
-        Self { repo: PathBuf::from(&project.root_path), sessions, turns }
+        Self { repo, sessions, turns }
     }
 
     /// 清不掉也不影响使用，记一笔就行
@@ -184,14 +173,17 @@ async fn commands_workdir(
         Some(id) => state.db.get_session(id).await.map_err(internal)?,
         None => None,
     };
-    let project = match session.as_ref().map(|s| s.project_id.clone()).or(project_id) {
-        Some(id) => state.db.get_project(id).await.map_err(internal)?,
-        None => None,
+    let dir = match (session, project_id) {
+        (Some(session), _) => {
+            let folder = state.runner.folder_of(&session).await.map_err(internal)?;
+            Some(session.workdir(folder))
+        }
+        (None, Some(id)) => {
+            let project = state.db.get_project(id).await.map_err(internal)?;
+            project.map(|project| PathBuf::from(project.root_path))
+        }
+        (None, None) => None,
     };
-    let dir = project.map(|project| match &session {
-        Some(session) => session.workdir(&project.root_path),
-        None => PathBuf::from(project.root_path),
-    });
     Ok(dir
         .filter(|dir| dir.is_dir())
         .unwrap_or_else(std::env::temp_dir))
@@ -271,8 +263,9 @@ async fn dispatch_inner(
 
             // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
             let backup_refs = backup_worktrees(&sessions).await?;
-            remove_worktrees(&project, &sessions).await;
-            let traces = Traces::of(&state, &project, &sessions).await;
+            let folder = PathBuf::from(project.root_path);
+            remove_worktrees(&folder, &sessions).await;
+            let traces = Traces::of(&state, folder, &sessions).await;
 
             state
                 .db
@@ -301,17 +294,19 @@ async fn dispatch_inner(
             access_mode,
             use_worktree,
         } => {
-            let Some(project) = state
-                .db
-                .get_project(project_id.clone())
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("project not found"));
+            let project = match project_id.clone() {
+                Some(id) => {
+                    let found = state.db.get_project(id).await.map_err(|e| RpcError::internal(e.to_string()))?;
+                    Some(found.ok_or_else(|| RpcError::not_found("project not found"))?)
+                }
+                None => None,
             };
 
             let session_id = SessionId::new();
             let (worktree_path, worktree_subdir) = if use_worktree {
+                let Some(project) = project else {
+                    return Err(RpcError::invalid_params("独立 Worktree 要从一个项目创建，请先选择项目"));
+                };
                 let (wt, subdir) = git::create_worktree(
                     Path::new(&project.root_path),
                     &state.data_dir,
@@ -420,9 +415,9 @@ async fn dispatch_inner(
             let sessions = std::slice::from_ref(&session);
             let backup_refs = backup_worktrees(sessions).await?;
             let mut traces = None;
-            if let Ok(Some(project)) = state.db.get_project(session.project_id.clone()).await {
-                remove_worktrees(&project, sessions).await;
-                traces = Some(Traces::of(&state, &project, sessions).await);
+            if let Ok(folder) = state.runner.folder_of(&session).await {
+                remove_worktrees(&folder, sessions).await;
+                traces = Some(Traces::of(&state, folder, sessions).await);
             }
 
             state
@@ -430,6 +425,10 @@ async fn dispatch_inner(
                 .delete_session(session_id)
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
+            // 任务自己的文件夹里要是有东西，那是做出来的成果，留给用户；空的才删得掉
+            if session.project_id.is_none() {
+                let _ = std::fs::remove_dir(session.own_folder(&state.data_dir));
+            }
             if let Some(traces) = traces {
                 tokio::spawn(traces.wipe(state.clone()));
             }
@@ -468,16 +467,16 @@ async fn dispatch_inner(
             else {
                 return Err(RpcError::not_found("session not found"));
             };
-            let Some(project) = state
-                .db
-                .get_project(session.project_id.clone())
+            let folder = state
+                .runner
+                .folder_of(&session)
                 .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("project not found"));
-            };
+                .map_err(|e| RpcError::internal(e.to_string()))?;
 
-            let workdir = session.checkout(&project.root_path);
+            let workdir = session.checkout(folder);
+            if !session.may_use_git(&workdir) {
+                return Ok(RpcResponseData::SessionDiff { files: Vec::new(), summary: DIFF_NOT_A_REPO.into() });
+            }
             let diff = match scope {
                 DiffScope::Uncommitted => git::get_working_diff(&workdir).await,
                 // 找不到主分支（比如还没有任何提交）时，分支改动就是未提交的改动
@@ -714,14 +713,11 @@ async fn dispatch_inner(
             else {
                 return Err(RpcError::not_found("session not found"));
             };
-            let Some(project) = state
-                .db
-                .get_project(session.project_id.clone())
+            let folder = state
+                .runner
+                .folder_of(&session)
                 .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-            else {
-                return Err(RpcError::not_found("project not found"));
-            };
+                .map_err(|e| RpcError::internal(e.to_string()))?;
             let Some(target_turn) = state
                 .db
                 .get_turn(turn_id)
@@ -743,7 +739,7 @@ async fn dispatch_inner(
 
             let checkpoint = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref());
             if checkpoint.is_some() && !despite_others {
-                let others = others_at_work(&state, &session, &project).await?;
+                let others = others_at_work(&state, &session).await?;
                 if !others.is_empty() {
                     let names: Vec<String> = others.iter().map(|title| format!("「{title}」")).collect();
                     return Err(RpcError::invalid_params(format!(
@@ -761,7 +757,7 @@ async fn dispatch_inner(
 
             let mut backup_ref = None;
             if let Some(cp_ref) = checkpoint {
-                let workdir = session.checkout(&project.root_path);
+                let workdir = session.checkout(&folder);
                 backup_ref = Some(
                     git::restore_checkpoint(&workdir, cp_ref)
                         .await
@@ -796,7 +792,7 @@ async fn dispatch_inner(
                     })
                     .await;
             }
-            forget_snapshots(Path::new(&project.root_path), &gone).await;
+            forget_snapshots(&folder, &gone).await;
 
             let (turns, items) = state
                 .db
@@ -847,8 +843,8 @@ mod tests {
             daemon_id: "test".into(),
             build: None,
             auth_token: "test".into(),
+            runner: TurnRunner::new(db.clone(), bus.clone(), data_dir.clone()),
             data_dir,
-            runner: TurnRunner::new(db.clone(), bus.clone()),
             db,
             bus,
         });
@@ -871,7 +867,7 @@ mod tests {
         let created = dispatch_inner(
             state.clone(),
             RpcMethod::CreateSession {
-                project_id: project_id.clone(),
+                project_id: Some(project_id.clone()),
                 title: None,
                 provider_id: ProviderId::ClaudeCode,
                 model: "opus".into(),
@@ -908,6 +904,55 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         let dir = commands_workdir(&state, project, None).await.unwrap();
         assert_eq!(dir, std::env::temp_dir());
+    }
+
+    #[tokio::test]
+    async fn a_task_without_a_project_has_nothing_to_do_with_any_project() {
+        let (base, state, _, project_id) = setup().await;
+        let create = |use_worktree: bool| {
+            let create = RpcMethod::CreateSession {
+                project_id: None,
+                title: None,
+                provider_id: ProviderId::ClaudeCode,
+                model: "opus".into(),
+                reasoning_effort: None,
+                access_mode: "manual".into(),
+                use_worktree,
+            };
+            dispatch_inner(state.clone(), create)
+        };
+        // 没有项目就没有可以建 Worktree 的仓库
+        let refused = create(true).await.unwrap_err();
+        assert!(refused.message.contains("请先选择项目"), "{}", refused.message);
+        assert_eq!(task_count(&state).await, 0);
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let RpcResponseData::Session { session } = create(false).await.unwrap() else { panic!() };
+            assert_eq!((&session.project_id, &session.worktree_path), (&None, &None));
+            tasks.push(session);
+        }
+        let [made, empty] = tasks.as_slice() else { panic!() };
+
+        // 指令在它自己的文件夹里找，窗口里正选着别的项目也一样；文件夹还没建时只列与目录无关的
+        let listed_in = || commands_workdir(&state, Some(project_id.clone()), Some(made.id.clone()));
+        assert_eq!(listed_in().await.unwrap(), std::env::temp_dir());
+        let folder = |task: &Session| task.own_folder(&state.data_dir);
+        for task in &tasks {
+            std::fs::create_dir_all(folder(task)).unwrap();
+        }
+        assert_eq!(listed_in().await.unwrap(), folder(made));
+
+        // 移除项目，不影响它
+        dispatch_inner(state.clone(), RpcMethod::DeleteProject { project_id }).await.unwrap();
+        assert_eq!(task_count(&state).await, 2);
+        // 移除任务，做出来的文件还在；什么都没有的文件夹才一起删掉
+        std::fs::write(folder(made).join("report.md"), "done\n").unwrap();
+        for task in &tasks {
+            dispatch_inner(state.clone(), RpcMethod::DeleteSession { session_id: task.id.clone() }).await.unwrap();
+        }
+        assert_eq!(task_count(&state).await, 0);
+        assert!(folder(made).join("report.md").exists() && !folder(empty).exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[tokio::test]

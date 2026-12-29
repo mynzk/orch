@@ -6,7 +6,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use agent_protocol::ProviderInfo;
+use agent_protocol::{Project, ProjectId, ProviderInfo};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -313,16 +313,18 @@ fn import_background(source: &Path, dir: &Path) -> anyhow::Result<String> {
 enum Category {
     Appearance,
     Agents,
+    Projects,
     About,
 }
 
 impl Category {
-    const ALL: [Category; 3] = [Category::Appearance, Category::Agents, Category::About];
+    const ALL: [Category; 4] = [Category::Appearance, Category::Agents, Category::Projects, Category::About];
 
     fn id(self) -> &'static str {
         match self {
             Category::Appearance => "appearance",
             Category::Agents => "agents",
+            Category::Projects => "projects",
             Category::About => "about",
         }
     }
@@ -331,6 +333,7 @@ impl Category {
         match self {
             Category::Appearance => "外观",
             Category::Agents => "Agent",
+            Category::Projects => "项目",
             Category::About => "关于",
         }
     }
@@ -339,6 +342,7 @@ impl Category {
         match self {
             Category::Appearance => IconName::Palette,
             Category::Agents => IconName::Bot,
+            Category::Projects => IconName::Folder,
             Category::About => IconName::Info,
         }
     }
@@ -381,6 +385,8 @@ fn row_matches(query: &str, category: &str, title: &str, description: &str) -> b
 pub enum SettingsEvent {
     /// 回到主界面
     Back,
+    /// 用户要移除一个项目（尚未确认）
+    RemoveProject(ProjectId),
 }
 
 /// 设置页。由工作区长期持有，连接状态和 Agent 列表变化时实时刷新。
@@ -392,6 +398,7 @@ pub struct SettingsView {
     providers: Vec<ProviderInfo>,
     /// Agent 列表是否已经从 daemon 拿到过
     providers_loaded: bool,
+    projects: Vec<Project>,
     connection: (Hsla, SharedString),
     /// 为什么没连上 daemon
     connection_problem: Option<SharedString>,
@@ -444,6 +451,7 @@ impl SettingsView {
             strength,
             providers: Vec::new(),
             providers_loaded: false,
+            projects: Vec::new(),
             connection: (gpui_kit::transparent_black(), SharedString::default()),
             connection_problem: None,
             importing_background: false,
@@ -455,6 +463,11 @@ impl SettingsView {
     pub fn set_providers(&mut self, providers: Vec<ProviderInfo>, cx: &mut Context<Self>) {
         self.providers = providers;
         self.providers_loaded = true;
+        cx.notify();
+    }
+
+    pub fn set_projects(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
+        self.projects = projects;
         cx.notify();
     }
 
@@ -659,6 +672,23 @@ impl SettingsView {
             .collect()
     }
 
+    fn project_rows(&self, cx: &mut Context<Self>) -> Vec<Row> {
+        self.projects
+            .iter()
+            .enumerate()
+            .map(|(ix, project)| {
+                let id = project.id.clone();
+                let remove = Button::new(("remove-project", ix))
+                    .outline()
+                    .small()
+                    .label("移除…")
+                    .accessibility_label(format!("移除项目：{}", project.name))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::RemoveProject(id.clone()))));
+                Row::new(project.name.clone(), project.root_path.clone(), remove)
+            })
+            .collect()
+    }
+
     fn about_rows(&self, cx: &mut Context<Self>) -> Vec<Row> {
         let muted_fg = cx.theme().muted_foreground;
         let mut rows = vec![
@@ -720,6 +750,7 @@ impl SettingsView {
         match category {
             Category::Appearance => self.appearance_rows(cx),
             Category::Agents => self.agent_rows(cx),
+            Category::Projects => self.project_rows(cx),
             Category::About => self.about_rows(cx),
         }
     }
@@ -737,6 +768,7 @@ impl SettingsView {
         let danger = cx.theme().danger;
         let empty = match category {
             Category::Agents if !self.providers_loaded => Some("正在检测本机的 Agent…"),
+            Category::Projects if rows.is_empty() => Some("还没有项目。新建任务时可以打开一个文件夹作为项目"),
             _ if rows.is_empty() => Some("暂无内容"),
             _ => None,
         };
@@ -860,6 +892,7 @@ impl SettingsView {
                         let active = !searching && category == self.category;
                         h_flex()
                             .id(category.id())
+                            .test_support()
                             .h(px(32.))
                             .px_2()
                             .gap_2()

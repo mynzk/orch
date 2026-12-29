@@ -136,7 +136,8 @@ pub enum SessionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
-    pub project_id: ProjectId,
+    /// 不属于任何项目时为空，这时在它自己的文件夹里工作，见 [`Session::own_folder`]
+    pub project_id: Option<ProjectId>,
     pub title: String,
     pub provider_id: ProviderId,
     pub model: String,
@@ -164,18 +165,33 @@ pub struct Session {
 }
 
 impl Session {
-    /// Agent 在哪个目录里工作。没有用独立 Worktree 时就是项目的文件夹
-    pub fn workdir(&self, project_root: &str) -> PathBuf {
+    /// 不属于任何项目的任务自己的文件夹。各用各的，互不影响；第一次开始做的时候才建
+    pub fn own_folder(&self, data_dir: &Path) -> PathBuf {
+        data_dir.join("tasks").join(self.id.as_str())
+    }
+
+    /// Agent 在哪个目录里工作。没有用独立 Worktree 时就是任务的文件夹：
+    /// 项目的，或者不属于任何项目时它自己的
+    pub fn workdir(&self, folder: impl AsRef<Path>) -> PathBuf {
         match (&self.worktree_path, &self.worktree_subdir) {
             (Some(worktree), Some(subdir)) => Path::new(worktree).join(subdir),
             (Some(worktree), None) => worktree.into(),
-            (None, _) => project_root.into(),
+            (None, _) => folder.as_ref().into(),
         }
     }
 
     /// 检查点、改动和回退管的是哪个目录：独立 Worktree 是整个都归这个任务的
-    pub fn checkout(&self, project_root: &str) -> PathBuf {
-        PathBuf::from(self.worktree_path.as_deref().unwrap_or(project_root))
+    pub fn checkout(&self, folder: impl AsRef<Path>) -> PathBuf {
+        match &self.worktree_path {
+            Some(worktree) => worktree.into(),
+            None => folder.as_ref().into(),
+        }
+    }
+
+    /// `checkout` 所在的仓库算不算这个任务的。任务自己的文件夹要它本身就是一个仓库才算：
+    /// 外面可能还套着别的仓库（有人把整个主目录放进了 Git），不能去存那里的快照
+    pub fn may_use_git(&self, checkout: &Path) -> bool {
+        self.project_id.is_some() || checkout.join(".git").exists()
     }
 }
 

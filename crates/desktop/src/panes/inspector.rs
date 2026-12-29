@@ -24,6 +24,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::file_types::{file_icon, language_for};
+use crate::settings::DesktopSettings;
 
 /// 文件树一行的高度（树用等高列表渲染）
 const TREE_ROW_HEIGHT: Pixels = px(28.);
@@ -690,10 +691,10 @@ impl InspectorPane {
         cx.notify();
     }
 
-    fn totals(&self) -> (usize, usize) {
-        self.files
-            .iter()
-            .fold((0, 0), |(add, del), f| (add + f.additions, del + f.deletions))
+    /// 一共加了、删了多少行。看不到改动时并不知道，不能说是 0
+    fn totals(&self) -> Option<(usize, usize)> {
+        let total = self.files.iter().fold((0, 0), |(add, del), f| (add + f.additions, del + f.deletions));
+        (!self.not_git && !self.no_checkpoint).then_some(total)
     }
 
     fn render_stat(additions: usize, deletions: usize, cx: &App) -> impl IntoElement {
@@ -915,7 +916,6 @@ impl InspectorPane {
     fn render_review(&self, session: &Session, cx: &mut Context<Self>) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let (additions, deletions) = self.totals();
         let pane = cx.entity().downgrade();
 
         let summary = h_flex()
@@ -956,7 +956,7 @@ impl InspectorPane {
                         }
                     }),
             )
-            .child(Self::render_stat(additions, deletions, cx))
+            .children(self.totals().map(|(additions, deletions)| Self::render_stat(additions, deletions, cx)))
             .child(
                 div()
                     .flex_1()
@@ -989,7 +989,7 @@ impl InspectorPane {
             );
 
         let empty: Option<SharedString> = if self.not_git {
-            Some("这个项目不是 Git 仓库，无法显示改动".into())
+            Some("工作目录不是 Git 仓库，无法显示改动".into())
         } else if self.no_checkpoint {
             Some(SharedString::from(match &self.scope {
                 DiffScope::Turn(_) => "这一轮的快照已经不在了，看不到当时的改动",
@@ -1120,6 +1120,12 @@ impl InspectorPane {
                 ProviderId::Codex => format!("codex exec resume {id}"),
                 _ => id.clone(),
             });
+        // 项目的文件夹是用户自己选的，不用再说一遍；这两种是应用建的，要告诉用户在哪里
+        let folder = match (&session.worktree_path, &session.project_id) {
+            (Some(_), _) => Some(session.workdir("")),
+            (None, None) => DesktopSettings::data_dir(cx).map(|dir| session.own_folder(&dir)),
+            (None, Some(_)) => None,
+        };
         let heading = |text: &'static str| {
             div()
                 .text_xs()
@@ -1146,9 +1152,24 @@ impl InspectorPane {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .child(heading("工作目录"))
-                    .child(value(match &session.worktree_path {
-                        Some(_) => session.workdir("").to_string_lossy().into_owned(),
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(heading("工作目录"))
+                            .when_some(folder.clone(), |el, folder| {
+                                el.child(
+                                    Button::new("open-workdir")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::FolderOpen)
+                                        .tooltip("打开这个文件夹")
+                                        .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+                                )
+                            }),
+                    )
+                    .child(value(match &folder {
+                        Some(folder) => folder.to_string_lossy().into_owned(),
                         None => "直接在项目目录里工作（没有使用独立 Worktree）".into(),
                     }))
                     .when_some(resume, |el, command| {
@@ -1320,6 +1341,7 @@ impl Render for InspectorPane {
 #[cfg(test)]
 mod tests {
     use agent_protocol::DiffLine;
+    use gpui_kit::test::TestWindowExt as _;
 
     use super::*;
     // `super::*` 会带入 gpui 的同名 `test` 宏并遮蔽内建的 #[test]，这里显式取回内建版本
@@ -1469,8 +1491,11 @@ mod tests {
             pane.set_diff(files[..1].to_vec(), "1 files".into(), DiffScope::Uncommitted, cx);
             assert_eq!(pane.selected_file, None);
 
+            pane.set_diff(Vec::new(), "0 files".into(), DiffScope::Uncommitted, cx);
+            assert_eq!(pane.totals(), Some((0, 0)));
             pane.set_diff(Vec::new(), DIFF_NOT_A_REPO.into(), DiffScope::Uncommitted, cx);
             assert!(pane.not_git && pane.rows.is_empty());
+            assert_eq!(pane.totals(), None);
         });
     }
 
@@ -1524,22 +1549,10 @@ mod tests {
         assert_eq!(styles[0], vec![(0..17, comment)]);
     }
 
-    #[gpui_kit::test]
-    fn tabs_close_and_reopen_and_the_scope_picker_refetches(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let window = cx.add_window(InspectorPane::new);
-        let pane = window.root(cx).unwrap();
-        let events = Rc::new(RefCell::new(Vec::new()));
-        cx.update(|cx| {
-            let events = events.clone();
-            cx.subscribe(&pane, move |_, ev: &InspectorEvent, _| {
-                events.borrow_mut().push(format!("{ev:?}"))
-            })
-            .detach();
-        });
-        let session = Session {
+    fn session() -> Session {
+        Session {
             id: SessionId::new(),
-            project_id: agent_protocol::ProjectId::new(),
+            project_id: Some(agent_protocol::ProjectId::new()),
             title: "任务".into(),
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
@@ -1554,7 +1567,47 @@ mod tests {
             context_usage: None,
             background: Vec::new(),
             queue_held: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn details_lead_to_a_folder_the_user_did_not_choose(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(DesktopSettings::load(std::path::Path::new("/data")));
+        });
+        let window = cx.add_window(InspectorPane::new);
+        let pane = window.root(cx).unwrap();
+        let leads = |cx: &mut TestAppContext, session: Session| {
+            pane.update(cx, |pane, cx| {
+                pane.set_snapshot(Some(session), Vec::new(), cx);
+                pane.open_tab(Tab::Details, cx);
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("open-workdir").is_some()
+            })
+            .unwrap()
         };
+        assert!(!leads(cx, session()));
+        assert!(leads(cx, Session { worktree_path: Some("/data/worktrees/1".into()), ..session() }));
+        assert!(leads(cx, Session { project_id: None, ..session() }));
+    }
+
+    #[gpui_kit::test]
+    fn tabs_close_and_reopen_and_the_scope_picker_refetches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(InspectorPane::new);
+        let pane = window.root(cx).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&pane, move |_, ev: &InspectorEvent, _| {
+                events.borrow_mut().push(format!("{ev:?}"))
+            })
+            .detach();
+        });
+        let session = session();
         let refresh = format!("RefreshDiff({:?})", session.id);
         let files = vec![file("a.rs", &[(DiffLineKind::Added, "+one")])];
 

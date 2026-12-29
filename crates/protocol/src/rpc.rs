@@ -76,7 +76,8 @@ pub enum RpcMethod {
         project_id: ProjectId,
     },
     CreateSession {
-        project_id: ProjectId,
+        /// 为空表示不使用项目，这时不能要独立 Worktree
+        project_id: Option<ProjectId>,
         title: Option<String>,
         provider_id: ProviderId,
         model: String,
@@ -96,7 +97,7 @@ pub enum RpcMethod {
         session_id: SessionId,
         title: String,
     },
-    /// 移除任务及其对话记录（不动项目里的文件）
+    /// 移除任务及其对话记录（不动项目里的文件，也不动它自己文件夹里的）
     DeleteSession {
         session_id: SessionId,
     },

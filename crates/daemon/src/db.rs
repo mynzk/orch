@@ -65,7 +65,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
                 title TEXT NOT NULL,
                 provider_json TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -150,6 +150,7 @@ impl Database {
         ensure_column(&conn, "sessions", "background_json", "TEXT")?;
         ensure_column(&conn, "sessions", "queue_held", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "sessions", "worktree_subdir", "TEXT")?;
+        ensure_nullable_project_id(&conn)?;
         // 旧版给没起名的任务存了占位标题；清空后读取时会改用第一个问题
         conn.execute("UPDATE sessions SET title = '' WHERE title = 'New Agent Task'", [])?;
         // 旧版内置的模拟 Agent 已移除。用它建的任务改记为自定义 Agent，仍然可以查看和移除；
@@ -424,7 +425,7 @@ impl Database {
                 ),
                 params![
                     s.id.as_str(),
-                    s.project_id.as_str(),
+                    s.project_id.as_ref().map(ProjectId::as_str),
                     s.title,
                     serde_json::to_string(&s.provider_id)?,
                     s.model,
@@ -1084,6 +1085,55 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -
     Ok(())
 }
 
+/// 旧版里每个任务都得属于一个项目。SQLite 去不掉一列的 NOT NULL，只能建一张新表，
+/// 把任务搬过去再换上。以后新加的列要写在这一步后面，写在前面的会在搬的时候丢掉
+fn ensure_nullable_project_id(conn: &Connection) -> Result<()> {
+    let required: bool = conn.query_row(
+        "SELECT \"notnull\" FROM pragma_table_info('sessions') WHERE name = 'project_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !required {
+        return Ok(());
+    }
+    // 外键开着的话，删掉旧表会连带删掉所有对话。它在事务里关不掉，所以要先关
+    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    // 中途退出就当什么都没发生，下次打开再来
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE sessions_new (
+             id TEXT PRIMARY KEY,
+             project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+             title TEXT NOT NULL,
+             provider_json TEXT NOT NULL,
+             model TEXT NOT NULL,
+             reasoning_effort TEXT NOT NULL DEFAULT '',
+             access_mode_json TEXT NOT NULL,
+             worktree_path TEXT,
+             provider_session_id TEXT,
+             status_json TEXT NOT NULL,
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             context_tokens INTEGER,
+             context_window INTEGER,
+             background_json TEXT,
+             queue_held INTEGER NOT NULL DEFAULT 0,
+             worktree_subdir TEXT
+         );
+         -- 更早的版本里没有推理强度，后来补上的那一列可以是空的
+         INSERT INTO sessions_new
+             SELECT id, project_id, title, provider_json, model, COALESCE(reasoning_effort, ''),
+                 access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms,
+                 updated_at_ms, context_tokens, context_window, background_json, queue_held, worktree_subdir
+             FROM sessions ORDER BY rowid;
+         DROP TABLE sessions;
+         ALTER TABLE sessions_new RENAME TO sessions;",
+    )?;
+    tx.commit()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    Ok(())
+}
+
 fn query_session_by_id(conn: &Connection, session_id: &SessionId) -> Result<Option<Session>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {SESSION_SELECT} FROM sessions WHERE id = ?1"
@@ -1226,7 +1276,7 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     }
     Ok(Session {
         id: SessionId(row.get(0)?),
-        project_id: ProjectId(row.get(1)?),
+        project_id: row.get::<_, Option<String>>(1)?.map(ProjectId),
         title,
         provider_id,
         model: row.get(4)?,
@@ -1301,7 +1351,7 @@ mod tests {
     fn session(project_id: &ProjectId, title: &str) -> Session {
         Session {
             id: SessionId::new(),
-            project_id: project_id.clone(),
+            project_id: Some(project_id.clone()),
             title: title.into(),
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
@@ -1675,6 +1725,84 @@ mod tests {
         assert_eq!((items.len(), items[0].created_at_ms), (1, moved[0].created_at_ms));
         let (turns, _) = db.get_session_timeline(task.id.clone()).await.unwrap();
         assert_eq!(order(&turns), ["急", "更急", "一", "二"]);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn tasks_survive_the_move_from_a_version_that_required_a_project() {
+        let path = std::env::temp_dir().join(format!("orch-db-{}.db", SessionId::new().as_str()));
+        // 最早的版本建的表。推理强度是后来补上的一列，可以是空的
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            r#"
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, provider_json TEXT NOT NULL, model TEXT NOT NULL, access_mode_json TEXT NOT NULL,
+                worktree_path TEXT, provider_session_id TEXT, status_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, reasoning_effort TEXT DEFAULT '');
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                user_prompt TEXT NOT NULL, checkpoint_ref TEXT, status_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+            CREATE TABLE timeline_items (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            INSERT INTO projects VALUES ('p', 'p', '/tmp/p', 1);
+            INSERT INTO sessions VALUES
+                ('a', 'p', '甲', '"claude_code"', 'opus', '"manual"', '/tmp/wt', 's1', '"idle"', 1, 9, 'high'),
+                ('b', 'p', '', '"codex"', 'gpt', '"read-only"', NULL, NULL, '"idle"', 2, 8, NULL);
+            INSERT INTO turns VALUES
+                ('ta', 'a', '问甲', 'ref', '"completed"', 10, 20), ('tb', 'b', '问乙', NULL, '"completed"', 11, 21);
+            INSERT INTO timeline_items VALUES
+                ('ia', 'a', 'ta', '{"kind":"user_message","text":"问甲","attachments":[]}', 10),
+                ('ib', 'b', 'tb', '{"kind":"user_message","text":"问乙","attachments":[]}', 11);
+            "#,
+        )
+        .unwrap();
+        drop(old);
+
+        // 只有第一次打开要搬
+        for _ in 0..2 {
+            let db = Database::open(&path).unwrap();
+            let tasks = db.list_sessions(None).await.unwrap();
+            let seen: Vec<_> = tasks
+                .iter()
+                .filter(|task| task.project_id.is_some())
+                .map(|task| {
+                    let project = task.project_id.as_ref().unwrap().as_str();
+                    (task.id.as_str(), project, task.title.as_str(), task.reasoning_effort.as_str(), task.updated_at_ms)
+                })
+                .collect();
+            assert_eq!(seen, [("a", "p", "甲", "high", 9), ("b", "p", "问乙", "", 8)]);
+            assert_eq!(tasks.iter().find(|task| task.id.as_str() == "a").unwrap().worktree_path.as_deref(), Some("/tmp/wt"));
+            for task in ["a", "b"] {
+                let (turns, items) = db.get_session_timeline(SessionId(task.into())).await.unwrap();
+                assert_eq!((turns.len(), items.len()), (1, 1), "{task}");
+            }
+            // 现在可以不属于任何项目了
+            let loose = Session { project_id: None, ..session(&ProjectId::new(), "不使用项目") };
+            db.insert_session(loose).await.unwrap();
+        }
+
+        // 移除时照样连同对话一起删；不属于任何项目的不受影响
+        let db = Database::open(&path).unwrap();
+        db.delete_session(SessionId("a".into())).await.unwrap();
+        assert_eq!(db.turns_of(vec![SessionId("a".into())]).await.unwrap().len(), 0);
+        assert!(db.delete_project(ProjectId("p".into())).await.unwrap());
+        let left = db.list_sessions(None).await.unwrap();
+        assert_eq!(left.iter().map(|task| task.title.as_str()).collect::<Vec<_>>(), ["不使用项目"; 2]);
+        let orphans = |conn: &mut Connection| {
+            let count = "SELECT (SELECT COUNT(*) FROM turns) + (SELECT COUNT(*) FROM timeline_items)";
+            Ok(conn.query_row(count, [], |row| row.get::<_, i64>(0))?)
+        };
+        assert_eq!(db.run_blocking(orphans).await.unwrap(), 0);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

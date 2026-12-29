@@ -13,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::panes::project_picker::NO_PROJECT;
 use crate::task_alerts::Alert;
 use crate::workspace::HEADER_HEIGHT;
 
@@ -199,6 +200,19 @@ impl SidebarPane {
             .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     }
 
+    /// 标题下面写的项目名字
+    fn project_label(&self, sess: &Session) -> &str {
+        match &sess.project_id {
+            Some(id) => self.project_names.get(id).map(String::as_str).unwrap_or_default(),
+            None => NO_PROJECT,
+        }
+    }
+
+    /// 标题或项目名字里有要搜的字
+    fn matches(&self, sess: &Session, query: &str) -> bool {
+        [sess.title.as_str(), self.project_label(sess)].iter().any(|text| text.to_lowercase().contains(query))
+    }
+
     fn render_session(&self, sess: &Session, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
         let active = self.active_session_id.as_ref() == Some(&sess.id);
         let sid = sess.id.clone();
@@ -214,11 +228,7 @@ impl SidebarPane {
                 _ => cx.theme().success,
             }),
         };
-        let project = self
-            .project_names
-            .get(&sess.project_id)
-            .cloned()
-            .unwrap_or_default();
+        let project = self.project_label(sess).to_string();
         let rename_input = self
             .renaming
             .as_ref()
@@ -363,18 +373,7 @@ impl Render for SidebarPane {
             .unwrap_or(0);
 
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let visible: Vec<&Session> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                query.is_empty()
-                    || s.title.to_lowercase().contains(&query)
-                    || self
-                        .project_names
-                        .get(&s.project_id)
-                        .is_some_and(|name| name.to_lowercase().contains(&query))
-            })
-            .collect();
+        let visible: Vec<&Session> = self.sessions.iter().filter(|s| self.matches(s, &query)).collect();
         let mut groups = group_by_day(visible);
         if groups.is_empty() {
             groups.push(("今天", Vec::new()));
@@ -541,7 +540,7 @@ mod tests {
     fn session(title: &str, updated_at_ms: i64) -> Session {
         Session {
             id: SessionId::new(),
-            project_id: ProjectId::new(),
+            project_id: Some(ProjectId::new()),
             title: title.into(),
             provider_id: ProviderId::ClaudeCode,
             model: "opus".into(),
@@ -557,6 +556,32 @@ mod tests {
             background: Vec::new(),
             queue_held: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn tasks_are_found_by_their_project_or_the_lack_of_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(SidebarPane::new);
+        let project = Project { id: ProjectId::new(), name: "Orch".into(), root_path: "/orch".into(), created_at_ms: 0 };
+        let named = Session { project_id: Some(project.id.clone()), ..session("修登录", 3) };
+        let loose = Session { project_id: None, ..session("查汇率", 2) };
+        // 项目名字还没加载出来
+        let unknown = session("项目", 1);
+        window
+            .update(cx, |pane, _, cx| {
+                pane.set_projects(&[project], cx);
+                let labels = [&named, &loose, &unknown].map(|task| pane.project_label(task));
+                assert_eq!(labels, ["Orch", NO_PROJECT, ""]);
+                let found = |query: &str| {
+                    let tasks = [&named, &loose, &unknown].into_iter();
+                    tasks.filter(|task| pane.matches(task, query)).map(|task| task.title.as_str()).collect::<Vec<_>>()
+                };
+                assert_eq!(found(""), ["修登录", "查汇率", "项目"]);
+                assert_eq!(found("orch"), ["修登录"]);
+                assert_eq!(found("无项目"), ["查汇率"]);
+                assert_eq!(found("汇率"), ["查汇率"]);
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]

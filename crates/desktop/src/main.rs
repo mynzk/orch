@@ -107,6 +107,7 @@ fn main() -> anyhow::Result<()> {
             // 系统通知要靠它知道是哪个应用发的
             cx.set_app_identity(APP_ID, APP_NAME);
             panes::model_picker::init(cx);
+            panes::project_picker::init(cx);
             cx.set_global(desktop_settings.clone());
 
             cx.bind_keys(key_bindings());
