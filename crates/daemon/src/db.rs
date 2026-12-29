@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_protocol::{
-    ContextUsage, DeltaField, EventEnvelope, ItemId, Project, ProjectId, ProviderId, ServerEvent, Session,
+    BackgroundTask, ContextUsage, DeltaField, EventEnvelope, ItemId, Project, ProjectId, ProviderId, ServerEvent, Session,
     SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnChanges, TurnId, TurnStatus,
 };
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 const SESSION_COLS: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms";
 /// 读取会话时多带一列：第一条带文字的提问，用来给没有显式标题的任务生成标题
-const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, context_tokens, context_window, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1)";
+const SESSION_SELECT: &str = "id, project_id, title, provider_json, model, reasoning_effort, access_mode_json, worktree_path, provider_session_id, status_json, created_at_ms, updated_at_ms, context_tokens, context_window, (SELECT user_prompt FROM turns WHERE turns.session_id = sessions.id AND trim(user_prompt, char(32, 9, 10, 13)) <> '' ORDER BY created_at_ms, turns.rowid LIMIT 1), background_json";
 const TURN_COLS: &str = "id, session_id, user_prompt, checkpoint_ref, provider_session_id, status_json, created_at_ms, finished_at_ms, attachments_json, changes_json";
 
 /// 后台退出时正在进行的那一轮
@@ -137,6 +137,7 @@ impl Database {
         ensure_column(&conn, "sessions", "reasoning_effort", "TEXT DEFAULT ''")?;
         ensure_column(&conn, "sessions", "context_tokens", "INTEGER")?;
         ensure_column(&conn, "sessions", "context_window", "INTEGER")?;
+        ensure_column(&conn, "sessions", "background_json", "TEXT")?;
         // 旧版给没起名的任务存了占位标题；清空后读取时会改用第一个问题
         conn.execute("UPDATE sessions SET title = '' WHERE title = 'New Agent Task'", [])?;
         // 旧版内置的模拟 Agent 已移除。用它建的任务改记为自定义 Agent，仍然可以查看和移除；
@@ -418,6 +419,26 @@ impl Database {
         .await
     }
 
+    /// 更新 Agent 留在后台的事情。没有变化时返回 None
+    pub async fn update_session_background(
+        &self,
+        session_id: SessionId,
+        tasks: Vec<BackgroundTask>,
+    ) -> Result<Option<Session>> {
+        self.run_blocking(move |conn| {
+            let tasks = (!tasks.is_empty()).then(|| serde_json::to_string(&tasks)).transpose()?;
+            let changed = conn.execute(
+                "UPDATE sessions SET background_json = ?1 WHERE id = ?2 AND background_json IS NOT ?1",
+                params![tasks, session_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            query_session_by_id(conn, &session_id)
+        })
+        .await
+    }
+
     pub async fn update_session_config(
         &self,
         session_id: SessionId,
@@ -668,11 +689,12 @@ impl Database {
     }
 
     /// 记下这一轮改动了哪些文件
-    pub async fn update_turn_changes(&self, turn_id: TurnId, changes: TurnChanges) -> Result<()> {
+    pub async fn update_turn_changes(&self, turn_id: TurnId, changes: Option<TurnChanges>) -> Result<()> {
         self.run_blocking(move |conn| {
+            let changes = changes.map(|changes| serde_json::to_string(&changes)).transpose()?;
             conn.execute(
                 "UPDATE turns SET changes_json = ?1 WHERE id = ?2",
-                params![serde_json::to_string(&changes)?, turn_id.as_str()],
+                params![changes, turn_id.as_str()],
             )?;
             Ok(())
         })
@@ -743,14 +765,15 @@ impl Database {
                 serde_json::to_string(&SessionStatus::Running)?,
                 serde_json::to_string(&SessionStatus::WaitingApproval)?
             ];
+            // 后台的命令也没有人管着了
             let stuck = tx
-                .prepare("SELECT id FROM sessions WHERE status_json IN (?1, ?2)")?
+                .prepare("SELECT id FROM sessions WHERE status_json IN (?1, ?2) OR background_json IS NOT NULL")?
                 .query_map(busy, |row| row.get(0).map(SessionId))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in stuck {
                 // 不更新活动时间：任务没有新进展，不该在列表里跳到最前面
                 tx.execute(
-                    "UPDATE sessions SET status_json = ?1 WHERE id = ?2",
+                    "UPDATE sessions SET status_json = ?1, background_json = NULL WHERE id = ?2",
                     params![idle, id.as_str()],
                 )?;
                 if let Some(session) = query_session_by_id(&tx, &id)? {
@@ -765,7 +788,9 @@ impl Database {
     }
 
     /// Rewind 时删除目标 Turn 及之后的轮次（级联删除对应的 timeline_items），
-    /// 之后 Agent 从 `provider_session_id` 这个会话继续
+    /// 之后 Agent 从 `provider_session_id` 这个会话继续。
+    ///
+    /// 删掉的里面批准过方案的话，回到「计划」模式：是那次批准换走的，不换回来，重新发一遍就直接动手了
     pub async fn rewind_session_to_turn(
         &self,
         session_id: SessionId,
@@ -774,11 +799,20 @@ impl Database {
     ) -> Result<Option<Session>> {
         let ts = now_ms();
         self.run_blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE sessions SET access_mode_json = ?1 WHERE id = ?2 AND EXISTS (
+                     SELECT 1 FROM timeline_items i JOIN turns t ON t.id = i.turn_id
+                     WHERE t.session_id = ?2 AND t.created_at_ms >= ?3
+                       AND json_extract(i.payload_json, '$.plan.choose_mode') = 1
+                       AND json_extract(i.payload_json, '$.decision') IN ('allow_once', 'allow_session'))",
+                params![serde_json::to_string("plan")?, session_id.as_str(), target_turn.created_at_ms],
+            )?;
+            tx.execute(
                 "DELETE FROM turns WHERE session_id = ?1 AND created_at_ms >= ?2",
                 params![session_id.as_str(), target_turn.created_at_ms],
             )?;
-            conn.execute(
+            tx.execute(
                 // 换了 Agent 会话，现在的占用就不作数了，等它下次调用模型再说
                 "UPDATE sessions SET provider_session_id = ?1, status_json = ?2, updated_at_ms = ?3,
                      context_tokens = CASE WHEN provider_session_id IS ?1 THEN context_tokens END
@@ -790,6 +824,7 @@ impl Database {
                     session_id.as_str()
                 ],
             )?;
+            tx.commit()?;
             query_session_by_id(conn, &session_id)
         })
         .await
@@ -991,6 +1026,10 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
             }),
             None => None,
         },
+        background: match row.get::<_, Option<String>>(15)? {
+            Some(raw) => from_json_col(15, raw)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -1053,6 +1092,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             context_usage: None,
+            background: Vec::new(),
         }
     }
 

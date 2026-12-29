@@ -19,7 +19,7 @@ use super::process;
 use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
-    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryCount, RetryNotice, TurnEmitter,
+    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryCount, RetryNotice, TurnEmitter, TurnEnd,
 };
 
 #[derive(Default)]
@@ -330,9 +330,10 @@ impl AgentAdapter for CodexAdapter {
         ctx: AdapterContext,
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<TurnEnd> {
         let bin = find_binary("codex").context("没有检测到 Codex。请先安装它，并确认终端里能运行 codex")?;
-        run_turn_with(&bin, ctx, emitter, cancel_rx).await
+        // 它的命令都随它一起结束，没有要留在后台的
+        run_turn_with(&bin, ctx, emitter, cancel_rx).await.map(|()| TurnEnd::default())
     }
 
     fn session_log(&self, provider_session_id: &str) -> Option<SessionLog> {

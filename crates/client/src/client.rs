@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_protocol::{
-    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    AgentMemory, ApprovalId, ApprovalReply, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, RpcMethod, RpcResponseData, Session, SessionId, SubmitMode, TimelineItem, Turn,
     TurnId,
 };
@@ -300,11 +300,13 @@ impl DaemonClient {
         &self,
         session_id: SessionId,
         turn_id: TurnId,
+        despite_others: bool,
     ) -> Result<Rewound, ClientError> {
         match self
             .request(RpcMethod::RewindToTurn {
                 session_id,
                 turn_id,
+                despite_others,
             })
             .await?
         {
@@ -326,17 +328,20 @@ impl DaemonClient {
     pub async fn resolve_approval(
         &self,
         approval_id: ApprovalId,
-        decision: ApprovalDecision,
-        answers: Vec<String>,
+        reply: ApprovalReply,
     ) -> Result<(), ClientError> {
         match self
-            .request(RpcMethod::ResolveApproval {
-                approval_id,
-                decision,
-                answers,
-            })
+            .request(RpcMethod::ResolveApproval { approval_id, reply })
             .await?
         {
+            RpcResponseData::Empty => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// 停掉 Agent 留在后台的命令，全部退出后才返回
+    pub async fn stop_background(&self, session_id: SessionId) -> Result<(), ClientError> {
+        match self.request(RpcMethod::StopBackground { session_id }).await? {
             RpcResponseData::Empty => Ok(()),
             _ => Err(ClientError::UnexpectedResponse),
         }

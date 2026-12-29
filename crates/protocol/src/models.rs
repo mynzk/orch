@@ -150,6 +150,27 @@ pub struct Session {
     /// Agent 还没有调用过模型时为 None
     #[serde(default)]
     pub context_usage: Option<ContextUsage>,
+    /// Agent 留在后台、还没结束的。回复说完之后它们可能还在跑，这时任务是空闲的
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<BackgroundTask>,
+}
+
+/// Agent 启动后没有等它结束的一件事
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: BackgroundKind,
+    /// Agent 对它的说明，比如「启动开发服务器」
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    /// 命令，可能一直不结束。它在跑的时候，这一轮可以先算完成
+    Command,
+    /// 子 Agent，做完会把结果交回来。它还在做，这一轮就没有完成
+    Agent,
 }
 
 /// 上下文窗口占用了多少，以最近一次模型调用为准
@@ -238,6 +259,44 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Claude 用来提交方案、等用户批准的工具
+pub const PLAN_TOOL: &str = "ExitPlanMode";
+
+/// Agent 做好、等用户批准的方案
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// Markdown；Agent 没有写下来时为空
+    pub text: String,
+    /// 整个任务都在「计划」模式，批准时还要选之后用哪种访问模式。
+    /// 否则是 Agent 自己决定先做个方案，批准后回到原来的模式
+    #[serde(default)]
+    pub choose_mode: bool,
+    /// 退回时用户写的意见
+    #[serde(default)]
+    pub feedback: Option<String>,
+}
+
+/// 用户对一次请求的答复
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalReply {
+    pub decision: ApprovalDecision,
+    /// Agent 提问时，按顺序对每个问题的回答；空串表示这个没有答
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
+    /// 退回方案时，哪里要改
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    /// 批准方案时，这个任务之后用哪种访问模式
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+}
+
+impl From<ApprovalDecision> for ApprovalReply {
+    fn from(decision: ApprovalDecision) -> Self {
+        Self { decision, answers: Vec::new(), feedback: None, access_mode: None }
+    }
+}
+
 /// Claude 用来向用户提问的工具
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
 
@@ -297,8 +356,13 @@ pub enum TimelineItemPayload {
         /// 不是要用工具，而是 Agent 有问题想问。为空就是普通的审批
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         questions: Vec<Question>,
+        /// 不是要用工具，而是方案做好了，等用户批准
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<Plan>,
     },
     SystemNotice {
+        /// "error"、"warn" 用户必须看到；"background" 是后台的事情结束了，Agent 从这里起接着说；
+        /// 其余的（"info"、"retrying"）随过程一起收起来
         level: String,
         message: String,
     },

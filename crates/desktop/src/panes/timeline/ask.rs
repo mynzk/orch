@@ -128,11 +128,8 @@ impl TimelinePane {
         };
         let answers = form.answers(questions, cx);
         if answers.iter().any(|answer| !answer.is_empty()) {
-            cx.emit(TimelineEvent::ResolveApproval {
-                approval_id: id.clone(),
-                decision: ApprovalDecision::AllowOnce,
-                answers,
-            });
+            let reply = ApprovalReply { answers, ..ApprovalDecision::AllowOnce.into() };
+            cx.emit(TimelineEvent::ResolveApproval { approval_id: id.clone(), reply });
         }
     }
 
@@ -186,11 +183,8 @@ impl TimelinePane {
                             .label("跳过")
                             .tooltip("不回答，让 Agent 自己决定")
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(TimelineEvent::ResolveApproval {
-                                    approval_id: skip.clone(),
-                                    decision: ApprovalDecision::Deny,
-                                    answers: Vec::new(),
-                                });
+                                let reply = ApprovalDecision::Deny.into();
+                                cx.emit(TimelineEvent::ResolveApproval { approval_id: skip.clone(), reply });
                             })),
                     )
                     .when(missing > 0 && missing < questions.len(), |el| {
@@ -307,6 +301,7 @@ mod tests {
             description: "用哪个数据库？\n还要什么？".into(),
             decision,
             questions,
+            plan: None,
         };
         message(turn, payload)
     }
@@ -320,8 +315,8 @@ mod tests {
         cx.update(|cx| {
             let events = events.clone();
             cx.subscribe(&pane, move |_, ev: &TimelineEvent, _| {
-                if let TimelineEvent::ResolveApproval { approval_id, decision, answers } = ev {
-                    events.borrow_mut().push((approval_id.clone(), *decision, answers.clone()));
+                if let TimelineEvent::ResolveApproval { approval_id, reply } = ev {
+                    events.borrow_mut().push((approval_id.clone(), reply.decision, reply.answers.clone()));
                 }
             })
             .detach();

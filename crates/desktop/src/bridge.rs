@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use agent_client::{ClientNotification, ConnectionState, DaemonClient};
 use agent_protocol::{
-    DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId, QUESTION_TOOL,
+    DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId, PLAN_TOOL, QUESTION_TOOL,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -192,10 +192,10 @@ fn push_notification(
                 is_final
             }
             ServerEvent::ApprovalRequested { session_id, tool_name, description, .. } => {
-                let alert = if tool_name == QUESTION_TOOL {
-                    Alert::NeedsAnswer(description.lines().next().unwrap_or_default().to_string())
-                } else {
-                    Alert::NeedsApproval(tool_name)
+                let alert = match tool_name.as_str() {
+                    QUESTION_TOOL => Alert::NeedsAnswer(description.lines().next().unwrap_or_default().to_string()),
+                    PLAN_TOOL => Alert::NeedsPlanReview,
+                    _ => Alert::NeedsApproval(tool_name),
                 };
                 batch.approvals.push((session_id, alert));
                 true
@@ -217,7 +217,8 @@ mod tests {
     fn a_question_is_announced_by_what_it_asks() {
         let sess = SessionId::new();
         let mut batch = UiBatch::default();
-        for (tool, description) in [("Bash", "rm a.txt"), (QUESTION_TOOL, "用哪个数据库？\n还要什么？")] {
+        let asked = [("Bash", "rm a.txt"), (QUESTION_TOOL, "用哪个数据库？\n还要什么？"), (PLAN_TOOL, "")];
+        for (tool, description) in asked {
             let event = ServerEvent::ApprovalRequested {
                 approval_id: ApprovalId::new(),
                 session_id: sess.clone(),
@@ -228,7 +229,8 @@ mod tests {
             let envelope = EventEnvelope { seq: 1, timestamp_ms: 0, event };
             assert!(push_notification(&mut batch, &mut HashMap::new(), ClientNotification::Event(envelope)));
         }
-        let expected = [Alert::NeedsApproval("Bash".into()), Alert::NeedsAnswer("用哪个数据库？".into())];
+        let expected =
+            [Alert::NeedsApproval("Bash".into()), Alert::NeedsAnswer("用哪个数据库？".into()), Alert::NeedsPlanReview];
         assert_eq!(batch.approvals, expected.map(|alert| (sess.clone(), alert)));
     }
 }

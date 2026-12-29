@@ -44,6 +44,45 @@ async fn backup_worktrees(sessions: &[Session]) -> std::result::Result<Vec<Strin
     Ok(backup_refs)
 }
 
+/// 和 `session` 在同一个文件夹里工作、现在正在运行的其他任务的标题。
+///
+/// 两个项目的文件夹一个套着另一个时也算；独立 Worktree 里的任务谁也不影响
+async fn others_at_work(
+    state: &AppState,
+    session: &Session,
+    project: &Project,
+) -> std::result::Result<Vec<String>, RpcError> {
+    if session.worktree_path.is_some() {
+        return Ok(Vec::new());
+    }
+    let internal = |e: anyhow::Error| RpcError::internal(e.to_string());
+    let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let here = real(&project.root_path);
+    let nearby: Vec<ProjectId> = state
+        .db
+        .list_projects()
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter(|other| {
+            let there = real(&other.root_path);
+            here.starts_with(&there) || there.starts_with(&here)
+        })
+        .map(|other| other.id)
+        .collect();
+    let mut titles = Vec::new();
+    for other in state.db.list_sessions(None).await.map_err(internal)? {
+        if other.id != session.id
+            && other.worktree_path.is_none()
+            && nearby.contains(&other.project_id)
+            && state.runner.is_session_busy(&other.id).await
+        {
+            titles.push(if other.title.is_empty() { "新任务".into() } else { other.title });
+        }
+    }
+    Ok(titles)
+}
+
 /// 仅清理工具在 data_dir/worktrees 下创建的隔离目录，绝不碰用户的 project.root_path。
 /// 清理不掉（比如原仓库已经不在了）只是留下一个目录，不妨碍移除任务。
 async fn remove_worktrees(project: &Project, sessions: &[Session]) {
@@ -137,13 +176,22 @@ async fn dispatch_inner(
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
 
-            for s in &sessions {
-                if state.runner.is_session_busy(&s.id).await {
-                    return Err(RpcError::invalid_params(
-                        "该项目中有正在运行的会话，请先停止任务后再移除",
-                    ));
+            let all_idle = || async {
+                for s in &sessions {
+                    if state.runner.is_session_busy(&s.id).await {
+                        return Err(RpcError::invalid_params(
+                            "该项目中有正在运行的会话，请先停止任务后再移除",
+                        ));
+                    }
                 }
+                Ok(())
+            };
+            all_idle().await?;
+            for s in &sessions {
+                state.runner.stop_background(&s.id).await;
             }
+            // 去停的时候，Agent 可能正好接着说起来了
+            all_idle().await?;
 
             // 先全部备份好再开始删：有一个存不下来就整个放弃，不会只删掉一部分
             let backup_refs = backup_worktrees(&sessions).await?;
@@ -213,6 +261,7 @@ async fn dispatch_inner(
                 provider_session_id: None,
                 status: SessionStatus::Idle,
                 context_usage: None,
+                background: Vec::new(),
                 created_at_ms: now,
                 updated_at_ms: now,
             };
@@ -244,6 +293,7 @@ async fn dispatch_inner(
             else {
                 return Err(RpcError::not_found("session not found"));
             };
+            state.runner.settings_changed(&updated.id).await;
             let _ = state
                 .bus
                 .emit(ServerEvent::SessionUpdated {
@@ -280,6 +330,7 @@ async fn dispatch_inner(
             else {
                 return Err(RpcError::not_found("session not found"));
             };
+            state.runner.stop_background(&session_id).await;
             if state.runner.is_session_busy(&session_id).await {
                 return Err(RpcError::invalid_params(
                     "任务正在运行，请先停止后再移除",
@@ -525,25 +576,28 @@ async fn dispatch_inner(
 
         RpcMethod::ResolveApproval {
             approval_id,
-            decision,
-            answers,
+            reply,
         } => {
             state
                 .runner
-                .resolve_approval(approval_id, decision, answers)
+                .resolve_approval(approval_id, reply)
                 .await
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(RpcResponseData::Empty)
+        }
+
+        RpcMethod::StopBackground { session_id } => {
+            state.runner.stop_background(&session_id).await;
             Ok(RpcResponseData::Empty)
         }
 
         RpcMethod::RewindToTurn {
             session_id,
             turn_id,
+            despite_others,
         } => {
             if state.runner.is_session_busy(&session_id).await {
-                return Err(RpcError::invalid_params(
-                    "cannot rewind while session has an active turn; cancel it first",
-                ));
+                return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
             }
             let Some(session) = state
                 .db
@@ -580,8 +634,26 @@ async fn dispatch_inner(
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
 
+            let checkpoint = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref());
+            if checkpoint.is_some() && !despite_others {
+                let others = others_at_work(&state, &session, &project).await?;
+                if !others.is_empty() {
+                    let names: Vec<String> = others.iter().map(|title| format!("「{title}」")).collect();
+                    return Err(RpcError::invalid_params(format!(
+                        "同一个文件夹里还有别的任务在运行：{}。回退会把它们改的文件一起还原，等它们做完或停止后再回退",
+                        names.join("、")
+                    )));
+                }
+            }
+
+            // 后台的命令可能还在改文件；它们属于要回退掉的对话，Agent 之后也管不着了
+            state.runner.stop_background(&session_id).await;
+            if state.runner.is_session_busy(&session_id).await {
+                return Err(RpcError::invalid_params("任务正在运行，请先停止后再回退"));
+            }
+
             let mut backup_ref = None;
-            if let Some(cp_ref) = start.as_ref().and_then(|start| start.checkpoint_ref.as_deref()) {
+            if let Some(cp_ref) = checkpoint {
                 let workdir = session
                     .worktree_path
                     .as_deref()

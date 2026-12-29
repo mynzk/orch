@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_protocol::{
-    AccessModeInfo, ApprovalDecision, ApprovalId, CommandInfo, DeltaField, ItemId, ModelInfo, ProviderId,
-    ProviderInfo, Question, ServerEvent, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, ToolStatus, TurnId,
-    TurnStatus,
+    AccessModeInfo, ApprovalDecision, ApprovalId, BackgroundTask, CommandInfo, DeltaField, ItemId, ModelInfo, Plan,
+    ProviderId, ProviderInfo, Question, ServerEvent, Session, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, ToolStatus,
+    TurnId, TurnStatus,
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch, Mutex};
 use self::session_log::SessionLog;
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database};
-use crate::runner::{ApprovalBroker, PendingApproval, Resolution};
+use crate::runner::{ApprovalBroker, PendingApproval, Request, Resolution};
 
 #[derive(Clone)]
 pub struct AdapterContext {
@@ -38,6 +38,49 @@ pub struct AdapterContext {
     pub provider_session_id: Option<String>,
 }
 
+/// 一轮说完之后
+#[derive(Default)]
+pub struct TurnEnd {
+    /// 以失败告终的原因
+    pub error: Option<anyhow::Error>,
+    /// 它启动的命令还在后台运行，CLI 要留着。None 表示 CLI 已经退出
+    pub live: Option<Box<dyn LiveAgent>>,
+}
+
+/// 回复说完之后还留着的 CLI。它是后台命令的父进程，命令结束时它会自己接着说
+#[async_trait]
+pub trait LiveAgent: Send {
+    /// 还留在后台的
+    fn background(&self) -> Vec<BackgroundTask>;
+    /// 等到有动静。可以随时放弃等待，不会漏掉什么
+    async fn news(&mut self) -> LiveNews;
+    /// 用户换了设置：它随时可能自己接着说，不能等到下一条消息才换。
+    /// 返回错误表示还是原来的权限，不能让它继续留着
+    async fn change_settings(&mut self, session: &Session) -> Result<()>;
+    /// 它自己接着说了，一直听到再次说完
+    async fn follow_up(self: Box<Self>, emitter: &TurnEmitter, cancel_rx: watch::Receiver<bool>) -> Result<TurnEnd>;
+    /// 把下一条消息交给它，后台的命令不受影响。
+    /// 返回 None 表示交不过去，它已经停掉了，要另外启动一个
+    async fn next_turn(
+        self: Box<Self>,
+        ctx: &AdapterContext,
+        emitter: &TurnEmitter,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Option<TurnEnd>>;
+    /// 连同后台的命令一起停掉，全部退出后才返回
+    async fn stop(self: Box<Self>);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveNews {
+    /// 留在后台的变了
+    Background,
+    /// 它接着说了。`ended` 是要先告诉用户的：后台有什么结束了
+    Speaking { ended: Option<String> },
+    /// 它退出了，后台也没有东西了
+    Exited,
+}
+
 #[async_trait]
 pub trait AgentAdapter: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -49,7 +92,7 @@ pub trait AgentAdapter: Send + Sync {
         ctx: AdapterContext,
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
-    ) -> Result<()>;
+    ) -> Result<TurnEnd>;
     /// 这个会话的记录存在哪里，回退时要靠它让 Agent 忘掉后面的对话。找不到时返回 None
     fn session_log(&self, provider_session_id: &str) -> Option<SessionLog>;
 }
@@ -100,6 +143,14 @@ impl TurnEmitter {
     /// 上下文窗口的占用变了；不知道的那一项传 None
     pub async fn report_context(&self, tokens: Option<u64>, window: Option<u64>) {
         let updated = self.db.update_session_context(self.session_id.clone(), tokens, window).await;
+        if let Ok(Some(session)) = updated {
+            let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
+        }
+    }
+
+    /// Agent 留在后台的事情变了
+    pub async fn report_background(&self, tasks: Vec<BackgroundTask>) {
+        let updated = self.db.update_session_background(self.session_id.clone(), tasks).await;
         if let Ok(Some(session)) = updated {
             let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
         }
@@ -319,22 +370,34 @@ impl TurnEmitter {
         Ok(())
     }
 
-    /// 挂起当前执行流并向 UI 发送审批卡片，直到用户点击允许/拒绝或任务被取消
+    /// 挂起当前执行流并向 UI 发送审批卡片，直到用户点击允许/拒绝或任务被取消。
+    /// `scope` 是「始终允许」记在什么名下：同一个工具，在不同的情形下要分别允许
     pub async fn request_approval(
         &self,
         tool_name: &str,
+        scope: &str,
         description: &str,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<ApprovalDecision> {
         if self
             .approvals
-            .is_session_allowed(&self.session_id, tool_name)
+            .is_session_allowed(&self.session_id, scope)
             .await
         {
             return Ok(ApprovalDecision::AllowSession);
         }
-        let resolution = self.ask_user(tool_name, description, Vec::new(), cancel_rx).await?;
-        Ok(resolution.decision)
+        let request = Request { scope: Some(scope.to_string()), ..Request::new(tool_name, description) };
+        Ok(self.ask_user(request, cancel_rx).await?.decision)
+    }
+
+    /// 把做好的方案交给用户，等到批准、退回或任务被取消
+    pub async fn ask_for_plan(
+        &self,
+        tool_name: &str,
+        plan: Plan,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Resolution> {
+        self.ask_user(Request { plan: Some(plan), ..Request::new(tool_name, "") }, cancel_rx).await
     }
 
     /// 把 Agent 的问题交给用户，等到回答、跳过或任务被取消。返回同样的问题，答了的填上了回答
@@ -346,30 +409,20 @@ impl TurnEmitter {
     ) -> Result<Vec<Question>> {
         let asked: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
         let description = asked.join("\n");
-        Ok(self.ask_user(tool_name, &description, questions, cancel_rx).await?.questions)
+        let request = Request { questions, ..Request::new(tool_name, &description) };
+        Ok(self.ask_user(request, cancel_rx).await?.questions)
     }
 
-    async fn ask_user(
-        &self,
-        tool_name: &str,
-        description: &str,
-        questions: Vec<Question>,
-        mut cancel_rx: watch::Receiver<bool>,
-    ) -> Result<Resolution> {
+    async fn ask_user(&self, request: Request, mut cancel_rx: watch::Receiver<bool>) -> Result<Resolution> {
         if *cancel_rx.borrow() {
             bail!("cancelled before approval");
         }
 
         let approval_id = ApprovalId::new();
         let item_id = self
-            .insert_item(TimelineItemPayload::ApprovalRequest {
-                approval_id: approval_id.clone(),
-                tool_name: tool_name.to_string(),
-                description: description.to_string(),
-                decision: ApprovalDecision::Pending,
-                questions: questions.clone(),
-            })
+            .insert_item(request.payload(approval_id.clone(), ApprovalDecision::Pending))
             .await?;
+        let (tool_name, description) = (request.tool_name.clone(), request.description.clone());
 
         let (tx, rx) = oneshot::channel();
         self.approvals
@@ -379,9 +432,7 @@ impl TurnEmitter {
                     session_id: self.session_id.clone(),
                     turn_id: self.turn_id.clone(),
                     item_id,
-                    tool_name: tool_name.to_string(),
-                    description: description.to_string(),
-                    questions,
+                    request,
                     tx,
                 },
             )
@@ -411,8 +462,8 @@ impl TurnEmitter {
                 session_id: self.session_id.clone(),
                 turn_id: self.turn_id.clone(),
                 approval_id: approval_id.clone(),
-                tool_name: tool_name.to_string(),
-                description: description.to_string(),
+                tool_name,
+                description,
             })
             .await;
 
@@ -743,6 +794,7 @@ pub mod testing {
                 created_at_ms: 0,
                 updated_at_ms: 0,
                 context_usage: None,
+                background: Vec::new(),
             };
             db.insert_session(session).await.unwrap();
             let turn = TurnRecord {
@@ -776,6 +828,15 @@ pub mod testing {
                 access_mode: String::new(),
                 provider_session_id: Some("old".into()),
             }
+        }
+
+        pub async fn session(&self) -> Session {
+            self.db.get_session(self.session_id.clone()).await.unwrap().unwrap()
+        }
+
+        /// 记着还有哪些留在后台
+        pub async fn background(&self) -> Vec<String> {
+            self.session().await.background.into_iter().map(|task| task.description).collect()
         }
 
         /// 任务现在用的是哪个会话，以及这一轮留下的正文和提示

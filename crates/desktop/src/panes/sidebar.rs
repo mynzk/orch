@@ -279,8 +279,12 @@ impl SidebarPane {
                             .child(div().truncate().child(project)),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            // 任务停下来了，它启动的命令还在跑
+                            .when(!sess.background.is_empty(), |el| el.child(Icon::new(Lucide::Terminal).xsmall()))
                             .child(relative_time(sess.updated_at_ms, now_ms)),
                     ),
             )
@@ -550,6 +554,7 @@ mod tests {
             created_at_ms: updated_at_ms,
             updated_at_ms,
             context_usage: None,
+            background: Vec::new(),
         }
     }
 

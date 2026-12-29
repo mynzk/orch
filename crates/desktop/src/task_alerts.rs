@@ -17,6 +17,8 @@ pub enum Alert {
     NeedsApproval(String),
     /// 等用户回答这个问题
     NeedsAnswer(String),
+    /// 方案做好了，等用户批准
+    NeedsPlanReview,
 }
 
 #[derive(Default)]
@@ -70,6 +72,7 @@ impl TaskAlerts {
                 Alert::Failed => "出错了，没有做完".into(),
                 Alert::NeedsApproval(tool) => format!("等你确认：要使用 {tool}").into(),
                 Alert::NeedsAnswer(question) => format!("想问你：{question}").into(),
+                Alert::NeedsPlanReview => "方案做好了，等你确认".into(),
             },
             actions: Vec::new(),
         });
@@ -88,7 +91,9 @@ impl TaskAlerts {
     pub fn status_changed(&mut self, session: &Session, cx: &App) -> bool {
         let outdated = match (self.unseen.get(&session.id), session.status) {
             (None, _) => false,
-            (Some(Alert::NeedsApproval(_) | Alert::NeedsAnswer(_)), status) => status != SessionStatus::WaitingApproval,
+            (Some(Alert::NeedsApproval(_) | Alert::NeedsAnswer(_) | Alert::NeedsPlanReview), status) => {
+                status != SessionStatus::WaitingApproval
+            }
             (Some(Alert::Done | Alert::Failed), status) => status != SessionStatus::Idle,
         };
         outdated && self.clear(&session.id, cx)

@@ -1,3 +1,5 @@
+mod live;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -17,11 +19,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
+use self::live::Finished;
 use super::process;
 use super::session_log::SessionLog;
 use super::{
     capture_stdout, describe_access_modes, explain_error, fallback_models, find_binary, help_option_values,
-    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryNotice, TurnEmitter,
+    one_line, unexpected_exit, AdapterContext, AgentAdapter, DiscoveryCache, RetryNotice, TurnEmitter, TurnEnd,
 };
 
 #[derive(Default)]
@@ -36,7 +39,7 @@ const KNOWN_MODES: &[(&str, &str, &str)] = &[
     ("default", "监督", "执行命令或修改文件前先征求许可"),
     ("acceptEdits", "自动接受修改", "文件修改自动批准，其他操作先询问"),
     ("auto", "自动", "常规操作由 AI 审核后放行，高风险操作仍会询问"),
-    ("plan", "计划", "只分析并给出方案，不修改文件"),
+    ("plan", "计划", "先给出方案，你批准之后才动手修改"),
     ("dontAsk", "不询问", "未事先允许的操作直接拒绝，不弹出询问"),
     ("bypassPermissions", "完全访问", "执行命令和修改文件都不需要确认"),
 ];
@@ -45,7 +48,7 @@ const KNOWN_MODES: &[(&str, &str, &str)] = &[
 const FALLBACK_MODES: &[&str] = &["acceptEdits", "plan", "bypassPermissions"];
 
 /// 这些模式下 CLI 不会来问我们要许可，不需要接管权限询问
-const NON_INTERACTIVE_MODES: &[&str] = &["plan", "dontAsk", "bypassPermissions"];
+const NON_INTERACTIVE_MODES: &[&str] = &["dontAsk", "bypassPermissions"];
 
 /// 不放进指令菜单的：每一轮都是一个新的 CLI 进程，这些只改「当前会话」的设置，下一轮就失效，
 /// 其中模型和强度由界面上的下拉框控制；最后一个是 CLI 内部使用的
@@ -359,13 +362,6 @@ const SESSION_GONE_NOTICE: &str =
     "Claude 找不到这个任务之前的会话了（它会定期清理旧会话），已经换成新会话继续。\
      它不记得上面的对话，需要的背景请再说一遍。";
 
-/// 一个 CLI 进程跑完之后
-enum Finished {
-    Done,
-    /// 要接着聊的会话已经不在了，这条消息还没有送到 Agent 手里
-    SessionGone,
-}
-
 /// 一轮里从 CLI 输出攒下来的状态
 #[derive(Default)]
 struct TurnState {
@@ -377,6 +373,8 @@ struct TurnState {
     api_error: Option<String>,
     /// 这一轮为什么失败
     error: Option<String>,
+    /// 答复过了
+    replied: bool,
     session_gone: bool,
 }
 
@@ -413,7 +411,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         ctx: AdapterContext,
         emitter: TurnEmitter,
         cancel_rx: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<TurnEnd> {
         let bin = find_binary("claude").context("没有检测到 Claude Code。请先安装它，并确认终端里能运行 claude")?;
         run_turn_with(&bin, ctx, emitter, cancel_rx).await
     }
@@ -432,182 +430,17 @@ async fn run_turn_with(
     ctx: AdapterContext,
     emitter: TurnEmitter,
     cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    if let Finished::Done = run_once(bin, &ctx, &emitter, cancel_rx.clone()).await? {
-        return Ok(());
+) -> Result<TurnEnd> {
+    if let Finished::Done(end) = live::run_once(bin, &ctx, &emitter, cancel_rx.clone()).await? {
+        return Ok(end);
     }
     // 只会报错的话，这个任务以后发什么都会失败
     emitter.emit_notice("warn", SESSION_GONE_NOTICE).await?;
     let fresh = AdapterContext { provider_session_id: None, ..ctx };
-    run_once(bin, &fresh, &emitter, cancel_rx).await.map(|_| ())
-}
-
-/// 启动一次 CLI，把它的输出转成对话内容，直到它退出
-async fn run_once(
-    bin: &Path,
-    ctx: &AdapterContext,
-    emitter: &TurnEmitter,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> Result<Finished> {
-
-    // 会向用户征求许可的模式下，由我们接管权限询问并转成界面上的审批卡片
-    let interactive_hitl = !NON_INTERACTIVE_MODES.contains(&ctx.access_mode.as_str());
-    // 图片只能以 content block 形式经 stdin 送入，命令行参数只能带纯文本
-    let stream_input = interactive_hitl || !ctx.attachments.is_empty();
-
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(&ctx.workdir).arg("-p");
-
-    if stream_input {
-        cmd.arg("--input-format").arg("stream-json");
-    } else {
-        cmd.arg(&ctx.prompt);
+    match live::run_once(bin, &fresh, &emitter, cancel_rx).await? {
+        Finished::Done(end) => Ok(end),
+        Finished::SessionGone => Ok(TurnEnd::default()),
     }
-
-    if interactive_hitl {
-        cmd.arg("--permission-prompt-tool").arg("stdio");
-    }
-    // 访问模式就是 CLI 自己的 --permission-mode 取值；为空时沿用 CLI 的默认
-    if !ctx.access_mode.is_empty() {
-        cmd.arg("--permission-mode").arg(&ctx.access_mode);
-    }
-
-    cmd.arg("--output-format")
-        .arg("stream-json")
-        .arg("--verbose")
-        .arg("--include-partial-messages");
-
-    if !ctx.model.is_empty() && ctx.model != "default" {
-        cmd.arg("--model").arg(&ctx.model);
-    }
-    if !ctx.reasoning_effort.is_empty() && ctx.reasoning_effort != "default" {
-        cmd.arg("--effort").arg(&ctx.reasoning_effort);
-    }
-    if let Some(ref sid) = ctx.provider_session_id {
-        cmd.arg("--resume").arg(sid);
-    }
-
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stream_input {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn().context("Claude Code 启动不了")?;
-    let stdout = child.stdout.take().context("missing claude stdout")?;
-    let stderr = child.stderr.take().context("missing claude stderr")?;
-
-    let stdin_arc: Arc<Mutex<Option<ChildStdin>>> =
-        Arc::new(Mutex::new(child.stdin.take()));
-
-    let mut state = TurnState::default();
-    let mut unsent = None;
-    if stream_input {
-        let mut content = Vec::with_capacity(ctx.attachments.len() + 1);
-        for path in &ctx.attachments {
-            content.push(image_block(path).await?);
-        }
-        content.push(serde_json::json!({ "type": "text", "text": ctx.prompt }));
-        let init_msg = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": content }
-        });
-        // 送不进去说明它已经退出了。为什么退出，看它接下来说了什么
-        if let Err(e) = write_stdin_line(&stdin_arc, &init_msg).await {
-            unsent = Some(format!("消息没能送给 Claude：{e:#}"));
-        }
-    }
-
-    let stderr_handle = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut buf = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(&line);
-        }
-        buf
-    });
-
-    let mut lines = BufReader::new(stdout).lines();
-
-    let run: Result<_> = async {
-        loop {
-            tokio::select! {
-                _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-                line_res = lines.next_line() => {
-                    match line_res? {
-                        None => break,
-                        Some(line) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                                continue;
-                            };
-
-                            if v.get("type").and_then(Value::as_str) == Some("control_request") {
-                                spawn_control_handler(
-                                    v,
-                                    emitter.clone(),
-                                    stdin_arc.clone(),
-                                    cancel_rx.clone(),
-                                );
-                                continue;
-                            }
-
-                            let is_result = v.get("type").and_then(Value::as_str) == Some("result");
-                            handle_claude_line(&v, emitter, &mut state).await?;
-                            if is_result {
-                                unsent = None;
-                                *stdin_arc.lock().await = None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // 不再说话了，但可能还没退出
-        let exit = async {
-            let status = child.wait().await?;
-            Ok((status, stderr_handle.await.unwrap_or_default()))
-        };
-        tokio::select! {
-            _ = process::cancelled(&mut cancel_rx) => bail!("cancelled by user"),
-            exit = exit => exit,
-        }
-    }
-    .await;
-    state.retries.settle(emitter).await;
-    let (status, stderr_text) = match run {
-        Ok(exit) => exit,
-        // 用户点了停止，或者中途出错不再听它说话：都不能让它和它的命令继续在后台改东西
-        Err(e) => {
-            process::stop(&mut child).await;
-            return Err(e);
-        }
-    };
-
-    let resumed = ctx.provider_session_id.is_some();
-    if resumed && !status.success() && (state.session_gone || stderr_text.contains(SESSION_GONE_TEXT)) {
-        return Ok(Finished::SessionGone);
-    }
-    if let Some(error) = state.error {
-        bail!(error);
-    }
-    if !status.success() {
-        let clue = Some(stderr_text).filter(|text| !text.trim().is_empty()).or(unsent);
-        bail!(unexpected_exit("Claude", status, &clue.unwrap_or_default()));
-    }
-    if let Some(unsent) = unsent {
-        bail!(unsent);
-    }
-    Ok(Finished::Done)
 }
 
 /// 接口报错的类别对应的说明。认不出来的返回 None，直接显示 CLI 的原话
@@ -763,92 +596,6 @@ async fn image_block(path: &Path) -> Result<Value> {
     }))
 }
 
-fn spawn_control_handler(
-    v: Value,
-    emitter: TurnEmitter,
-    stdin_arc: Arc<Mutex<Option<ChildStdin>>>,
-    cancel_rx: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let req_id = v
-            .get("request_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let req = v.get("request").cloned().unwrap_or(Value::Null);
-        let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
-
-        if subtype != "can_use_tool" {
-            return;
-        }
-
-        let tool_name = req
-            .get("tool_name")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_string();
-        let orig_input = req
-            .get("input")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        let questions = if tool_name == QUESTION_TOOL { parse_questions(&orig_input) } else { Vec::new() };
-
-        let (decision, updated_input) = if questions.is_empty() {
-            let desc = format!("{tool_name}: {orig_input}");
-            let decision = emitter.request_approval(&tool_name, &desc, cancel_rx.clone()).await;
-            (decision.unwrap_or(ApprovalDecision::Deny), orig_input)
-        } else {
-            // 跳过也算「允许」：没有回答的问题 CLI 自己会说明
-            match emitter.ask_questions(&tool_name, questions, cancel_rx.clone()).await {
-                Ok(answered) => (ApprovalDecision::AllowOnce, with_answers(orig_input, &answered)),
-                Err(_) => (ApprovalDecision::Deny, orig_input),
-            }
-        };
-        // 用户点了停止：一回答，CLI 就会接着做这条消息里剩下的操作，还会记成是用户拒绝的
-        if *cancel_rx.borrow() {
-            return;
-        }
-
-        let reply = match decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => serde_json::json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": req_id,
-                    "response": {
-                        "behavior": "allow",
-                        "updatedInput": updated_input
-                    }
-                }
-            }),
-            ApprovalDecision::Deny | ApprovalDecision::Pending => serde_json::json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": req_id,
-                    "response": {
-                        "behavior": "deny",
-                        "message": "Denied by user in agent-orch"
-                    }
-                }
-            }),
-        };
-
-        let _ = write_stdin_line(&stdin_arc, &reply).await;
-    });
-}
-
-async fn write_stdin_line(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, val: &Value) -> Result<()> {
-    let mut guard = stdin_arc.lock().await;
-    let Some(stdin) = guard.as_mut() else {
-        return Ok(());
-    };
-    let line = format!("{}\n", serde_json::to_string(val)?);
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await?;
-    Ok(())
-}
-
 /// 主对话最近一次模型调用，用来算上下文窗口占用了多少
 #[derive(Default)]
 struct ModelCall {
@@ -899,7 +646,7 @@ impl ModelCall {
 async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnState) -> Result<()> {
     let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
     // 子任务的消息也混在里面，带着是哪个工具调用发起的
-    let from_subagent = v.get("parent_tool_use_id").is_some_and(|id| !id.is_null());
+    let from_subagent = live::from_subagent(v);
     match msg_type {
         "system" if v.get("subtype").and_then(Value::as_str) == Some("api_retry") => {
             let number = |key: &str| v.get(key).and_then(Value::as_u64);
@@ -1087,6 +834,7 @@ async fn handle_claude_line(v: &Value, emitter: &TurnEmitter, state: &mut TurnSt
             if let Some(window) = state.last_call.window(v) {
                 emitter.report_context(None, Some(window)).await;
             }
+            state.replied = true;
             let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             state.error = is_err.then(|| failure_reason(v, state.api_error.as_deref()));
         }

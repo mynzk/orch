@@ -3,17 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_protocol::{
-    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, ItemId, ProviderId, ProviderInfo, Question, ServerEvent,
+    AgentMemory, ApprovalDecision, ApprovalId, ApprovalReply, CommandInfo, ItemId, Plan, ProviderId, ProviderInfo, Question, ServerEvent,
     Session, SessionId, SessionStatus, TimelineItem, TimelineItemPayload, Turn, TurnId, TurnStatus,
 };
 use anyhow::{bail, Context, Result};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tracing::warn;
 
 use crate::adapters::claude::ClaudeCodeAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::session_log::Kept;
-use crate::adapters::{AdapterContext, AgentAdapter, TurnEmitter};
+use crate::adapters::{AdapterContext, AgentAdapter, LiveAgent, LiveNews, TurnEmitter, TurnEnd};
 use crate::bus::EventBus;
 use crate::db::{now_ms, Database, TurnStart};
 use crate::git;
@@ -28,11 +28,38 @@ pub struct PendingApproval {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub item_id: ItemId,
+    pub request: Request,
+    pub tx: oneshot::Sender<Resolution>,
+}
+
+/// 要用户决定的一件事
+#[derive(Debug, Clone, Default)]
+pub struct Request {
     pub tool_name: String,
     pub description: String,
+    /// 选了「始终允许」时记在什么名下。提问和方案每次都不一样，没有「始终」
+    pub scope: Option<String>,
     /// 不为空时是 Agent 在提问，等的是回答而不是许可
     pub questions: Vec<Question>,
-    pub tx: oneshot::Sender<Resolution>,
+    /// 有的话是方案做好了，等用户批准
+    pub plan: Option<Plan>,
+}
+
+impl Request {
+    pub fn new(tool_name: &str, description: &str) -> Self {
+        Self { tool_name: tool_name.into(), description: description.into(), ..Default::default() }
+    }
+
+    pub fn payload(&self, approval_id: ApprovalId, decision: ApprovalDecision) -> TimelineItemPayload {
+        TimelineItemPayload::ApprovalRequest {
+            approval_id,
+            tool_name: self.tool_name.clone(),
+            description: self.description.clone(),
+            decision,
+            questions: self.questions.clone(),
+            plan: self.plan.clone(),
+        }
+    }
 }
 
 /// 用户的决定
@@ -41,6 +68,10 @@ pub struct Resolution {
     pub decision: ApprovalDecision,
     /// Agent 提问时：同样的问题，填上了回答
     pub questions: Vec<Question>,
+    /// 退回方案时写的意见
+    pub feedback: Option<String>,
+    /// 批准方案时选的访问模式
+    pub access_mode: Option<String>,
 }
 
 /// 审批挂起与会话级白名单管理中心
@@ -51,11 +82,11 @@ pub struct ApprovalBroker {
 }
 
 impl ApprovalBroker {
-    pub async fn is_session_allowed(&self, session_id: &SessionId, tool_name: &str) -> bool {
+    pub async fn is_session_allowed(&self, session_id: &SessionId, scope: &str) -> bool {
         self.session_allows
             .lock()
             .await
-            .contains(&(session_id.clone(), tool_name.to_string()))
+            .contains(&(session_id.clone(), scope.to_string()))
     }
 
     pub async fn register(&self, id: ApprovalId, entry: PendingApproval) {
@@ -77,14 +108,27 @@ impl ApprovalBroker {
         decision: ApprovalDecision,
     ) -> Option<PendingApproval> {
         let entry = self.pending.lock().await.remove(id)?;
-        // 每次问的都不一样，回答过一次不等于以后都不用问
-        if decision == ApprovalDecision::AllowSession && entry.questions.is_empty() {
-            self.session_allows
-                .lock()
-                .await
-                .insert((entry.session_id.clone(), entry.tool_name.clone()));
+        if let (ApprovalDecision::AllowSession, Some(scope)) = (decision, &entry.request.scope) {
+            self.session_allows.lock().await.insert((entry.session_id.clone(), scope.clone()));
         }
         Some(entry)
+    }
+}
+
+#[cfg(test)]
+impl ApprovalBroker {
+    pub async fn first_pending(&self) -> Option<ApprovalId> {
+        self.pending.lock().await.keys().next().cloned()
+    }
+}
+
+#[cfg(test)]
+impl PendingApproval {
+    /// 不经过界面，直接答复。返回等着批准的方案
+    pub fn answer(self, reply: ApprovalReply) -> Plan {
+        let ApprovalReply { decision, feedback, access_mode, .. } = reply;
+        let _ = self.tx.send(Resolution { decision, questions: Vec::new(), feedback, access_mode });
+        self.request.plan.unwrap_or_default()
     }
 }
 
@@ -94,8 +138,32 @@ pub struct TurnRunner {
     bus: EventBus,
     adapters: Arc<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
     active_turns: Arc<Mutex<HashMap<SessionId, ActiveTurnHandle>>>,
-    running_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    loops: Arc<Mutex<HashMap<SessionId, SessionLoop>>>,
     pub approvals: ApprovalBroker,
+}
+
+/// 一个任务正在运转的调度循环
+#[derive(Default)]
+struct SessionLoop {
+    /// 有新消息排进来了，或者用户换了设置
+    wake: Arc<Notify>,
+    /// 没有轮次在执行，只是在等后台的命令。用它让命令停下，停好之后收到的那一头会关闭
+    stop_background: Option<oneshot::Sender<oneshot::Sender<()>>>,
+}
+
+/// 说完了、但后台还有命令在跑的一轮。命令结束后 Agent 接着说的话也算在它里面
+struct Parked {
+    turn: StartedTurn,
+    live: Box<dyn LiveAgent>,
+}
+
+/// 执行中的一轮
+struct StartedTurn {
+    session_id: SessionId,
+    turn_id: TurnId,
+    workdir: PathBuf,
+    checkpoint: Option<String>,
+    emitter: TurnEmitter,
 }
 
 impl TurnRunner {
@@ -114,7 +182,7 @@ impl TurnRunner {
             bus,
             adapters: Arc::new(adapters),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
-            running_sessions: Arc::new(Mutex::new(HashSet::new())),
+            loops: Arc::new(Mutex::new(HashMap::new())),
             approvals: ApprovalBroker::default(),
         }
     }
@@ -211,8 +279,21 @@ impl TurnRunner {
         })
     }
 
+    /// 有轮次在执行或排队。只剩后台的命令还在跑时不算
     pub async fn is_session_busy(&self, session_id: &SessionId) -> bool {
-        self.running_sessions.lock().await.contains(session_id)
+        self.loops.lock().await.get(session_id).is_some_and(|looping| looping.stop_background.is_none())
+    }
+
+    /// 停掉回复说完之后还留在后台的命令，全部退出后才返回。有轮次在执行时什么也不做
+    pub async fn stop_background(&self, session_id: &SessionId) {
+        let stop = self.loops.lock().await.get_mut(session_id).and_then(|looping| looping.stop_background.take());
+        let Some(stop) = stop else {
+            return;
+        };
+        let (stopped_tx, stopped_rx) = oneshot::channel();
+        // 那边恰好在忙别的、没有收下，或者停好了，都会关闭这个通道
+        let _ = stop.send(stopped_tx);
+        let _ = stopped_rx.await;
     }
 
     /// 取消当前正在运行的 Turn（供 CancelTurn 与 SteerInterrupt 调用）
@@ -253,9 +334,9 @@ impl TurnRunner {
     pub async fn resolve_approval(
         &self,
         approval_id: ApprovalId,
-        decision: ApprovalDecision,
-        answers: Vec<String>,
+        reply: ApprovalReply,
     ) -> Result<()> {
+        let decision = reply.decision;
         if decision == ApprovalDecision::Pending {
             bail!("cannot resolve approval with pending decision");
         }
@@ -264,18 +345,26 @@ impl TurnRunner {
             bail!("approval request not found or already resolved");
         };
 
-        let mut questions = entry.questions;
-        for (question, answer) in questions.iter_mut().zip(answers) {
-            let answer = answer.trim();
-            question.answer = (!answer.is_empty()).then(|| answer.to_string());
+        let written = |text: String| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+        let mut request = entry.request;
+        for (question, answer) in request.questions.iter_mut().zip(reply.answers) {
+            question.answer = written(answer);
         }
-        let updated_payload = TimelineItemPayload::ApprovalRequest {
-            approval_id,
-            tool_name: entry.tool_name,
-            description: entry.description,
-            decision,
-            questions: questions.clone(),
-        };
+        let approved = decision != ApprovalDecision::Deny;
+        let feedback = reply.feedback.and_then(written).filter(|_| !approved);
+        let mut access_mode = None;
+        if let Some(plan) = &mut request.plan {
+            plan.feedback = feedback.clone();
+            access_mode = reply.access_mode.filter(|_| approved && plan.choose_mode);
+        }
+        // 批准了就不再是「计划」模式，之后的消息也按选的来
+        if let Some(mode) = &access_mode {
+            let (session_id, mode) = (entry.session_id.clone(), Some(mode.clone()));
+            if let Some(session) = self.db.update_session_config(session_id, None, None, mode).await? {
+                let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
+            }
+        }
+        let updated_payload = request.payload(approval_id, decision);
         self.db
             .update_timeline_payload(entry.item_id.clone(), updated_payload.clone())
             .await?;
@@ -314,57 +403,190 @@ impl TurnRunner {
         }
 
         // 唤醒挂起在 oneshot 上的 Adapter 任务
-        let _ = entry.tx.send(Resolution { decision, questions });
+        let _ = entry.tx.send(Resolution { decision, questions: request.questions, feedback, access_mode });
         Ok(())
     }
 
     /// 若该 Session 当前无运行循环，则拉起后台调度循环消费所有 Queued Turns
     pub async fn ensure_scheduled(&self, session_id: SessionId) {
-        {
-            let mut running = self.running_sessions.lock().await;
-            if !running.insert(session_id.clone()) {
+        let wake = {
+            let mut loops = self.loops.lock().await;
+            if let Some(looping) = loops.get(&session_id) {
+                looping.wake.notify_one();
                 return;
             }
-        }
+            let looping = SessionLoop::default();
+            let wake = looping.wake.clone();
+            loops.insert(session_id.clone(), looping);
+            wake
+        };
 
         let runner = self.clone();
         tokio::spawn(async move {
-            runner.run_session_loop(session_id).await;
+            runner.run_session_loop(session_id, wake).await;
         });
     }
 
-    async fn run_session_loop(&self, session_id: SessionId) {
+    async fn run_session_loop(&self, session_id: SessionId, wake: Arc<Notify>) {
+        let mut parked: Option<Parked> = None;
+        // 有人在等后台的命令停好；丢掉它就是告诉对方好了
+        let mut stopped: Option<oneshot::Sender<()>> = None;
         loop {
-            let next_turn = match self.db.next_queued_turn(session_id.clone()).await {
-                Ok(Some(t)) => t,
-                _ => break,
-            };
-
-            // 没能开始的那一轮还在队列里，接着循环只会不停地重试；等用户下次发消息时再说
-            let turn_id = next_turn.id.clone();
-            if let Err(e) = self.execute_single_turn(next_turn).await {
-                warn!("could not start turn {}: {e:#}", turn_id.as_str());
-                break;
+            let next_turn = self.db.next_queued_turn(session_id.clone()).await.ok().flatten();
+            if let Some(next_turn) = next_turn {
+                stopped = None;
+                let turn_id = next_turn.id.clone();
+                if let Err(e) = self.execute_single_turn(next_turn, &mut parked).await {
+                    // 没能开始的那一轮还在队列里，接着循环只会不停地重试；等用户下次发消息时再说
+                    warn!("could not start turn {}: {e:#}", turn_id.as_str());
+                    if let Some(parked) = parked {
+                        self.halt(parked).await;
+                    }
+                    self.leave(&session_id, true).await;
+                    return;
+                }
+            } else if let Some(waiting) = parked.take() {
+                (parked, stopped) = self.wait_in_background(waiting, &wake).await;
+            } else if self.leave(&session_id, false).await {
+                drop(stopped);
+                return;
             }
-        }
-
-        self.running_sessions.lock().await.remove(&session_id);
-        if let Ok(Some(idle_session)) = self
-            .db
-            .update_session_status(session_id, SessionStatus::Idle)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::SessionUpdated {
-                    session: idle_session,
-                })
-                .await;
         }
     }
 
-    /// 执行一轮。Agent 出错算这一轮失败，已经记进库里；返回错误只表示没能开始
-    async fn execute_single_turn(&self, turn: Turn) -> Result<()> {
+    /// 结束调度循环，任务空闲下来。正要结束时又有消息排进来的话返回 false；`give_up` 时不管有没有
+    async fn leave(&self, session_id: &SessionId, give_up: bool) -> bool {
+        // 全程拿着锁：新消息先入库、再来这里看有没有循环在跑，不会两头都落空
+        let mut loops = self.loops.lock().await;
+        if !give_up && matches!(self.db.next_queued_turn(session_id.clone()).await, Ok(Some(_))) {
+            return false;
+        }
+        self.set_session_status(session_id, SessionStatus::Idle).await;
+        loops.remove(session_id);
+        true
+    }
+
+    /// 没有要执行的轮次，等后台的命令。返回还要不要接着等，以及等着听「停好了」的人
+    async fn wait_in_background(
+        &self,
+        mut parked: Parked,
+        wake: &Notify,
+    ) -> (Option<Parked>, Option<oneshot::Sender<()>>) {
+        let session_id = parked.turn.session_id.clone();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        self.set_session_status(&session_id, SessionStatus::Idle).await;
+        self.offer_stop(&session_id, Some(stop_tx)).await;
+        let mut unsettled = true;
+        let next = loop {
+            // 用户可能换了设置，马上换给它。换的时候也能停下它
+            if std::mem::take(&mut unsettled) {
+                let session = self.db.get_session(session_id.clone()).await.ok().flatten();
+                let settled = tokio::select! {
+                    biased;
+                    stopped = &mut stop_rx => break (self.halt(parked).await, stopped.ok()),
+                    settled = async {
+                        match &session {
+                            Some(session) => parked.live.change_settings(session).await,
+                            None => Ok(()),
+                        }
+                    } => settled,
+                };
+                if let Err(e) = settled {
+                    warn!("could not change the settings of a running agent: {e:#}");
+                    let commands: String =
+                        parked.live.background().iter().map(|task| format!("「{}」", task.description)).collect();
+                    let emitter = parked.turn.emitter.clone();
+                    let next = self.halt(parked).await;
+                    let notice = format!(
+                        "访问模式没能换过去。为了不让 Agent 按原来的权限继续操作，已经停止了它和后台运行的{commands}。"
+                    );
+                    let _ = emitter.emit_notice("warn", notice).await;
+                    break (next, None);
+                }
+            }
+            // 只在等的时候可以被打断，等到了就处理完
+            let news = tokio::select! {
+                biased;
+                stopped = &mut stop_rx => break (self.halt(parked).await, stopped.ok()),
+                _ = wake.notified() => {
+                    if !matches!(self.db.next_queued_turn(session_id.clone()).await, Ok(None)) {
+                        break (Some(parked), None);
+                    }
+                    unsettled = true;
+                    continue;
+                }
+                news = parked.live.news() => news,
+            };
+            match news {
+                LiveNews::Background => parked.turn.emitter.report_background(parked.live.background()).await,
+                LiveNews::Speaking { ended } => {
+                    self.offer_stop(&session_id, None).await;
+                    // 先说后台的什么结束了，再变回「运行中」：界面靠它分出前面已经说完的部分
+                    if let Some(ended) = ended {
+                        let _ = parked.turn.emitter.emit_notice("background", ended).await;
+                    }
+                    break (self.follow_up(parked).await, None);
+                }
+                LiveNews::Exited => {
+                    parked.turn.emitter.report_background(Vec::new()).await;
+                    break (None, None);
+                }
+            }
+        };
+        self.offer_stop(&session_id, None).await;
+        next
+    }
+
+    /// 停掉留着的 CLI 和它的后台命令，没有要接着等的了
+    async fn halt(&self, parked: Parked) -> Option<Parked> {
+        parked.live.stop().await;
+        parked.turn.emitter.report_background(Vec::new()).await;
+        None
+    }
+
+    async fn offer_stop(&self, session_id: &SessionId, stop: Option<oneshot::Sender<oneshot::Sender<()>>>) {
+        if let Some(looping) = self.loops.lock().await.get_mut(session_id) {
+            looping.stop_background = stop;
+        }
+    }
+
+    /// 用户换了任务的设置：后台还留着 CLI 的话，马上换给它
+    pub async fn settings_changed(&self, session_id: &SessionId) {
+        if let Some(looping) = self.loops.lock().await.get(session_id) {
+            looping.wake.notify_one();
+        }
+    }
+
+    /// 后台的命令结束后，Agent 自己接着说。算在最近的一轮里，不一定是启动命令的那一轮
+    async fn follow_up(&self, parked: Parked) -> Option<Parked> {
+        let Parked { turn, live } = parked;
+        let cancel_rx = self.activate(&turn).await;
+        self.set_session_status(&turn.session_id, SessionStatus::Running).await;
+        if let Ok(Some(running)) = self.db.update_turn_status(turn.turn_id.clone(), TurnStatus::Running, None).await {
+            let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: running }).await;
+        }
+        let end = live.follow_up(&turn.emitter, cancel_rx.clone()).await;
+        self.finish(turn, end, &cancel_rx).await
+    }
+
+    async fn set_session_status(&self, session_id: &SessionId, status: SessionStatus) {
+        if let Ok(Some(session)) = self.db.update_session_status(session_id.clone(), status).await {
+            let _ = self.bus.emit(ServerEvent::SessionUpdated { session }).await;
+        }
+    }
+
+    /// 登记成正在执行的一轮：从现在起用户可以停下它
+    async fn activate(&self, turn: &StartedTurn) -> watch::Receiver<bool> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let handle = ActiveTurnHandle { turn_id: turn.turn_id.clone(), emitter: turn.emitter.clone(), cancel_tx };
+        self.active_turns.lock().await.insert(turn.session_id.clone(), handle);
+        cancel_rx
+    }
+
+    /// 执行一轮。Agent 出错算这一轮失败，已经记进库里；返回错误只表示没能开始。
+    ///
+    /// `parked` 是上一轮留下来、后台还有命令在跑的 CLI，尽量接着用它；这一轮留下来的也放在这里
+    async fn execute_single_turn(&self, turn: Turn, parked: &mut Option<Parked>) -> Result<()> {
         let session_id = turn.session_id.clone();
         let turn_id = turn.id.clone();
 
@@ -379,7 +601,6 @@ impl TurnRunner {
             .unwrap_or_else(|| PathBuf::from(&project.root_path));
 
         // 1. 先注册取消通道，再把这一轮从队列里领走：领走之后，用户随时都能停下它
-        let (cancel_tx, cancel_rx) = watch::channel(false);
         let emitter = TurnEmitter::new(
             self.db.clone(),
             self.bus.clone(),
@@ -387,14 +608,14 @@ impl TurnRunner {
             session_id.clone(),
             turn_id.clone(),
         );
-        self.active_turns.lock().await.insert(
-            session_id.clone(),
-            ActiveTurnHandle {
-                turn_id: turn_id.clone(),
-                emitter: emitter.clone(),
-                cancel_tx,
-            },
-        );
+        let mut started = StartedTurn {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            workdir: workdir.clone(),
+            checkpoint: None,
+            emitter: emitter.clone(),
+        };
+        let cancel_rx = self.activate(&started).await;
         let claimed = self.db.leave_queue(turn_id.clone(), TurnStatus::Running, None).await;
         let Ok(Some(running_turn)) = claimed else {
             self.active_turns.lock().await.remove(&session_id);
@@ -403,28 +624,18 @@ impl TurnRunner {
         };
 
         // 2. 告诉客户端 Session & Turn 开始运行
-        if let Ok(Some(running_sess)) = self
-            .db
-            .update_session_status(session_id.clone(), SessionStatus::Running)
-            .await
-        {
-            let _ = self
-                .bus
-                .emit(ServerEvent::SessionUpdated {
-                    session: running_sess,
-                })
-                .await;
-        }
+        self.set_session_status(&session_id, SessionStatus::Running).await;
         let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: running_turn }).await;
 
         // 3. Pre-turn Git Checkpoint，然后调度对应 Adapter
-        let checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
+        started.checkpoint = git::create_checkpoint(&workdir, turn_id.as_str()).await.ok().flatten();
         let _ = self
             .db
-            .update_turn_start(turn_id.clone(), checkpoint.clone(), session.provider_session_id.clone())
+            .update_turn_start(turn_id.clone(), started.checkpoint.clone(), session.provider_session_id.clone())
             .await;
 
-        let run_res = if *cancel_rx.borrow() {
+        let mut live = parked.take().map(|parked| parked.live);
+        let end = if *cancel_rx.borrow() {
             Err(anyhow::anyhow!("cancelled before the agent started"))
         } else if !workdir.is_dir() {
             Err(anyhow::anyhow!("找不到工作目录 {}。它可能被移动、改名或删除了", workdir.display()))
@@ -440,60 +651,80 @@ impl TurnRunner {
                 access_mode: session.access_mode.clone(),
                 provider_session_id: session.provider_session_id.clone(),
             };
-            adapter.run_turn(ctx, emitter.clone(), cancel_rx.clone()).await
+            let handed_over = match live.take() {
+                Some(live) => live.next_turn(&ctx, &emitter, cancel_rx.clone()).await,
+                None => Ok(None),
+            };
+            match handed_over {
+                Ok(Some(end)) => Ok(end),
+                Ok(None) => adapter.run_turn(ctx, emitter.clone(), cancel_rx.clone()).await,
+                Err(e) => Err(e),
+            }
         } else {
             Err(anyhow::anyhow!("这个任务使用的 Agent 已不受支持，请新建一个任务"))
         };
+        if let Some(live) = live {
+            live.stop().await;
+        }
+        *parked = self.finish(started, end, &cancel_rx).await;
+        Ok(())
+    }
+
+    /// 这一轮说完了：记下结果和改动。后台还有命令在跑的话，返回留着的 CLI
+    async fn finish(
+        &self,
+        turn: StartedTurn,
+        end: Result<TurnEnd>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Option<Parked> {
+        let StartedTurn { session_id, turn_id, workdir, checkpoint, emitter } = &turn;
+        let TurnEnd { error, live } =
+            end.unwrap_or_else(|error| TurnEnd { error: Some(error), live: None });
+        if live.is_none() {
+            emitter.report_background(Vec::new()).await;
+        }
 
         // 先存下来再移出，中间不会有既不在内存、也还没进库的时候
         emitter.finalize_open_text().await;
-        self.active_turns.lock().await.remove(&session_id);
+        self.active_turns.lock().await.remove(session_id);
 
-        let final_status = match run_res {
-            Ok(()) => TurnStatus::Completed,
-            Err(e) => {
-                if *cancel_rx.borrow() {
-                    TurnStatus::Cancelled
-                } else {
-                    warn!("turn {} failed: {e:#}", turn_id.as_str());
-                    let _ = emitter.emit_notice("error", format!("{e:#}")).await;
-                    TurnStatus::Failed
-                }
+        let final_status = match error {
+            None => TurnStatus::Completed,
+            Some(_) if *cancel_rx.borrow() => TurnStatus::Cancelled,
+            Some(e) => {
+                warn!("turn {} failed: {e:#}", turn_id.as_str());
+                let _ = emitter.emit_notice("error", format!("{e:#}")).await;
+                TurnStatus::Failed
             }
         };
 
         // 统计改动要花一点时间，不算进这一轮的用时
         let finished_at_ms = now_ms();
-        if let Some(checkpoint) = &checkpoint {
-            match git::finish_turn(&workdir, checkpoint, turn_id.as_str()).await {
-                Ok(Some(changes)) => {
+        if let Some(checkpoint) = checkpoint {
+            match git::finish_turn(workdir, checkpoint, turn_id.as_str()).await {
+                // 没有改动也要记下：接着说的时候可能把之前的改动撤掉了
+                Ok(changes) => {
                     let _ = self.db.update_turn_changes(turn_id.clone(), changes).await;
                 }
-                Ok(None) => {}
                 // 只是少了改动统计，不影响这一轮的结果
                 Err(e) => warn!("could not record what turn {} changed: {e:#}", turn_id.as_str()),
             }
         }
 
-        if let Ok(Some(done_turn)) = self
-            .db
-            .update_turn_status(turn_id, final_status, Some(finished_at_ms))
-            .await
+        if let Ok(Some(done_turn)) =
+            self.db.update_turn_status(turn_id.clone(), final_status, Some(finished_at_ms)).await
         {
-            let _ = self
-                .bus
-                .emit(ServerEvent::TurnUpdated { turn: done_turn })
-                .await;
+            let _ = self.bus.emit(ServerEvent::TurnUpdated { turn: done_turn }).await;
         }
-        Ok(())
+        live.map(|live| Parked { turn, live })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use agent_protocol::{
-        DiffScope, Project, ProjectId, RpcMethod, RpcResponseData, RpcResult, Session, SubmitMode,
-        DIFF_NO_CHECKPOINT, QUESTION_TOOL,
+        BackgroundKind, BackgroundTask, DiffScope, Project, ProjectId, RpcMethod, RpcResponseData, RpcResult, Session, SubmitMode,
+        DIFF_NO_CHECKPOINT, PLAN_TOOL, QUESTION_TOOL,
     };
     use async_trait::async_trait;
 
@@ -532,7 +763,8 @@ mod tests {
             ctx: AdapterContext,
             emitter: TurnEmitter,
             mut cancel: watch::Receiver<bool>,
-        ) -> Result<()> {
+        ) -> Result<TurnEnd> {
+            let mut end = TurnEnd::default();
             let id = ctx.provider_session_id.clone().unwrap_or_else(|| ItemId::new().0);
             let mut log = std::fs::read_to_string(self.log(&id)).unwrap_or_default();
             let heard: Vec<String> = log
@@ -560,7 +792,7 @@ mod tests {
                     Some((file, text)) => std::fs::write(ctx.workdir.join(file), format!("{text}\n"))?,
                     None if line == "失败" => bail!("boom"),
                     None if line == "同时确认两处" => {
-                        let ask = |tool: &'static str| emitter.request_approval(tool, "", cancel.clone());
+                        let ask = |tool: &'static str| emitter.request_approval(tool, tool, "", cancel.clone());
                         let (a, b) = tokio::join!(ask("Bash"), ask("Write"));
                         let text = format!("{:?} {:?}", a?, b?);
                         emitter.start_assistant_text(text, false).await?;
@@ -571,6 +803,17 @@ mod tests {
                         let answered = emitter.ask_questions(QUESTION_TOOL, asked, cancel.clone()).await?;
                         let answers: Vec<_> = answered.iter().map(|q| q.answer.as_deref().unwrap_or("没答")).collect();
                         emitter.start_assistant_text(answers.join("、"), false).await?;
+                    }
+                    None if line == "做方案" => {
+                        let plan = Plan { text: "先这样".into(), choose_mode: true, feedback: None };
+                        let answer = emitter.ask_for_plan(PLAN_TOOL, plan, cancel.clone()).await?;
+                        let text = format!("{:?} {:?} {:?}", answer.decision, answer.access_mode, answer.feedback);
+                        emitter.start_assistant_text(text, false).await?;
+                    }
+                    None if line.starts_with("后台 ") => {
+                        let live = FakeLive { dir: self.logs.clone(), name: line["后台 ".len()..].into(), ended: false };
+                        emitter.report_background(live.background()).await;
+                        end.live = Some(Box::new(live));
                     }
                     None if line == "记得什么" => {
                         emitter.start_assistant_text(heard.join("、"), false).await?;
@@ -590,12 +833,93 @@ mod tests {
                     None => {}
                 }
             }
-            Ok(())
+            Ok(end)
         }
 
         fn session_log(&self, id: &str) -> Option<SessionLog> {
             let path = self.log(id);
             path.exists().then_some(SessionLog { path, id_keys: &["sessionId"] })
+        }
+    }
+
+    /// 留着一条后台命令的 Agent。测试在 `dir` 里放文件来告诉它命令怎么了
+    struct FakeLive {
+        dir: PathBuf,
+        name: String,
+        ended: bool,
+    }
+
+    impl FakeLive {
+        fn file(&self, what: &str) -> PathBuf {
+            self.dir.join(format!("{what}-{}", self.name))
+        }
+    }
+
+    #[async_trait]
+    impl LiveAgent for FakeLive {
+        fn background(&self) -> Vec<BackgroundTask> {
+            let task = BackgroundTask {
+                id: self.name.clone(),
+                kind: BackgroundKind::Command,
+                description: self.name.clone(),
+            };
+            if self.ended { Vec::new() } else { vec![task] }
+        }
+
+        async fn news(&mut self) -> LiveNews {
+            if self.ended {
+                return LiveNews::Speaking { ended: Some(format!("{} 结束", self.name)) };
+            }
+            loop {
+                if self.file("quit").exists() {
+                    return LiveNews::Exited;
+                }
+                if std::fs::remove_file(self.file("done")).is_ok() {
+                    self.ended = true;
+                    return LiveNews::Background;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn change_settings(&mut self, session: &Session) -> Result<()> {
+            match session.access_mode.as_str() {
+                "refused" => bail!("no"),
+                "slow" => tokio::time::sleep(std::time::Duration::from_secs(60)).await,
+                _ => {}
+            }
+            std::fs::write(self.file("mode"), &session.access_mode)?;
+            Ok(())
+        }
+
+        async fn follow_up(self: Box<Self>, emitter: &TurnEmitter, _: watch::Receiver<bool>) -> Result<TurnEnd> {
+            while self.file("hold").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            emitter.start_assistant_text(format!("{} 好了", self.name), false).await?;
+            // 命令的名字里写着它要删掉哪个文件
+            if let Some((_, file)) = self.name.split_once(" 删 ") {
+                std::fs::remove_file(self.dir.parent().unwrap().join("repo").join(file))?;
+            }
+            Ok(TurnEnd::default())
+        }
+
+        async fn next_turn(
+            self: Box<Self>,
+            ctx: &AdapterContext,
+            emitter: &TurnEmitter,
+            _: watch::Receiver<bool>,
+        ) -> Result<Option<TurnEnd>> {
+            if ctx.prompt.contains('=') {
+                self.stop().await;
+                return Ok(None);
+            }
+            emitter.start_assistant_text(format!("接手：{}", ctx.prompt), false).await?;
+            Ok(Some(TurnEnd { error: None, live: Some(self) }))
+        }
+
+        async fn stop(self: Box<Self>) {
+            std::fs::write(self.file("stopped"), "").unwrap();
         }
     }
 
@@ -634,7 +958,8 @@ mod tests {
             root_path: dir.to_string_lossy().into(),
             created_at_ms: 1,
         };
-        state.db.insert_project(project.clone()).await.unwrap();
+        // 登记过的文件夹用原来那个项目
+        let project = state.db.insert_project(project).await.unwrap();
         let create = RpcMethod::CreateSession {
             project_id: project.id,
             title: None,
@@ -864,7 +1189,7 @@ mod tests {
         let ids: Vec<ApprovalId> = state.runner.approvals.pending.lock().await.keys().cloned().collect();
         let answer = |id: &ApprovalId| {
             let decision = ApprovalDecision::AllowOnce;
-            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), decision, answers: vec![] })
+            call(&state, RpcMethod::ResolveApproval { approval_id: id.clone(), reply: decision.into() })
         };
 
         answer(&ids[0]).await;
@@ -901,7 +1226,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             };
             let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
-            call(&state, RpcMethod::ResolveApproval { approval_id, decision, answers }).await;
+            let reply = ApprovalReply { answers, ..decision.into() };
+            call(&state, RpcMethod::ResolveApproval { approval_id, reply }).await;
             wait_until_idle(&state, &session).await;
 
             let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
@@ -927,6 +1253,325 @@ mod tests {
         let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
         assert_eq!(turns.last().unwrap().status, TurnStatus::Cancelled);
         assert_eq!(texts(&items, &turn), (vec![], false));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approving_a_plan_takes_the_task_out_of_plan_mode() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let before = session.access_mode.clone();
+
+        // 退回时意见交给 Agent，模式不变；批准时按选的来。批准时写的意见、退回时选的模式都不算数
+        let reply = |decision: ApprovalDecision, feedback: &str| ApprovalReply {
+            feedback: Some(feedback.into()),
+            access_mode: Some("acceptEdits".into()),
+            ..decision.into()
+        };
+        let cases = [
+            (reply(ApprovalDecision::Deny, " 先写测试 "), "Deny None Some(\"先写测试\")", before.as_str()),
+            (reply(ApprovalDecision::Deny, " "), "Deny None None", before.as_str()),
+            (reply(ApprovalDecision::AllowSession, "x"), "AllowSession Some(\"acceptEdits\") None", "acceptEdits"),
+        ];
+        for (reply, heard, mode) in cases {
+            let feedback = reply.feedback.clone().filter(|_| reply.decision == ApprovalDecision::Deny);
+            let turn = submit(&state, &session, "做方案").await;
+            let approval_id = loop {
+                if let Some(id) = state.runner.approvals.pending.lock().await.keys().next() {
+                    break id.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            call(&state, RpcMethod::ResolveApproval { approval_id, reply }).await;
+            wait_until_idle(&state, &session).await;
+
+            let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            assert_eq!(texts(&items, &turn), (vec![heard.into()], false));
+            let now = state.db.get_session(session.id.clone()).await.unwrap().unwrap();
+            assert_eq!(now.access_mode, mode);
+            // 方案和意见都留在对话里
+            let plan = items.iter().find_map(|item| match &item.payload {
+                TimelineItemPayload::ApprovalRequest { plan, .. } if item.turn_id == turn.id => plan.clone(),
+                _ => None,
+            });
+            let plan = plan.unwrap();
+            let feedback = feedback.map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+            assert_eq!((plan.text.as_str(), plan.feedback), ("先这样", feedback));
+        }
+
+        // 回退掉批准过方案的那一轮，就回到「计划」模式；没有批准过的不影响现在的模式
+        let last = submit(&state, &session, "看看就行").await;
+        wait_until_idle(&state, &session).await;
+        let (turns, _) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        for (turn_id, mode) in [(last.id, "acceptEdits"), (turns[2].id.clone(), "plan")] {
+            let rewind = RpcMethod::RewindToTurn { session_id: session.id.clone(), turn_id, despite_others: false };
+            call(&state, rewind).await;
+            assert_eq!(state.db.get_session(session.id.clone()).await.unwrap().unwrap().access_mode, mode);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_command_left_running_does_not_hold_the_task_up() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let now = || async { state.db.get_session(session.id.clone()).await.unwrap().unwrap() };
+        let running = || async {
+            let tasks = now().await.background;
+            tasks.into_iter().map(|task| task.description).collect::<Vec<_>>()
+        };
+        let stopped = |name: &str| base.join(format!("agent/stopped-{name}")).exists();
+
+        // 命令还在跑，这一轮已经完成，任务空闲
+        let first = submit(&state, &session, "后台 server").await;
+        wait_until_idle(&state, &session).await;
+        while now().await.status != SessionStatus::Idle {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let turn = state.db.get_turn(first.id.clone()).await.unwrap().unwrap();
+        assert_eq!((turn.status, turn.finished_at_ms.is_some()), (TurnStatus::Completed, true));
+        assert_eq!(running().await, ["server"]);
+
+        // 之后的消息马上就有答复，由原来那个 CLI 接着处理，命令还在
+        for prompt in ["一", "二"] {
+            let turn = submit(&state, &session, prompt).await;
+            wait_until_idle(&state, &session).await;
+            let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+            assert_eq!(texts(&items, &turn), (vec![format!("接手：{prompt}")], false));
+            assert_eq!(running().await, ["server"]);
+        }
+
+        // 它接不了的，停掉它另起一个
+        submit(&state, &session, "a.txt=1").await;
+        wait_until_idle(&state, &session).await;
+        assert!(stopped("server") && base.join("a.txt").exists());
+        assert_eq!(running().await, [""; 0]);
+
+        // 用户停掉命令：返回时已经停好了
+        submit(&state, &session, "后台 watch").await;
+        wait_until_idle(&state, &session).await;
+        let stop = RpcMethod::StopBackground { session_id: session.id.clone() };
+        call(&state, stop.clone()).await;
+        assert!(stopped("watch"));
+        assert_eq!(running().await, [""; 0]);
+        assert!(state.runner.loops.lock().await.is_empty());
+        // 没有可停的也没关系
+        call(&state, stop).await;
+
+        // 命令所在的 CLI 自己退出了
+        submit(&state, &session, "后台 crash").await;
+        wait_until_idle(&state, &session).await;
+        std::fs::write(base.join("agent/quit-crash"), "").unwrap();
+        while !state.runner.loops.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(running().await, [""; 0]);
+
+        // 移除任务时一起停掉
+        submit(&state, &session, "后台 last").await;
+        wait_until_idle(&state, &session).await;
+        call(&state, RpcMethod::DeleteSession { session_id: session.id.clone() }).await;
+        assert!(stopped("last"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_left_running_after_the_daemon_starts_again() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let before = start_daemon(&base);
+        let session = new_session(&before, &base).await;
+        submit(&before, &session, "后台 server").await;
+        wait_until_idle(&before, &session).await;
+        let last_seq = before.db.current_seq().await.unwrap();
+
+        // 那一轮早就做完了，不用收尾；留在后台的跟着原来的 daemon 一起没了
+        let after = start_daemon(&base);
+        assert_eq!(after.runner.close_unfinished().await.unwrap(), 0);
+        let now = after.db.get_session(session.id.clone()).await.unwrap().unwrap();
+        assert_eq!((now.background.len(), now.status), (0, SessionStatus::Idle));
+        let missed = after.db.replay_events_since(last_seq, 100).await.unwrap();
+        assert!(missed.iter().any(|e| matches!(&e.event, ServerEvent::SessionUpdated { session } if session.background.is_empty())));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `base` 下的一个空 Git 仓库
+    fn new_repo(base: &Path) -> PathBuf {
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status();
+        assert!(init.unwrap().success());
+        repo
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_says_once_its_command_ends_belongs_to_the_same_turn() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let state = start_daemon(&{ new_repo(&base); base.clone() });
+        let session = new_session(&state, &base.join("repo")).await;
+        let turn = submit(&state, &session, "b.txt=1\n后台 build").await;
+        wait_until_idle(&state, &session).await;
+        let done = state.db.get_turn(turn.id.clone()).await.unwrap().unwrap();
+        assert_eq!((done.status, done.changes.unwrap().file_count), (TurnStatus::Completed, 1));
+
+        // 命令结束，Agent 接着说：那一轮重新运行起来，这时来的消息排队
+        let agent = base.join("agent");
+        let last_seq = state.db.current_seq().await.unwrap();
+        std::fs::write(agent.join("hold-build"), "").unwrap();
+        std::fs::write(agent.join("done-build"), "").unwrap();
+        loop {
+            let again = state.db.get_turn(turn.id.clone()).await.unwrap().unwrap();
+            if again.status == TurnStatus::Running {
+                assert_eq!(again.finished_at_ms, None);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(state.runner.is_session_busy(&session.id).await);
+        // 正在说话，停后台的命令不起作用
+        call(&state, RpcMethod::StopBackground { session_id: session.id.clone() }).await;
+        let next = submit(&state, &session, "看看就行").await;
+        assert_eq!(state.db.get_turn(next.id.clone()).await.unwrap().unwrap().status, TurnStatus::Queued);
+        std::fs::write(base.join("repo/later.txt"), "1\n").unwrap();
+        std::fs::remove_file(agent.join("hold-build")).unwrap();
+        wait_until_idle(&state, &session).await;
+
+        let (turns, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        assert!(turns.iter().all(|turn| turn.status == TurnStatus::Completed));
+        assert_eq!(texts(&items, &turn), (vec!["build 结束".into(), "build 好了".into()], false));
+        // 先说什么结束了，再变回「运行中」
+        let events = state.db.replay_events_since(last_seq, 100).await.unwrap();
+        let at = |found: &dyn Fn(&ServerEvent) -> bool| events.iter().position(|e| found(&e.event)).unwrap();
+        let notice = at(&|event| matches!(event, ServerEvent::TimelineItemAdded { item }
+            if matches!(&item.payload, TimelineItemPayload::SystemNotice { level, .. } if level == "background")));
+        let resumed = at(&|event| matches!(event, ServerEvent::TurnUpdated { turn } if turn.status == TurnStatus::Running));
+        assert!(notice < resumed);
+        // 接着做的改动也算进去
+        assert_eq!(turns[0].changes.as_ref().unwrap().file_count, 2);
+        assert_eq!(state.db.get_session(session.id.clone()).await.unwrap().unwrap().background, []);
+
+        // 回退之前先停掉命令
+        submit(&state, &session, "后台 server").await;
+        wait_until_idle(&state, &session).await;
+        let rewind =
+            RpcMethod::RewindToTurn { session_id: session.id.clone(), turn_id: turn.id.clone(), despite_others: false };
+        call(&state, rewind).await;
+        assert!(agent.join("stopped-server").exists() && !base.join("repo/b.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_can_take_back_what_the_turn_changed() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let state = start_daemon(&{ new_repo(&base); base.clone() });
+        let session = new_session(&state, &base.join("repo")).await;
+        let turn = submit(&state, &session, "b.txt=1\n后台 x 删 b.txt").await;
+        wait_until_idle(&state, &session).await;
+        let changes = || async { state.db.get_turn(turn.id.clone()).await.unwrap().unwrap().changes };
+        assert_eq!(changes().await.unwrap().file_count, 1);
+        std::fs::write(base.join("agent/done-x 删 b.txt"), "").unwrap();
+        while !state.runner.loops.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(changes().await, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_settings_apply_while_only_a_command_is_running() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &base).await;
+        let turn = submit(&state, &session, "后台 server").await;
+        wait_until_idle(&state, &session).await;
+        let switch = |mode: &str| RpcMethod::UpdateSessionConfig {
+            session_id: session.id.clone(),
+            model: None,
+            reasoning_effort: None,
+            access_mode: Some(mode.into()),
+        };
+        call(&state, switch("plan")).await;
+        while std::fs::read_to_string(base.join("agent/mode-server")).unwrap_or_default() != "plan" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!base.join("agent/stopped-server").exists());
+
+        // 换不过去：不能让它带着原来的权限留着，要告诉用户
+        call(&state, switch("refused")).await;
+        while !state.runner.loops.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(base.join("agent/stopped-server").exists());
+        let (_, items) = state.db.get_session_timeline(session.id.clone()).await.unwrap();
+        let said = texts(&items, &turn).0;
+        assert!(said.len() == 1 && said[0].starts_with("访问模式没能换过去"), "{said:?}");
+        let now = || async { state.db.get_session(session.id.clone()).await.unwrap().unwrap() };
+        assert_eq!((now().await.background.len(), now().await.status), (0, SessionStatus::Idle));
+
+        // 换的时候要等一会儿：这时也能停
+        call(&state, switch("manual")).await;
+        submit(&state, &session, "后台 watch").await;
+        wait_until_idle(&state, &session).await;
+        while now().await.background.is_empty() || state.runner.is_session_busy(&session.id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        call(&state, switch("slow")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!state.runner.is_session_busy(&session.id).await);
+        call(&state, RpcMethod::StopBackground { session_id: session.id.clone() }).await;
+        assert!(base.join("agent/stopped-watch").exists());
+        assert_eq!(now().await.background.len(), 0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rewind_does_not_undo_what_another_task_is_doing() {
+        let base = std::env::temp_dir().join(format!("orch-runner-{}", TurnId::new().as_str()));
+        let repo = new_repo(&base);
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        let state = start_daemon(&base);
+        let session = new_session(&state, &repo).await;
+        let turn = submit(&state, &session, "a.txt=1").await;
+        wait_until_idle(&state, &session).await;
+        let rewind = |turn: &Turn, despite_others: bool| {
+            let session_id = turn.session_id.clone();
+            dispatch(state.clone(), RpcMethod::RewindToTurn { session_id, turn_id: turn.id.clone(), despite_others })
+        };
+
+        // 另一个项目就在这个文件夹里面，它的任务正在跑；还有一个留着后台命令，但没有在做事
+        let nested = new_session(&state, &repo.join("web")).await;
+        let busy = submit(&state, &nested, "说到一半").await;
+        wait_for_event(&state, "一半\",\"offset").await;
+        let idle = new_session(&state, &repo).await;
+        submit(&state, &idle, "后台 server").await;
+        wait_until_idle(&state, &idle).await;
+
+        let RpcResult::Err { error } = rewind(&turn, false).await else { panic!("rewound") };
+        assert!(error.message.contains("「说到一半」") && !error.message.contains("server"), "{}", error.message);
+        assert!(repo.join("a.txt").exists());
+
+        // 旁边的文件夹互不相干；没有检查点的轮次不动文件，也不用拦
+        let aside = base.join("aside");
+        std::fs::create_dir_all(&aside).unwrap();
+        let elsewhere = new_session(&state, &aside).await;
+        let plain = submit(&state, &elsewhere, "看看就行").await;
+        wait_until_idle(&state, &elsewhere).await;
+        assert!(matches!(rewind(&plain, false).await, RpcResult::Ok { .. }));
+
+        // 用户知道了仍然要回退
+        assert!(matches!(rewind(&turn, true).await, RpcResult::Ok { .. }));
+        assert!(!repo.join("a.txt").exists());
+        // 那个任务停下之后就不再拦了
+        let again = submit(&state, &session, "a.txt=1").await;
+        wait_until_idle(&state, &session).await;
+        assert!(state.runner.cancel_active_turn(&nested.id, Some(&busy.id)).await);
+        wait_until_idle(&state, &nested).await;
+        assert!(matches!(rewind(&again, false).await, RpcResult::Ok { .. }));
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1039,6 +1684,7 @@ mod tests {
             let method = RpcMethod::RewindToTurn {
                 session_id: session.id.clone(),
                 turn_id: turn.id.clone(),
+                despite_others: false,
             };
             async {
                 let RpcResponseData::Timeline { turns, agent_memory, .. } = call(&state, method).await
@@ -1118,6 +1764,7 @@ mod tests {
             let method = RpcMethod::RewindToTurn {
                 session_id: session.id.clone(),
                 turn_id: turn.id.clone(),
+                despite_others: false,
             };
             async { call(&state, method).await }
         };

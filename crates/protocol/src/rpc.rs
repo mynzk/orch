@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::EventEnvelope;
 use crate::models::{
-    AgentMemory, ApprovalDecision, ApprovalId, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
+    AgentMemory, ApprovalId, ApprovalReply, CommandInfo, DiffFile, DiffScope, Project, ProjectId, ProviderId,
     ProviderInfo, Session, SessionId, TimelineItem, Turn, TurnId,
 };
 
@@ -128,14 +128,19 @@ pub enum RpcMethod {
     },
     ResolveApproval {
         approval_id: ApprovalId,
-        decision: ApprovalDecision,
-        /// Agent 提问时，按顺序对每个问题的回答；空串表示这个没有答
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        answers: Vec<String>,
+        #[serde(flatten)]
+        reply: ApprovalReply,
+    },
+    /// 停掉 Agent 留在后台的命令。任务正在执行时不起作用，那时要停止的是这一轮
+    StopBackground {
+        session_id: SessionId,
     },
     RewindToTurn {
         session_id: SessionId,
         turn_id: TurnId,
+        /// 用户知道同一个文件夹里还有别的任务在改文件，仍然要回退。否则遇到这种情况会报错
+        #[serde(default)]
+        despite_others: bool,
     },
 }
 

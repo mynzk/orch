@@ -3,6 +3,7 @@ mod ask;
 mod command_menu;
 mod context_meter;
 mod drafts;
+mod plan;
 mod question_rail;
 mod transcript;
 
@@ -14,7 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, DeltaField, DiffLineKind, ItemId, ModelInfo, Project, ProjectId, ProviderId,
+    ApprovalDecision, ApprovalId, ApprovalReply, DeltaField, DiffLineKind, ItemId, ModelInfo, Project, ProjectId, ProviderId,
     ProviderInfo, Session, SessionId, SessionStatus, SubmitMode, TimelineItem,
     TimelineItemPayload, ToolStatus, Turn, TurnChanges, TurnId, TurnStatus,
 };
@@ -37,7 +38,8 @@ use self::activity::EditDiff;
 use self::ask::AnswerForm;
 use self::command_menu::CommandMenu;
 use self::drafts::{Draft, Saving};
-use self::transcript::{format_duration, now_ms};
+use self::plan::PlanForm;
+use self::transcript::{format_duration, now_ms, Segment};
 use crate::bridge::CoalescedDelta;
 use crate::panes::model_picker::{ModelEntry, ModelKey, ModelPicker, ModelPickerEvent, NO_AGENT};
 
@@ -346,10 +348,10 @@ pub enum TimelineEvent {
     },
     ResolveApproval {
         approval_id: ApprovalId,
-        decision: ApprovalDecision,
-        /// Agent 提问时，按顺序对每个问题的回答；空串表示没答
-        answers: Vec<String>,
+        reply: ApprovalReply,
     },
+    /// 停掉 Agent 留在后台的命令
+    StopBackground(SessionId),
     /// 把一条排队的消息拿掉。要修改的话，拿掉之后把 `edit` 放回输入框
     TakeFromQueue {
         session_id: SessionId,
@@ -377,8 +379,9 @@ pub struct TimelinePane {
     /// 用户点过的活动组（以组里第一项为准）和其中的单步：展开还是收起。没点过的按默认
     toggled: HashMap<ItemId, bool>,
     row_toggled: HashMap<ItemId, bool>,
-    /// 展开了过程的轮次；列出了全部改动文件的轮次
+    /// 用户展开了过程的轮次；说完时用户正往上翻着看，所以没有收起来的那些段；列出了全部改动文件的轮次
     open_turns: HashSet<TurnId>,
+    kept_open: HashSet<Segment>,
     open_changes: HashSet<TurnId>,
     /// 展开的详情各自滚到哪里
     detail_scrolls: RefCell<HashMap<ItemId, ScrollHandle>>,
@@ -409,6 +412,10 @@ pub struct TimelinePane {
     submit_when_saved: Option<SubmitMode>,
     /// 正在填的对 Agent 提问的回答
     answer_forms: HashMap<ApprovalId, AnswerForm>,
+    /// 正在写的对方案的意见
+    plan_forms: HashMap<ApprovalId, PlanForm>,
+    /// 正在停掉哪个任务留在后台的命令
+    stopping_background: Option<SessionId>,
     /// 对话为什么没有加载出来
     load_error: Option<SharedString>,
     /// 随消息发出过、又放回输入框的图片。那条消息也许其实已经送到，所以不能删它们的文件
@@ -511,6 +518,7 @@ impl TimelinePane {
             toggled: HashMap::new(),
             row_toggled: HashMap::new(),
             open_turns: HashSet::new(),
+            kept_open: HashSet::new(),
             open_changes: HashSet::new(),
             detail_scrolls: RefCell::default(),
             edit_diffs: RefCell::default(),
@@ -528,6 +536,8 @@ impl TimelinePane {
             saves: 0,
             submit_when_saved: None,
             answer_forms: HashMap::new(),
+            plan_forms: HashMap::new(),
+            stopping_background: None,
             load_error: None,
             sent_attachments: HashSet::new(),
             attachments_dir,
@@ -717,6 +727,7 @@ impl TimelinePane {
             self.toggled.clear();
             self.row_toggled.clear();
             self.open_turns.clear();
+            self.kept_open.clear();
             self.open_changes.clear();
             self.detail_scrolls.get_mut().clear();
             self.switch_draft(session.as_ref().map(|s| &s.id), cx);
@@ -750,6 +761,9 @@ impl TimelinePane {
     }
 
     pub fn update_session_meta(&mut self, session: Session, cx: &mut Context<Self>) {
+        if session.background.is_empty() {
+            self.stopping_background.take_if(|stopping| *stopping == session.id);
+        }
         if self.session.as_ref().map(|s| &s.id) == Some(&session.id) {
             self.session = Some(session);
             self.needs_select_sync = true;
@@ -1018,6 +1032,11 @@ impl TimelinePane {
     }
 
     /// 正在显示哪个任务；None 表示「新建任务」页
+    /// 眼前这个任务的各轮，从早到晚
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
+    }
+
     pub fn shown_session(&self) -> Option<&SessionId> {
         self.session.as_ref().map(|s| &s.id)
     }
@@ -1473,6 +1492,7 @@ impl TimelinePane {
         column()
             .pb_3()
             .gap_2()
+            .children(self.render_background(is_running, cx))
             .child(self.with_command_menu(card, window, cx))
             .child(self.render_footer(is_running, cx))
     }
@@ -1485,6 +1505,7 @@ impl Render for TimelinePane {
         }
         self.restore_draft(window, cx);
         self.sync_answer_forms(window, cx);
+        self.sync_plan_forms(window, cx);
         let composer = self.render_composer(window, cx);
         let root = v_flex().flex_1().min_w_0().h_full();
 
@@ -1623,6 +1644,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
+            background: Vec::new(),
         }
     }
 

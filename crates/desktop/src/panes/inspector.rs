@@ -1513,6 +1513,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
+            background: Vec::new(),
         };
         let refresh = format!("RefreshDiff({:?})", session.id);
         let files = vec![file("a.rs", &[(DiffLineKind::Added, "+one")])];

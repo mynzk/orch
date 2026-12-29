@@ -1,5 +1,6 @@
 //! Agent 的一步活动（思考、运行命令、读写文件……）怎么归类、怎么用一句话说清楚。
 //! 这里只整理文字，怎么画在 `transcript.rs`。
+use agent_protocol::PLAN_TOOL;
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
@@ -28,6 +29,10 @@ pub(super) enum ActivityKind {
     Question,
     Answer,
     Approval,
+    /// 先做方案、再让用户批准：开始做、交上来、用户的决定。不是待办清单，那是 `Plan`
+    Planning,
+    Proposal,
+    Review,
     Tool,
 }
 
@@ -45,6 +50,8 @@ impl ActivityKind {
             "TodoWrite" => Self::Plan,
             "Task" | "Agent" => Self::Subtask,
             "AskUserQuestion" => Self::Question,
+            "EnterPlanMode" => Self::Planning,
+            PLAN_TOOL => Self::Proposal,
             _ => Self::Tool,
         }
     }
@@ -65,6 +72,9 @@ impl ActivityKind {
             Self::Question => "提问",
             Self::Answer => "回答",
             Self::Approval => "审批",
+            Self::Planning => "准备方案",
+            Self::Proposal => "方案",
+            Self::Review => "方案答复",
             Self::Tool => "工具调用",
         }
     }
@@ -84,6 +94,7 @@ impl ActivityKind {
             Self::Question => "提问",
             Self::Answer => "回答",
             Self::Approval => "审批",
+            Self::Planning | Self::Proposal | Self::Review => "方案",
             Self::Tool => "工具",
         }
     }
@@ -97,7 +108,7 @@ impl ActivityKind {
             Self::SearchFiles => Lucide::Search,
             Self::ListFiles => Lucide::Folder,
             Self::SearchWeb | Self::OpenPage => Lucide::Globe,
-            Self::Plan => Lucide::ListTodo,
+            Self::Plan | Self::Planning | Self::Proposal | Self::Review => Lucide::ListTodo,
             Self::Subtask => Lucide::Bot,
             Self::Question | Self::Answer => Lucide::MessageCircleQuestionMark,
             Self::Approval => Lucide::ShieldCheck,
@@ -109,6 +120,8 @@ impl ActivityKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActivityState {
     Running,
+    /// 派出去了，还在后台做。做完时另外有提示
+    Launched,
     Done,
     Failed,
     /// 还没做完，这一轮就结束了
@@ -138,12 +151,17 @@ impl Activity {
                     None => one_line(text),
                 },
             },
-            TimelineItemPayload::ToolCall { tool_name, input, status, .. } => {
+            TimelineItemPayload::ToolCall { tool_name, input, status, output, .. } => {
                 let kind = ActivityKind::of_tool(tool_name);
                 Self {
                     kind,
                     state: match status {
                         ToolStatus::Running => unfinished,
+                        // 退回来的方案，在 CLI 看来是失败了
+                        ToolStatus::Failed if kind == ActivityKind::Proposal => ActivityState::Done,
+                        ToolStatus::Succeeded if kind == ActivityKind::Subtask && is_launched(output.as_deref()) => {
+                            ActivityState::Launched
+                        }
                         ToolStatus::Succeeded => ActivityState::Done,
                         ToolStatus::Failed => ActivityState::Failed,
                     },
@@ -162,6 +180,16 @@ impl Activity {
                     },
                 }
             }
+            TimelineItemPayload::ApprovalRequest { decision, plan: Some(plan), .. } => Self {
+                kind: ActivityKind::Review,
+                state: if *decision == ApprovalDecision::Pending { unfinished } else { ActivityState::Done },
+                subject: match (decision, &plan.feedback) {
+                    (ApprovalDecision::Pending, _) => "没有处理".into(),
+                    (ApprovalDecision::Deny, Some(feedback)) => one_line(&format!("你退回了方案：{feedback}")),
+                    (ApprovalDecision::Deny, None) => "你退回了方案".into(),
+                    _ => "你批准了方案".into(),
+                },
+            },
             TimelineItemPayload::ApprovalRequest { tool_name, decision, .. } => Self {
                 kind: ActivityKind::Approval,
                 state: match decision {
@@ -193,7 +221,14 @@ impl Activity {
                     _ => "已思考".into(),
                 };
             }
-            ActivityKind::Approval | ActivityKind::Answer => return subject.to_string(),
+            ActivityKind::Approval
+            | ActivityKind::Answer
+            | ActivityKind::Planning
+            | ActivityKind::Proposal
+            | ActivityKind::Review => return subject.to_string(),
+            ActivityKind::Subtask if self.state == ActivityState::Launched => {
+                return if subject.is_empty() { "已派出子任务".into() } else { format!("已派出子任务：{subject}") };
+            }
             ActivityKind::Question => return "向你提问".into(),
             ActivityKind::Command => [
                 "正在运行命令：{}", "已运行命令：{}", "命令执行失败：{}",
@@ -238,7 +273,7 @@ impl Activity {
         };
         let nth = match self.state {
             ActivityState::Running => 0,
-            ActivityState::Done => 1,
+            ActivityState::Done | ActivityState::Launched => 1,
             ActivityState::Failed => 2,
             ActivityState::Interrupted if subject.is_empty() => return "没有做完".into(),
             ActivityState::Interrupted => return format!("没有做完：{subject}"),
@@ -273,6 +308,11 @@ fn telling_argument(input: &Value) -> Option<&str> {
         "title", "prompt",
     ];
     KEYS.iter().find_map(|key| str_arg(input, key))
+}
+
+/// Claude 派出子 Agent 后不等它做完，马上就有结果，说的只是派出去了
+fn is_launched(output: Option<&str>) -> bool {
+    output.is_some_and(|text| text.trim_start().starts_with("Async agent launched"))
 }
 
 fn tool_subject(kind: ActivityKind, tool_name: &str, input: &Value) -> String {
@@ -321,7 +361,9 @@ fn tool_subject(kind: ActivityKind, tool_name: &str, input: &Value) -> String {
                 None => tool_name.to_string(),
             };
         }
-        ActivityKind::Thinking | ActivityKind::Approval | ActivityKind::Answer => None,
+        ActivityKind::Planning => Some("先做个方案"),
+        ActivityKind::Proposal => Some("把方案交给你看"),
+        ActivityKind::Thinking | ActivityKind::Approval | ActivityKind::Answer | ActivityKind::Review => None,
     };
     subject.unwrap_or_default().to_string()
 }
@@ -482,6 +524,11 @@ pub(super) fn details(payload: &TimelineItemPayload) -> Vec<Detail> {
                 .collect();
             text("问答", &answered.join("\n\n")).into_iter().collect()
         }
+        TimelineItemPayload::ApprovalRequest { plan: Some(plan), .. } => {
+            let written = (!plan.text.is_empty()).then(|| Detail::Markdown(plan.text.clone()));
+            let feedback = text("意见", plan.feedback.as_deref().unwrap_or_default());
+            written.into_iter().chain(feedback).collect()
+        }
         TimelineItemPayload::ApprovalRequest { description, .. } => {
             text("内容", description).into_iter().collect()
         }
@@ -497,6 +544,8 @@ pub(super) fn details(payload: &TimelineItemPayload) -> Vec<Detail> {
                     text("问题", &asked(input)),
                     (*status == ToolStatus::Failed).then_some(output),
                 ),
+                // 方案和用户的决定另有一行
+                ActivityKind::Proposal => (None, None),
                 // 改了什么已经一行行列出来了，工具的回复只在出错时有用
                 ActivityKind::Edit => {
                     let files: Vec<String> = edited_files(input)
@@ -650,6 +699,32 @@ mod tests {
         let done = [bash(ToolStatus::Succeeded), thinking(), read, bash(ToolStatus::Failed), thinking()];
         assert_eq!(summarise(&done), "已执行：2 次命令 · 2 次思考 · 1 次文件读取");
         assert_eq!(summarise(&[bash(ToolStatus::Running)]), "正在执行：1 次命令");
+
+        // 一个方案只算一次，用户的决定另外算
+        let plan = agent_protocol::Plan { text: "# 方案".into(), choose_mode: false, feedback: None };
+        let decision = TimelineItemPayload::ApprovalRequest {
+            approval_id: ApprovalId::new(),
+            tool_name: PLAN_TOOL.into(),
+            description: String::new(),
+            decision: ApprovalDecision::AllowOnce,
+            questions: vec![],
+            plan: Some(plan),
+        };
+        let call = |name: &str| of(tool(name, json!({}), ToolStatus::Succeeded));
+        let planned = [call("EnterPlanMode"), call(PLAN_TOOL), of(decision)];
+        assert_eq!(summarise(&planned), "已执行：1 次准备方案 · 1 次方案 · 1 次方案答复");
+    }
+
+    #[test]
+    fn a_subtask_that_was_only_sent_out_is_not_called_done() {
+        let title = |output: &str| {
+            let mut call = tool("Agent", json!({ "description": "查资料" }), ToolStatus::Succeeded);
+            let TimelineItemPayload::ToolCall { output: out, .. } = &mut call else { unreachable!() };
+            *out = Some(output.into());
+            Activity::of(&call, true).unwrap().title()
+        };
+        assert_eq!(title("Async agent launched successfully.\nagentId: a1"), "已派出子任务：查资料");
+        assert_eq!(title("查到了三条"), "已完成子任务：查资料");
     }
 
     #[test]

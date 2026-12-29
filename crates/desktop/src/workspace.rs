@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 use crate::bridge::{run_on_tokio, spawn_stream_pump, UiBatch};
 use crate::panes::inspector::{InspectorEvent, InspectorPane};
-use crate::panes::sidebar::{SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
+use crate::panes::sidebar::{display_title, SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
 use crate::panes::timeline::{CommandTarget, Message, TimelineEvent, TimelinePane, Unsent};
 use crate::settings::{panel_bg, DesktopSettings, SettingsEvent, SettingsView};
 use crate::task_alerts::{Alert, TaskAlerts};
@@ -39,6 +39,47 @@ fn unsent_reason(error: &ClientError) -> String {
         }
         ClientError::Rpc(error) => format!("没有发出去：{}", error.message),
         other => format!("没有发出去：{other}"),
+    }
+}
+
+/// 回退一轮会牵涉到什么
+#[derive(Debug, PartialEq, Eq)]
+struct RewindWarning {
+    /// 那一轮开始时存下过文件的样子
+    restores_files: bool,
+    /// 会一起停掉的后台命令
+    background: Vec<String>,
+    /// 正在同一个文件夹里工作的其他任务
+    others: Vec<SharedString>,
+}
+
+impl RewindWarning {
+    fn description(&self) -> String {
+        let list = |names: &[SharedString]| names.iter().map(|name| format!("「{name}」")).collect::<String>();
+        let mut parts = Vec::new();
+        if !self.others.is_empty() {
+            parts.push(format!(
+                "{}正在运行。回退会把它们改的文件也一起还原，它们可能会因此出错。最好等它们做完，或者先停下它们。",
+                list(&self.others)
+            ));
+        }
+        parts.push(if self.restores_files {
+            "这一轮和之后的对话会被删除，Agent 也不再记得，工作目录里的文件会恢复成这一轮开始前的样子。\
+             在那之后的所有改动都会丢掉，包括不是这个任务做的改动。"
+                .into()
+        } else {
+            "这一轮和之后的对话会被删除，Agent 也不再记得。\
+             文件不会恢复：这一轮开始时没有存下文件的样子，不是 Git 仓库的文件夹都是这样。"
+                .into()
+        });
+        if !self.background.is_empty() {
+            let names: Vec<SharedString> = self.background.iter().map(|name| name.clone().into()).collect();
+            parts.push(format!("后台还在运行的{}会一起停止。", list(&names)));
+        }
+        if self.restores_files {
+            parts.push("回退前会先把现在的文件存成一份 Git 快照，回退错了可以找回。".into());
+        }
+        parts.join("\n\n")
     }
 }
 
@@ -244,17 +285,33 @@ impl WorkspaceView {
                 })
                 .detach();
             }
-            TimelineEvent::ResolveApproval {
-                approval_id,
-                decision,
-                answers,
-            } => {
+            TimelineEvent::StopBackground(session_id) => {
                 let client = this.client.clone();
                 let rt = this.tokio_rt.clone();
-                let (aid, dec, answers) = (approval_id.clone(), *decision, answers.clone());
+                let sid = session_id.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let stopping = sid.clone();
+                    let stopped = run_on_tokio(&rt, async move { client.stop_background(stopping).await }).await;
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        ws.timeline.update(cx, |tl, cx| tl.finish_stopping_background(&sid, cx));
+                        if let Err(e) = stopped {
+                            let reason = match e {
+                                ClientError::Rpc(error) => error.message,
+                                other => other.to_string(),
+                            };
+                            window.push_notification(Notification::error(format!("没能停止：{reason}")), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            TimelineEvent::ResolveApproval { approval_id, reply } => {
+                let client = this.client.clone();
+                let rt = this.tokio_rt.clone();
+                let (aid, reply) = (approval_id.clone(), reply.clone());
                 cx.spawn_in(window, async move |this, cx| {
                     let resolved = run_on_tokio(&rt, async move {
-                        client.resolve_approval(aid, dec, answers).await
+                        client.resolve_approval(aid, reply).await
                     })
                     .await;
                     // 后台不认，说明已经处理过或者那一轮结束了，卡片自己会消失
@@ -378,7 +435,7 @@ impl WorkspaceView {
                 ..
             } => (
                 cx.theme().warning,
-                "Daemon 是旧版本，任务结束后重开应用即可更新".to_string(),
+                "Daemon 是旧版本，任务和它们留在后台的命令都结束后，重开应用即可更新".to_string(),
             ),
             ConnectionState::Connected { .. } => (cx.theme().success, "Daemon 已连接".to_string()),
             ConnectionState::Connecting => (cx.theme().warning, "正在连接 Daemon…".to_string()),
@@ -519,6 +576,16 @@ impl WorkspaceView {
 
     /// 把一批更新应用到当前打开的对话上
     fn apply_conversation(&mut self, batch: UiBatch, cx: &mut Context<Self>) {
+        // 先更新内容，再更新轮次的状态：和实际发生的顺序一样，哪些该收起、哪些该留着才判断得对
+        if !batch.added_items.is_empty()
+            || !batch.updated_items.is_empty()
+            || !batch.deltas.is_empty()
+        {
+            self.timeline.update(cx, |tl, cx| {
+                tl.apply_stream_updates(batch.added_items, batch.updated_items, batch.deltas, cx)
+            });
+        }
+
         if !batch.updated_turns.is_empty() {
             let turns = batch.updated_turns.clone();
             let should_refresh_diff = self.active_session_id.as_ref().is_some_and(|active| {
@@ -541,15 +608,6 @@ impl WorkspaceView {
                     self.refresh_diff(sid, cx);
                 }
             }
-        }
-
-        if !batch.added_items.is_empty()
-            || !batch.updated_items.is_empty()
-            || !batch.deltas.is_empty()
-        {
-            self.timeline.update(cx, |tl, cx| {
-                tl.apply_stream_updates(batch.added_items, batch.updated_items, batch.deltas, cx)
-            });
         }
 
         for (session_id, turn_id) in batch.removed_turns {
@@ -1194,6 +1252,51 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// 回退 `turn_id` 之前要让用户知道的
+    fn rewind_warning(&self, session_id: &SessionId, turn_id: &TurnId, cx: &App) -> RewindWarning {
+        let session = self.sessions_cache.get(session_id);
+        let turns = self.timeline.read(cx).turns();
+        // 文件以那一轮起第一个真正执行过的为准，中间没轮到就取消的不算
+        let restores_files = turns
+            .iter()
+            .skip_while(|turn| &turn.id != turn_id)
+            .find(|turn| {
+                turn.checkpoint_ref.is_some() || !matches!(turn.status, TurnStatus::Queued | TurnStatus::Cancelled)
+            })
+            .is_some_and(|turn| turn.checkpoint_ref.is_some());
+        let background = session.map(|s| s.background.iter().map(|task| task.description.clone()).collect());
+        RewindWarning {
+            restores_files,
+            background: background.unwrap_or_default(),
+            others: match session {
+                Some(session) if restores_files => self.others_at_work(session),
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// 和 `session` 在同一个文件夹里工作、现在正在运行的其他任务的标题。
+    /// 一个项目的文件夹在另一个里面时也算；独立 Worktree 里的任务谁也不影响
+    fn others_at_work(&self, session: &Session) -> Vec<SharedString> {
+        let folder = |session: &Session| {
+            let project = self.projects.iter().find(|p| p.id == session.project_id)?;
+            let path = PathBuf::from(&project.root_path);
+            Some(path.canonicalize().unwrap_or(path)).filter(|_| session.worktree_path.is_none())
+        };
+        let Some(here) = folder(session) else {
+            return Vec::new();
+        };
+        let mut others: Vec<&Session> = self
+            .sessions_cache
+            .values()
+            .filter(|other| other.id != session.id)
+            .filter(|other| matches!(other.status, SessionStatus::Running | SessionStatus::WaitingApproval))
+            .filter(|other| folder(other).is_some_and(|there| here.starts_with(&there) || there.starts_with(&here)))
+            .collect();
+        others.sort_by_key(|other| std::cmp::Reverse(other.updated_at_ms));
+        others.into_iter().map(|other| display_title(&other.title)).collect()
+    }
+
     /// 回退会把工作目录重置到那一轮开始前，之后的改动全部丢掉，所以先问一句
     fn confirm_rewind(
         &mut self,
@@ -1203,25 +1306,23 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let workspace = cx.entity().downgrade();
+        let warning = self.rewind_warning(&session_id, &turn_id, cx);
+        let description: SharedString = warning.description().into();
+        let despite_others = !warning.others.is_empty();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let workspace = workspace.clone();
             let session_id = session_id.clone();
             let turn_id = turn_id.clone();
             alert
                 .confirm()
-                .title("回退到这一轮之前")
-                .description(
-                    "这一轮和之后的对话会被删除，Agent 也不再记得，\
-                     工作目录里的文件会恢复成这一轮开始前的样子。\
-                     在那之后的所有改动都会丢掉，包括不是这个任务做的改动。\n\n\
-                     回退前会先把现在的文件存成一份 Git 快照，回退错了可以找回。",
-                )
-                .ok_text("回退")
+                .title(if despite_others { "别的任务正在这个文件夹里工作" } else { "回退到这一轮之前" })
+                .description(description.clone())
+                .ok_text(if despite_others { "仍然回退" } else { "回退" })
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("取消")
                 .on_ok(move |_, window, cx| {
                     let _ = workspace.update(cx, |ws, cx| {
-                        ws.rewind_to_turn(session_id.clone(), turn_id.clone(), window, cx);
+                        ws.rewind_to_turn(session_id.clone(), turn_id.clone(), despite_others, window, cx);
                     });
                     true
                 })
@@ -1232,6 +1333,7 @@ impl WorkspaceView {
         &self,
         session_id: SessionId,
         turn_id: TurnId,
+        despite_others: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1241,7 +1343,7 @@ impl WorkspaceView {
 
         cx.spawn_in(window, async move |this, cx| {
             let rewound = run_on_tokio(&rt, async move {
-                client.rewind_to_turn(session_id, turn_id).await
+                client.rewind_to_turn(session_id, turn_id, despite_others).await
             })
             .await;
             let _ = this.update_in(cx, |ws, window, cx| match rewound {
@@ -1626,7 +1728,89 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             context_usage: None,
+            background: Vec::new(),
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_rewind_says_what_else_it_touches(cx: &mut TestAppContext) {
+        let (_rt, _window, workspace) = offline_workspace(cx);
+        let base = std::env::temp_dir().join(format!("orch-rewind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("repo/web")).unwrap();
+        let project = |path: &str| Project {
+            id: ProjectId::new(),
+            name: path.into(),
+            root_path: base.join(path).to_string_lossy().into(),
+            created_at_ms: 0,
+        };
+        let projects = [project("repo"), project("repo/web"), project("repo-2")];
+        let running = |title: &str, project: &Project, at: i64| Session {
+            status: SessionStatus::Running,
+            updated_at_ms: at,
+            ..task(title, &project.id)
+        };
+        let mine = Session {
+            background: vec![agent_protocol::BackgroundTask {
+                id: "b".into(),
+                kind: agent_protocol::BackgroundKind::Command,
+                description: "开发服务器".into(),
+            }],
+            ..task("我的", &projects[0].id)
+        };
+        let sessions = [
+            mine.clone(),
+            running("同一个文件夹", &projects[0], 1),
+            Session { status: SessionStatus::WaitingApproval, ..running("", &projects[1], 2) },
+            // 下面这些都不受影响：没在运行、有自己的 Worktree、在别的文件夹
+            task("闲着", &projects[0].id),
+            Session { worktree_path: Some("/tmp/wt".into()), ..running("有 Worktree", &projects[0], 3) },
+            running("名字像", &projects[2], 4),
+        ];
+        let at = |checkpoint: Option<&str>, status: TurnStatus| agent_protocol::Turn {
+            id: TurnId::new(),
+            session_id: mine.id.clone(),
+            user_prompt: String::new(),
+            attachments: vec![],
+            checkpoint_ref: checkpoint.map(Into::into),
+            provider_session_id: None,
+            status,
+            created_at_ms: 0,
+            finished_at_ms: None,
+            changes: None,
+        };
+        // 第一轮时还不是 Git 仓库；第二条没轮到就取消了
+        let turns = [
+            at(None, TurnStatus::Completed),
+            at(None, TurnStatus::Cancelled),
+            at(Some("ref"), TurnStatus::Completed),
+        ];
+        let warn = |cx: &mut TestAppContext, mine: &Session, nth: usize| {
+            workspace.update(cx, |ws, cx| {
+                ws.projects = projects.to_vec();
+                ws.sessions_cache = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
+                ws.sessions_cache.insert(mine.id.clone(), mine.clone());
+                ws.timeline.update(cx, |tl, cx| tl.set_session_snapshot(Some(mine.clone()), turns.to_vec(), vec![], cx));
+                ws.rewind_warning(&mine.id, &turns[nth].id, cx)
+            })
+        };
+
+        let warning = warn(cx, &mine, 1);
+        assert_eq!(warning.others, ["新任务", "同一个文件夹"]);
+        let text = warning.description();
+        assert!(text.starts_with("「新任务」「同一个文件夹」正在运行。"), "{text}");
+        assert!(text.contains("恢复成") && text.contains("「开发服务器」会一起停止") && text.contains("快照"), "{text}");
+
+        // 不会动文件，也就影响不到别人，要说清楚文件不会恢复
+        let warning = warn(cx, &mine, 0);
+        assert_eq!((warning.restores_files, warning.others.len()), (false, 0));
+        let text = warning.description();
+        assert!(text.contains("文件不会恢复") && !text.contains("快照"), "{text}");
+
+        // 自己在独立的 Worktree 里
+        let apart = Session { worktree_path: Some("/tmp/mine".into()), background: vec![], ..mine.clone() };
+        let warning = warn(cx, &apart, 2);
+        assert_eq!(warning, RewindWarning { restores_files: true, background: vec![], others: vec![] });
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[gpui_kit::test]
@@ -1981,6 +2165,7 @@ mod tests {
             session_id: sess.id.clone(),
             turn_id: turn.id.clone(),
             payload: agent_protocol::TimelineItemPayload::ApprovalRequest {
+                plan: None,
                 approval_id: approval_id.clone(),
                 tool_name: agent_protocol::QUESTION_TOOL.into(),
                 description: "选哪个？".into(),

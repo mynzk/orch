@@ -419,7 +419,7 @@ impl ActorRuntime {
             Ok(false) => {}
             Ok(true) => {
                 warn!("an outdated daemon is running, but it has active tasks; keeping it for now");
-                return "后台服务是旧版本，等任务结束后重新打开应用即可更新".into();
+                return "后台服务是旧版本，等任务和它们留在后台的命令都结束后，重新打开应用即可更新".into();
             }
             Err(e) => {
                 warn!("could not tell whether the outdated daemon is busy ({e}); keeping it");
@@ -536,6 +536,8 @@ where
                                 s.status,
                                 SessionStatus::Running | SessionStatus::WaitingApproval
                             )
+                            // 开发服务器这类留在后台的命令也归它管，换掉它会一起断掉
+                            || !s.background.is_empty()
                         })),
                         RpcResult::Ok { .. } => Err("unexpected response".to_string()),
                         RpcResult::Err { error } => Err(error.message),

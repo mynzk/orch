@@ -27,7 +27,7 @@ const HOLD_AFTER_TOGGLE: Duration = Duration::from_millis(400);
 pub(super) enum Block {
     Question(usize),
     /// 一轮的状态或用时；`folds` 表示有过程可以展开
-    Divider { turn: usize, folds: bool },
+    Divider { turn: usize, folds: bool, open: bool },
     /// 连续的几步活动；`live` 表示正在进行
     Activities { items: Vec<usize>, live: bool },
     /// 正文、提示，或者等待处理的审批
@@ -124,6 +124,9 @@ fn stat(additions: usize, deletions: usize, cx: &App) -> Div {
         .child(div().text_color(cx.theme().danger).child(format!("-{deletions}")))
 }
 
+/// 一轮里连着说完的一段：从哪条「后台的事情结束了」之后开始，为空时是第一段
+pub(super) type Segment = (TurnId, Option<ItemId>);
+
 impl TimelinePane {
     fn is_text(&self, block: &Block) -> bool {
         matches!(block, Block::Item(ix)
@@ -135,6 +138,12 @@ impl TimelinePane {
         matches!(block, Block::Item(ix)
             if matches!(&self.items[*ix].payload,
                 TimelineItemPayload::SystemNotice { level, .. } if level == "error" || level == "warn"))
+    }
+
+    /// 后台的事情结束了，Agent 从这里起接着说
+    fn resumes(&self, block: &Block) -> bool {
+        matches!(block, Block::Item(ix)
+            if matches!(&self.items[*ix].payload, TimelineItemPayload::SystemNotice { level, .. } if level == "background"))
     }
 
     /// 现在应该显示的内容，从上到下
@@ -184,41 +193,59 @@ impl TimelinePane {
                 continue;
             };
             if status == TurnStatus::Queued {
-                blocks.push(Block::Divider { turn, folds: false });
+                blocks.push(Block::Divider { turn, folds: false, open: false });
+            }
+            // 后台的事情结束后又接着说的话，前后各算一段。正在进行的只是最后一段，前面的都说完了
+            let mut current = if is_finished(status) {
+                Vec::new()
+            } else {
+                body.split_off(body.iter().rposition(|block| self.resumes(block)).map_or(0, |ix| ix + 1))
+            };
+            if let (true, Some(Block::Activities { live, .. })) = (active, current.last_mut()) {
+                *live = true;
+            }
+
+            // 回答是最后连续的几段正文，它之前的都是过程。没有正文时全部算过程。每一段各有各的回答，都要留着
+            let mut stays: Vec<bool> = Vec::with_capacity(body.len());
+            let mut open: Vec<bool> = Vec::with_capacity(body.len());
+            let mut answer: Vec<usize> = Vec::new();
+            let mut segment = (turn_id.clone(), None);
+            for part in body.split_inclusive(|block| self.resumes(block)) {
+                let last_text = part.iter().rposition(|block| self.is_text(block));
+                let answer_start = last_text.map_or(part.len(), |last| {
+                    part[..last].iter().rposition(|block| !self.is_text(block)).map_or(0, |ix| ix + 1)
+                });
+                stays.extend(part.iter().enumerate().map(|(ix, block)| {
+                    ix >= answer_start || self.must_see(block) || self.resumes(block)
+                }));
+                answer.extend(part[answer_start..].iter().filter_map(|block| match block {
+                    Block::Item(ix) if self.is_text(block) => Some(*ix),
+                    _ => None,
+                }));
+                let kept = self.open_turns.contains(turn_id) || self.kept_open.contains(&segment);
+                open.resize(stays.len(), kept);
+                if let Some(Block::Item(ix)) = part.last() {
+                    segment.1 = Some(self.items[*ix].id.clone());
+                }
+            }
+            let folds = stays.contains(&false);
+            if folds || (is_finished(status) && status != TurnStatus::Completed) {
+                // 有原本会收起来的正显示着，才算展开
+                let open = stays.iter().zip(&open).any(|(stays, open)| !stays && *open);
+                blocks.push(Block::Divider { turn, folds, open });
+            }
+            for ((block, stays), open) in body.into_iter().zip(stays).zip(open) {
+                if open || stays {
+                    blocks.push(block);
+                }
             }
             if !is_finished(status) {
-                if let (true, Some(Block::Activities { live, .. })) = (active, body.last_mut()) {
-                    *live = true;
-                }
-                blocks.extend(body);
+                blocks.extend(current);
                 blocks.extend(waiting);
                 if active {
                     blocks.push(Block::Working { turn });
                 }
                 continue;
-            }
-
-            // 回答是最后连续的几段正文，它之前的都是过程。没有正文时全部算过程
-            let last_text = body.iter().rposition(|block| self.is_text(block));
-            let answer_start = last_text.map_or(body.len(), |last| {
-                body[..last].iter().rposition(|block| !self.is_text(block)).map_or(0, |ix| ix + 1)
-            });
-            let answer: Vec<usize> = body[answer_start..]
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Item(ix) if self.is_text(block) => Some(*ix),
-                    _ => None,
-                })
-                .collect();
-            let folds = body[..answer_start].iter().any(|block| !self.must_see(block));
-            if folds || status != TurnStatus::Completed {
-                blocks.push(Block::Divider { turn, folds });
-            }
-            let open = self.open_turns.contains(turn_id);
-            for (ix, block) in body.into_iter().enumerate() {
-                if open || ix >= answer_start || self.must_see(&block) {
-                    blocks.push(block);
-                }
             }
             if !answer.is_empty() || self.turns[turn].changes.is_some() {
                 blocks.push(Block::Footer { turn, answer });
@@ -245,8 +272,7 @@ impl TimelinePane {
         let state = match turn.status {
             TurnStatus::Queued => "排队中",
             TurnStatus::Running => "运行中…",
-            TurnStatus::WaitingApproval if self.is_asking(turn) => "等你回答…",
-            TurnStatus::WaitingApproval => "等待审批…",
+            TurnStatus::WaitingApproval => &format!("{}…", self.waiting_for(turn)),
             TurnStatus::Completed => return spent.unwrap_or_else(|| "已完成".into()),
             TurnStatus::Failed => "失败",
             TurnStatus::Cancelled => "已停止",
@@ -254,6 +280,17 @@ impl TimelinePane {
         match spent {
             Some(spent) if is_finished(turn.status) => format!("{state} · {spent}"),
             _ => state.to_string(),
+        }
+    }
+
+    /// 停下来是在等用户做什么
+    fn waiting_for(&self, turn: &Turn) -> &'static str {
+        if self.is_proposing(turn) {
+            "等你确认方案"
+        } else if self.is_asking(turn) {
+            "等你回答"
+        } else {
+            "等待审批"
         }
     }
 
@@ -276,8 +313,17 @@ impl TimelinePane {
         self.row_toggled.get(id).copied().unwrap_or(Self::is_live_thinking(activity))
     }
 
-    /// 现在因为「正在进行」而自动展开着的：活动组、思考、轮次
-    pub(super) fn auto_open(&self) -> (Vec<ItemId>, Vec<ItemId>, Vec<TurnId>) {
+    /// 某一轮的最后一段
+    fn last_segment(&self, turn_id: &TurnId) -> Segment {
+        let resumes = |item: &&TimelineItem| {
+            item.turn_id == *turn_id
+                && matches!(&item.payload, TimelineItemPayload::SystemNotice { level, .. } if level == "background")
+        };
+        (turn_id.clone(), self.items.iter().rev().find(resumes).map(|item| item.id.clone()))
+    }
+
+    /// 现在因为「正在进行」而自动展开着的：活动组、思考、一轮里的最后一段
+    pub(super) fn auto_open(&self) -> (Vec<ItemId>, Vec<ItemId>, Vec<Segment>) {
         let mut groups = Vec::new();
         let mut rows = Vec::new();
         for block in self.blocks() {
@@ -288,22 +334,22 @@ impl TimelinePane {
             let live = |ix: &&usize| self.activity(**ix).is_some_and(|a| Self::is_live_thinking(&a));
             rows.extend(items.iter().filter(live).map(|&ix| self.items[ix].id.clone()));
         }
-        let turns = self.turns.iter().filter(|t| is_active(t.status)).map(|t| t.id.clone());
-        (groups, rows, turns.collect())
+        let segments = self.turns.iter().filter(|t| is_active(t.status)).map(|t| self.last_segment(&t.id));
+        (groups, rows, segments.collect())
     }
 
     /// 用户正往上翻着看，这时自动收起会让眼前的内容突然挪走。
     /// 所以刚刚从「正在进行」变成「已结束」的保持展开。
-    pub(super) fn keep_open(&mut self, before: (Vec<ItemId>, Vec<ItemId>, Vec<TurnId>)) {
+    pub(super) fn keep_open(&mut self, before: (Vec<ItemId>, Vec<ItemId>, Vec<Segment>)) {
         let after = self.auto_open();
-        let (groups, rows, turns) = before;
+        let (groups, rows, segments) = before;
         for id in groups.into_iter().filter(|id| !after.0.contains(id)) {
             self.toggled.entry(id).or_insert(true);
         }
         for id in rows.into_iter().filter(|id| !after.1.contains(id)) {
             self.row_toggled.entry(id).or_insert(true);
         }
-        self.open_turns.extend(turns.into_iter().filter(|id| !after.2.contains(id)));
+        self.kept_open.extend(segments.into_iter().filter(|segment| !after.2.contains(segment)));
     }
 
     /// 展开或收起了什么：停在原处，不要因为内容变长变短而滚走
@@ -328,7 +374,7 @@ impl TimelinePane {
     ) -> AnyElement {
         match block {
             Block::Question(ix) => self.render_question(&self.items[*ix], cx),
-            Block::Divider { turn, folds } => self.render_divider(&self.turns[*turn], *folds, cx),
+            Block::Divider { turn, folds, open } => self.render_divider(&self.turns[*turn], *folds, *open, cx),
             Block::Activities { items, live } => self.render_activities(items, *live, window, cx),
             Block::Item(ix) => self.render_item(&self.items[*ix], cx),
             Block::Working { turn } => self.render_working(&self.turns[*turn], cx),
@@ -428,10 +474,9 @@ impl TimelinePane {
     }
 
     /// 居中的一行字，两边各一条线。有过程可以展开时整行字能点
-    fn render_divider(&self, turn: &Turn, folds: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_divider(&self, turn: &Turn, folds: bool, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
-        let open = self.open_turns.contains(&turn.id);
         let label = self.turn_label(turn);
         let line = || div().flex_1().h(px(1.)).bg(cx.theme().border);
         let turn_id = turn.id.clone();
@@ -457,7 +502,9 @@ impl TimelinePane {
                             .hover(|style| style.text_color(foreground))
                             .child(chevron(open, muted_fg))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.open_turns.remove(&turn_id) {
+                                this.open_turns.remove(&turn_id);
+                                this.kept_open.retain(|(id, _)| *id != turn_id);
+                                if !open {
                                     this.open_turns.insert(turn_id.clone());
                                 }
                                 this.hold_position(cx);
@@ -742,7 +789,7 @@ impl TimelinePane {
             .into_any_element()
     }
 
-    fn markdown(id: String, text: String, cx: &App) -> TextView {
+    pub(super) fn markdown(id: String, text: String, cx: &App) -> TextView {
         let code_color = if cx.theme().mode.is_dark() { rgb(0xE8A27A) } else { rgb(0xB4531F) };
         TextView::markdown(SharedString::from(id), text)
             .selectable(true)
@@ -755,6 +802,9 @@ impl TimelinePane {
                 .text_sm()
                 .child(Self::markdown(format!("md-{}", item.id.as_str()), text.clone(), cx))
                 .into_any_element(),
+            TimelineItemPayload::ApprovalRequest { approval_id, plan: Some(plan), .. } => {
+                self.render_plan(approval_id, plan, cx)
+            }
             TimelineItemPayload::ApprovalRequest { approval_id, tool_name, description, questions, .. } => {
                 if questions.is_empty() {
                     self.render_approval(approval_id, tool_name, description, cx)
@@ -790,7 +840,7 @@ impl TimelinePane {
                 .label(label)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let approval_id = approval_id.clone();
-                    cx.emit(TimelineEvent::ResolveApproval { approval_id, decision, answers: Vec::new() });
+                    cx.emit(TimelineEvent::ResolveApproval { approval_id, reply: decision.into() });
                 }))
         };
         v_flex()
@@ -831,8 +881,7 @@ impl TimelinePane {
         let muted_fg = cx.theme().muted_foreground;
         let elapsed = format_duration(now_ms() - self.started_at(turn), "分");
         let label = match turn.status {
-            TurnStatus::WaitingApproval if self.is_asking(turn) => format!("等你回答 · {elapsed}"),
-            TurnStatus::WaitingApproval => format!("等待审批 · {elapsed}"),
+            TurnStatus::WaitingApproval => format!("{} · {elapsed}", self.waiting_for(turn)),
             _ => format!("工作中 · {elapsed}"),
         };
         let dots = (0..3usize).map(|nth| {
@@ -1075,6 +1124,7 @@ mod tests {
                 description: "rm a.txt".into(),
                 decision,
                 questions: vec![],
+                plan: None,
             },
         )
     }
@@ -1157,7 +1207,7 @@ mod tests {
                             TimelineItemPayload::UserMessage { text, .. } => format!("问 {text}"),
                             _ => unreachable!(),
                         },
-                        Block::Divider { turn, folds } => {
+                        Block::Divider { turn, folds, .. } => {
                             let label = pane.turn_label(&pane.turns[*turn]);
                             format!("线 {label}{}", if *folds { " ›" } else { "" })
                         }
@@ -1314,6 +1364,130 @@ mod tests {
         ui.click(cx, format!("turn-{}", stopped.id.as_str()));
         let header = ui.label(cx, format!("activities-{}", stuck.as_str())).unwrap();
         assert_eq!(header, "已执行：1 次命令 · 1 次审批");
+    }
+
+    #[gpui_kit::test]
+    fn what_comes_after_a_background_command_does_not_hide_the_answer_before_it(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let mut turn = finished(turn(&ui.task, "构建", TurnStatus::Completed), TurnStatus::Completed, 5000);
+        turn.created_at_ms = 0;
+        let started = vec![
+            question(&turn),
+            answer(&turn, "先看看"),
+            bash(&turn, "开始构建", ToolStatus::Succeeded),
+            answer(&turn, "已经在后台构建"),
+        ];
+        let after = [
+            notice(&turn, "background"),
+            thinking(&turn),
+            answer(&turn, "查一下结果"),
+            bash(&turn, "看日志", ToolStatus::Succeeded),
+            answer(&turn, "构建通过"),
+        ];
+        ui.load(cx, &[&turn], started.iter().cloned().chain(after.clone()).collect());
+        let folded = ["问 构建", "线 用时 5 秒 ›", "答 已经在后台构建", "提示", "答 构建通过", "尾 2"];
+        assert_eq!(ui.outline(cx), folded);
+        ui.click(cx, format!("turn-{}", turn.id.as_str()));
+        assert_eq!(ui.outline(cx).len(), folded.len() + 5);
+
+        // 接着说的时候又出现了别的过程，还没有说出结论：前面的回答也还在
+        ui.load(cx, &[&turn], started.into_iter().chain(after[..2].iter().cloned()).collect());
+        ui.click(cx, format!("turn-{}", turn.id.as_str()));
+        assert_eq!(ui.outline(cx), ["问 构建", "线 用时 5 秒 ›", "答 已经在后台构建", "提示", "尾 1"]);
+    }
+
+    #[gpui_kit::test]
+    fn going_on_after_a_background_command_does_not_move_what_the_user_is_reading(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let done = finished(turn(&ui.task, "构建", TurnStatus::Completed), TurnStatus::Completed, 5000);
+        let long = (1..=60).map(|i| format!("第 {i} 段")).collect::<Vec<_>>().join("\n\n");
+        let mut items = vec![question(&done)];
+        for i in 0..12 {
+            items.push(answer(&done, &format!("先做 {i}")));
+            items.push(bash(&done, &format!("第 {i} 步"), ToolStatus::Succeeded));
+        }
+        items.push(answer(&done, long.clone()));
+        ui.load(cx, &[&done], items);
+        let said = format!("答 {long}");
+        let folded = ["问 构建", "线 用时 5 秒 ›", &said, "尾 1"];
+        assert_eq!(ui.outline(cx), folded);
+
+        // 往上翻着看回答，这时命令结束了，Agent 接着说、又说完：前面收起来的不会忽然展开
+        ui.run(cx, |window, cx| window.scroll("timeline-scroll", ScrollDelta::Pixels(point(px(0.), px(300.))), cx));
+        let stream = |cx: &mut TestAppContext, added: Vec<TimelineItem>| {
+            ui.pane.update(cx, |pane, cx| pane.apply_stream_updates(added, vec![], vec![], cx));
+            ui.run(cx, |_, _| {});
+        };
+        let update = |cx: &mut TestAppContext, turn: Turn| {
+            ui.pane.update(cx, |pane, cx| pane.apply_turn_updates(vec![turn], cx));
+            ui.run(cx, |_, _| {});
+        };
+        stream(cx, vec![notice(&done, "background")]);
+        assert_eq!(ui.outline(cx), ["问 构建", "线 用时 5 秒 ›", &said, "提示", "尾 1"]);
+        update(cx, Turn { status: TurnStatus::Running, finished_at_ms: None, ..done.clone() });
+        assert_eq!(ui.outline(cx), ["问 构建", "线 运行中… ›", &said, "提示", "工作中"]);
+        stream(cx, vec![bash(&done, "看日志", ToolStatus::Succeeded), answer(&done, "构建通过")]);
+        assert_eq!(ui.outline(cx), ["问 构建", "线 运行中… ›", &said, "提示", "组 1", "答 构建通过", "工作中"]);
+        // 正在看的这一段说完了也不收起来，前面的还是收着
+        update(cx, done.clone());
+        assert_eq!(ui.outline(cx), ["问 构建", "线 用时 5 秒 ›", &said, "提示", "组 1", "答 构建通过", "尾 2"]);
+        // 点一下全部收起，再点一下全部展开
+        ui.run(cx, |window, cx| window.scroll("timeline-scroll", ScrollDelta::Pixels(point(px(0.), px(9000.))), cx));
+        let toggle = || format!("turn-{}", done.id.as_str());
+        ui.click(cx, toggle());
+        assert_eq!(ui.outline(cx), ["问 构建", "线 用时 5 秒 ›", &said, "提示", "答 构建通过", "尾 2"]);
+        ui.click(cx, toggle());
+        assert_eq!(ui.outline(cx).len(), 6 + 24 + 1);
+    }
+
+    #[gpui_kit::test]
+    fn one_click_opens_the_steps_when_nothing_was_left_open(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let done = finished(turn(&ui.task, "构建", TurnStatus::Completed), TurnStatus::Completed, 5000);
+        let long = (1..=60).map(|i| format!("第 {i} 段")).collect::<Vec<_>>().join("\n\n");
+        ui.load(cx, &[&done], vec![question(&done), bash(&done, "构建", ToolStatus::Succeeded), answer(&done, long)]);
+        let scroll = |cx: &mut TestAppContext, by: f32| {
+            ui.run(cx, |window, cx| window.scroll("timeline-scroll", ScrollDelta::Pixels(point(px(0.), px(by))), cx));
+        };
+        // 往上翻着看的时候，Agent 接着只说了一句话：那一段没有过程，不算展开着什么
+        scroll(cx, 300.);
+        ui.pane.update(cx, |pane, cx| {
+            pane.apply_stream_updates(vec![notice(&done, "background")], vec![], vec![], cx);
+            pane.apply_turn_updates(vec![Turn { status: TurnStatus::Running, finished_at_ms: None, ..done.clone() }], cx);
+            pane.apply_stream_updates(vec![answer(&done, "构建通过")], vec![], vec![], cx);
+            pane.apply_turn_updates(vec![done.clone()], cx);
+        });
+        ui.run(cx, |_, _| {});
+        let folded = ui.outline(cx).len();
+        scroll(cx, 9000.);
+        ui.click(cx, format!("turn-{}", done.id.as_str()));
+        assert_eq!(ui.outline(cx).len(), folded + 1);
+        ui.click(cx, format!("turn-{}", done.id.as_str()));
+        assert_eq!(ui.outline(cx).len(), folded);
+    }
+
+    #[gpui_kit::test]
+    fn a_subtask_ending_mid_turn_does_not_fold_what_the_user_is_reading(cx: &mut TestAppContext) {
+        let ui = Fixture::new(cx);
+        let running = turn(&ui.task, "查资料", TurnStatus::Running);
+        let mut items = vec![question(&running)];
+        for i in 0..30 {
+            items.push(answer(&running, &format!("先做 {i}")));
+            items.push(bash(&running, &format!("第 {i} 步"), ToolStatus::Succeeded));
+        }
+        items.push(answer(&running, "派出去了"));
+        ui.load(cx, &[&running], items);
+        let before = ui.outline(cx).len();
+        let ended = |cx: &mut TestAppContext| {
+            ui.pane.update(cx, |pane, cx| {
+                pane.apply_stream_updates(vec![notice(&running, "background")], vec![], vec![], cx)
+            });
+            ui.run(cx, |_, _| {});
+            ui.outline(cx).len()
+        };
+        ui.run(cx, |window, cx| window.scroll("timeline-scroll", ScrollDelta::Pixels(point(px(0.), px(300.))), cx));
+        // 多了一条提示，和可以收起过程的那条线
+        assert_eq!(ended(cx), before + 2);
     }
 
     #[gpui_kit::test]
