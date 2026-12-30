@@ -502,10 +502,15 @@ impl InspectorPane {
         }
         self.not_git = summary == DIFF_NOT_A_REPO;
         self.no_checkpoint = summary == DIFF_NO_CHECKPOINT;
-        self.files = files;
-        self.highlights.borrow_mut().files.clear();
         self.loading = false;
         self.failed = None;
+        // 每次回到窗口都会重新取，多半没有变化：不用重新排一遍、重新着色
+        if files == self.files {
+            cx.notify();
+            return;
+        }
+        self.files = files;
+        self.highlights.borrow_mut().files.clear();
         if self
             .selected_file
             .as_ref()

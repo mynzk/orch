@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_client::{ClientError, ConnectionState, DaemonClient};
 use agent_protocol::{
-    AgentMemory, Project, ProjectId, ProviderId, Session, SessionId, SessionStatus, SubmitMode, TurnId, TurnStatus,
-    RpcError, DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT,
+    AgentMemory, DiffFile, DiffScope, Project, ProjectId, ProviderId, Session, SessionId, SessionStatus, SubmitMode,
+    TurnId, TurnStatus, RpcError, DIFF_NOT_A_REPO,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -34,6 +34,20 @@ pub const HEADER_HEIGHT: Pixels = px(44.);
 
 /// 连不上后台多久之后才说原因。刚断开时多半马上就好，比如它还在启动
 const OFFLINE_GRACE: Duration = Duration::from_secs(1);
+
+/// 多久看一次有没有新的提交。只看一个文件的时间，不运行 Git
+const HEAD_CHECK: Duration = Duration::from_secs(2);
+
+/// HEAD 最近一次变动的时间：提交、切换分支、拉取都会记进它的日志。不在 Git 仓库里时是 `None`
+fn head_moved_at(checkout: &Path) -> Option<SystemTime> {
+    let git = checkout.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())?;
+    // 独立 Worktree 里的 .git 是个文件，写着真正的位置
+    let dir = match std::fs::read_to_string(&git) {
+        Ok(pointer) => git.parent()?.join(pointer.strip_prefix("gitdir:")?.trim()),
+        Err(_) => git,
+    };
+    std::fs::metadata(dir.join("logs/HEAD")).ok()?.modified().ok()
+}
 
 /// 旧版本的后台服务遇到不认识的请求不会答复，等这么久就够了
 const OUTDATED_PATIENCE: Duration = Duration::from_secs(5);
@@ -138,8 +152,12 @@ pub struct WorkspaceView {
     initialized: bool,
     sidebar_open: bool,
     inspector_open: bool,
-    /// 当前任务工作区相对检查点的增删行数
+    /// 当前任务还没提交的增删行数，和审阅面板里选的比较范围无关
     diff_stat: Option<(usize, usize)>,
+    /// 一共取过几次改动。前后脚取了几次时，只认最后一次的结果
+    diff_loads: usize,
+    /// 最近一次取的是哪个任务的改动，以及当时的 [`head_moved_at`]
+    diff_head: Option<(SessionId, Option<SystemTime>)>,
     sidebar: Entity<SidebarPane>,
     timeline: Entity<TimelinePane>,
     inspector: Entity<InspectorPane>,
@@ -418,7 +436,28 @@ impl WorkspaceView {
         let sub_activation = cx.observe_window_activation(window, |ws, window, cx| {
             ws.window_active = window.is_window_active();
             ws.mark_seen(cx);
+            // 离开的时候可能在编辑器、终端里改了文件
+            if ws.window_active {
+                ws.reread_checkout(cx);
+            }
         });
+        // 窗口摆在旁边看着、没有切过来的时候，在别处提交了也要跟上
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(HEAD_CHECK).await;
+            let Ok(watched) = this.read_with(cx, |ws, cx| ws.watched_checkout(cx)) else {
+                break;
+            };
+            let Some((session_id, dir)) = watched else {
+                continue;
+            };
+            let head = cx.background_executor().spawn(async move { head_moved_at(&dir) }).await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.diff_head.as_ref().is_some_and(|(id, seen)| id == &session_id && seen != &head) {
+                    ws.reread_checkout(cx);
+                }
+            });
+        })
+        .detach();
         // 有焦点的输入框消失了（比如提问卡片答完了）：不接回来的话，快捷键全都没有反应
         let sub_focus_lost = cx.on_focus_lost(window, |_, window, cx| {
             cx.spawn_in(window, async move |ws, cx| {
@@ -462,6 +501,8 @@ impl WorkspaceView {
             sidebar_open: true,
             inspector_open: false,
             diff_stat: None,
+            diff_loads: 0,
+            diff_head: None,
             sidebar,
             timeline,
             inspector,
@@ -1130,10 +1171,34 @@ impl WorkspaceView {
         }
     }
 
+    /// 任务的改动和分支在哪个目录里看；不归 Git 管时返回 `None`
+    fn checkout_of(&self, session: &Session, cx: &App) -> Option<PathBuf> {
+        let dir = session.worktree_path.clone().map(PathBuf::from).or_else(|| self.folder_of(session, cx));
+        dir.filter(|dir| session.may_use_git(dir))
+    }
+
+    /// 眼前的任务，和它的 [`Self::checkout_of`]
+    fn watched_checkout(&self, cx: &App) -> Option<(SessionId, PathBuf)> {
+        let session = self.sessions_cache.get(self.active_session_id.as_ref()?)?;
+        Some((session.id.clone(), self.checkout_of(session, cx)?))
+    }
+
+    /// 文件或提交可能在应用外面变了：重新读眼前任务的改动和分支
+    fn reread_checkout(&mut self, cx: &mut Context<Self>) {
+        // 没连上、对话还在加载的话，等连上、加载完自然会读
+        if !matches!(self.connection_state, ConnectionState::Connected { .. }) || self.loading.is_some() {
+            return;
+        }
+        let Some(session) = self.active_session_id.as_ref().and_then(|id| self.sessions_cache.get(id)).cloned() else {
+            return;
+        };
+        self.refresh_branch(&session, cx);
+        self.refresh_diff(session.id, cx);
+    }
+
     /// 读取任务工作目录当前所在的 Git 分支，显示在输入框下方
     fn refresh_branch(&self, session: &Session, cx: &mut Context<Self>) {
-        let dir = session.worktree_path.clone().map(PathBuf::from).or_else(|| self.folder_of(session, cx));
-        let Some(dir) = dir.filter(|dir| session.may_use_git(dir)) else {
+        let Some(dir) = self.checkout_of(session, cx) else {
             return;
         };
         let sid = session.id.clone();
@@ -1158,39 +1223,71 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn refresh_diff(&self, session_id: SessionId, cx: &mut Context<Self>) {
+    /// 重新取改动：审阅面板里的那份，和右上角还没提交的增删行数
+    fn refresh_diff(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let rt = self.tokio_rt.clone();
+        self.diff_loads += 1;
+        let load = self.diff_loads;
         // 审阅面板里选的比较范围（未提交 / 分支改动 / 上一轮改动）
         let scope = self.inspector.read(cx).scope();
+        let checkout = self.sessions_cache.get(&session_id).and_then(|session| self.checkout_of(session, cx));
         cx.spawn(async move |this, cx| {
-            let (sid, requested) = (session_id.clone(), scope.clone());
-            let diff = run_on_tokio(&rt, async move { client.get_session_diff(sid, requested).await }).await;
-            let _ = this.update(cx, |ws, cx| {
-                // 等结果的时候换了任务或换了范围，这份就过时了
-                if ws.active_session_id.as_ref() != Some(&session_id)
-                    || ws.inspector.read(cx).scope() != scope
-                {
-                    return;
+            // 等结果的时候换了任务，或者又取了一次（比如换了范围），这份就过时了
+            let current =
+                |ws: &Self| ws.diff_loads == load && ws.active_session_id.as_ref() == Some(&session_id);
+            let ask = |scope: DiffScope| {
+                let (client, sid) = (client.clone(), session_id.clone());
+                run_on_tokio(&rt, async move { client.get_session_diff(sid, scope).await })
+            };
+
+            // 要在取之前记：取的过程中又提交了，下次看的时候才会发现
+            let head = cx.background_executor().spawn(async move { head_moved_at(&checkout?) }).await;
+            let _ = this.update(cx, |ws, _| {
+                if current(ws) {
+                    ws.diff_head = Some((session_id.clone(), head));
                 }
-                let (files, summary) = match diff {
-                    Ok(diff) => diff,
-                    Err(e) => {
-                        ws.inspector.update(cx, |ins, cx| ins.set_diff_failed(failure_reason(e), scope, cx));
-                        return;
-                    }
-                };
-                // 不是 Git 仓库、没有检查点时，不知道改了什么，不能说「无改动」
-                let known = ![DIFF_NOT_A_REPO, DIFF_NO_CHECKPOINT].contains(&summary.as_str());
-                ws.diff_stat = known.then(|| {
-                    files.iter().fold((0, 0), |(add, del), f| (add + f.additions, del + f.deletions))
-                });
-                ws.inspector
-                    .update(cx, |ins, cx| ins.set_diff(files, summary, scope, cx));
-                cx.notify();
             });
+
+            let diff = ask(scope.clone()).await;
+            let shown = this.update(cx, |ws, cx| {
+                if !current(ws) {
+                    return false;
+                }
+                match diff {
+                    Ok((files, summary)) => {
+                        if scope == DiffScope::Uncommitted {
+                            ws.set_diff_stat(&files, &summary, cx);
+                        }
+                        ws.inspector
+                            .update(cx, |ins, cx| ins.set_diff(files, summary, scope.clone(), cx));
+                    }
+                    Err(e) => ws
+                        .inspector
+                        .update(cx, |ins, cx| ins.set_diff_failed(failure_reason(e), scope.clone(), cx)),
+                }
+                true
+            });
+            // 面板里看的是别的范围：右上角的要另外问
+            if scope == DiffScope::Uncommitted || !shown.unwrap_or(false) {
+                return;
+            }
+            if let Ok((files, summary)) = ask(DiffScope::Uncommitted).await {
+                let _ = this.update(cx, |ws, cx| {
+                    if current(ws) {
+                        ws.set_diff_stat(&files, &summary, cx);
+                    }
+                });
+            }
         })
         .detach();
+    }
+
+    fn set_diff_stat(&mut self, files: &[DiffFile], summary: &str, cx: &mut Context<Self>) {
+        // 不是 Git 仓库时，不知道改了什么，不能说「无改动」
+        self.diff_stat = (summary != DIFF_NOT_A_REPO)
+            .then(|| files.iter().fold((0, 0), |(add, del), f| (add + f.additions, del + f.deletions)));
+        cx.notify();
     }
 
     fn open_folder_dialog(&mut self, cx: &mut Context<Self>) {
@@ -2521,6 +2618,115 @@ mod tests {
         inspector.update(cx, |ins, cx| ins.set_diff(vec![], String::new(), ins.scope(), cx));
         assert!(inspector.read_with(cx, |ins, _| ins.diff_error()).is_none());
         assert_eq!(frame(window, cx, |window, cx| notices(window, cx)), 3);
+    }
+
+    /// 一个有一次提交的临时仓库，用完即删
+    struct Repo(PathBuf);
+
+    impl Repo {
+        fn new() -> Self {
+            let repo = Self(std::env::temp_dir().join(format!("orch-repo-{}", TurnId::new().as_str())));
+            std::fs::create_dir_all(repo.0.join("sub")).unwrap();
+            repo.git(&["init", "-q"]);
+            repo.commit();
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+            let out = std::process::Command::new("git").arg("-C").arg(&self.0).args(identity).args(args).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        fn commit(&self) {
+            self.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_commit_is_noticed_wherever_the_task_works() {
+        let repo = Repo::new();
+        repo.git(&["worktree", "add", "-q", "wt"]);
+        let (sub, worktree) = (repo.0.join("sub"), repo.0.join("wt"));
+        let seen = || [&repo.0, &sub, &worktree].map(|dir| head_moved_at(dir).unwrap());
+        let before = seen();
+        assert_eq!(before, seen());
+
+        std::thread::sleep(Duration::from_millis(20));
+        repo.commit();
+        let after = seen();
+        assert!(after[0] > before[0]);
+        // 仓库里的子文件夹跟着变；独立 Worktree 有自己的 HEAD，不受影响
+        assert_eq!((after[1], after[2]), (after[0], before[2]));
+
+        assert_eq!(head_moved_at(Path::new("/")), None);
+    }
+
+    #[gpui_kit::test]
+    fn changes_are_read_again_after_a_commit_made_elsewhere(cx: &mut TestAppContext) {
+        let (_rt, window, workspace) = offline_workspace(cx);
+        let repo = Repo::new();
+        let project = Project {
+            id: ProjectId::new(),
+            name: "x".into(),
+            root_path: repo.0.to_string_lossy().into(),
+            created_at_ms: 0,
+        };
+        let sess = task("一", &project.id);
+        workspace.update(cx, |ws, cx| {
+            ws.projects = vec![project];
+            ws.apply_session_update(sess.clone(), cx);
+            ws.select_session(sess.id.clone(), cx);
+        });
+        let inspector = workspace.read_with(cx, |ws, _| ws.inspector.clone());
+        wait_until(window, cx, &|_, cx| inspector.read(cx).diff_error().is_some());
+        let loads = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.diff_loads);
+        let later = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(HEAD_CHECK);
+            cx.run_until_parked();
+        };
+        let first = loads(cx);
+        let commit = || {
+            std::thread::sleep(Duration::from_millis(20));
+            repo.commit();
+        };
+
+        // 没连上的时候不去读，连上之后自然会读
+        commit();
+        later(cx);
+        assert_eq!(loads(cx), first);
+
+        // 一次提交只多读一次
+        workspace.update(cx, |ws, _| {
+            ws.connection_state =
+                ConnectionState::Connected { daemon_id: "d".into(), current_seq: 0, daemon_outdated: false };
+        });
+        later(cx);
+        assert_eq!(loads(cx), first + 1);
+        later(cx);
+        assert_eq!(loads(cx), first + 1);
+
+        // 改了文件没提交：切回窗口时再读，切走时不用
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert_eq!(loads(visual), first + 2);
+        visual.deactivate_window();
+        visual.run_until_parked();
+        assert_eq!(loads(visual), first + 2);
+
+        // 不在看任务时不读
+        workspace.update(visual, |ws, cx| ws.enter_draft(None, cx));
+        commit();
+        later(visual);
+        assert_eq!(loads(visual), first + 2);
     }
 
     #[gpui_kit::test]

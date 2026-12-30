@@ -429,7 +429,7 @@ pub enum DiffLineKind {
     Header,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub content: String,
@@ -467,7 +467,7 @@ pub const DIFF_NOT_A_REPO: &str = "not a git repository";
 /// 取「上一轮改动」时，任务还没有可对比的检查点的摘要
 pub const DIFF_NO_CHECKPOINT: &str = "no checkpoint";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
     pub status: String,
