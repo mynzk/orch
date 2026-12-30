@@ -342,7 +342,7 @@ impl TimelinePane {
     /// 给输入卡片加上菜单
     pub(super) fn with_command_menu(
         &self,
-        card: Div,
+        card: impl IntoElement,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {

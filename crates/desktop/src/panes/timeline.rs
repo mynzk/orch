@@ -207,19 +207,22 @@ fn column() -> Div {
     v_flex().w_full().max_w(COLUMN_WIDTH).mx_auto().px(COLUMN_PADDING)
 }
 
+/// 可以把图片拖进来的区域
+const DROP_AREA: &str = "drop-area";
+
 /// 单张图片的原始字节上限：base64 之后仍低于模型 API 的 5MB 单图限制
 const MAX_IMAGE_BYTES: usize = 3_500_000;
 /// 超限图片重新编码时的最长边
 const MAX_IMAGE_EDGE: u32 = 2000;
 
-/// 一次粘贴带来的一张待保存图片
+/// 粘贴或拖进来的一张待保存图片
 enum PastedImage {
     /// 剪贴板里的图片数据；`ext` 为 None 表示该格式需先转码
     Clipboard {
         bytes: Vec<u8>,
         ext: Option<&'static str>,
     },
-    /// 在访达等处复制的图片文件
+    /// 在访达等处复制、或者从那里拖进来的图片文件
     File(PathBuf),
 }
 
@@ -239,6 +242,11 @@ fn is_image_path(path: &Path) -> bool {
         passthrough_ext(ext).is_some()
             || matches!(ext.to_ascii_lowercase().as_str(), "bmp" | "tif" | "tiff")
     })
+}
+
+/// 复制或拖进来的文件里的图片
+fn image_files(files: &ExternalPaths) -> impl Iterator<Item = PastedImage> + '_ {
+    files.paths().iter().filter(|path| is_image_path(path)).cloned().map(PastedImage::File)
 }
 
 /// 把一段增量接到 `text` 后面。整段内容可能是在输出途中取到的，已经包含了这段增量的一部分或全部，
@@ -1371,14 +1379,7 @@ impl TimelinePane {
                         _ => None,
                     },
                 }),
-                ClipboardEntry::ExternalPaths(paths) => images.extend(
-                    paths
-                        .paths()
-                        .iter()
-                        .filter(|p| is_image_path(p))
-                        .cloned()
-                        .map(PastedImage::File),
-                ),
+                ClipboardEntry::ExternalPaths(paths) => images.extend(image_files(paths)),
                 ClipboardEntry::String(_) => {}
             }
         }
@@ -1388,6 +1389,19 @@ impl TimelinePane {
 
         self.save_images(images, window, cx);
         true
+    }
+
+    /// 把文件拖到了对话区：图片收为附件，别的文件不管
+    fn handle_drop(&mut self, files: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let images: Vec<_> = image_files(files).collect();
+        if images.is_empty() {
+            self.composer_error = Some("只能拖入图片：PNG、JPG、GIF、WebP、BMP 或 TIFF".into());
+            cx.notify();
+            return;
+        }
+        self.save_images(images, window, cx);
+        // 接着就能写说明
+        self.focus_composer(window, cx);
     }
 
     fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1544,12 +1558,21 @@ impl TimelinePane {
         };
 
         let card = v_flex()
+            .id("composer-card")
+            .test_support()
             .w_full()
             .rounded_xl()
             .border_1()
             .border_color(border)
             // 有背景图片时输入框略微透出一点，但仍以可读为先
             .bg(crate::settings::panel_bg(cx.theme().background, 0.85, cx))
+            // 图片拖到对话区的任何地方都能放，亮起来的是它们会去的地方
+            .can_drop(|dragged, _, _| {
+                dragged.downcast_ref::<ExternalPaths>().is_some_and(|files| image_files(files).next().is_some())
+            })
+            .group_drag_over::<ExternalPaths>(DROP_AREA, |style| style.border_color(cx.theme().info))
+            // 光有上面这句，gpui 不会给卡片建命中区，样式也就不生效
+            .drag_over::<ExternalPaths>(|style, _, _, _| style)
             .when(!self.attachments.is_empty() || saving > 0, |el| {
                 el.child(h_flex().px_3().pt_3().gap_2().flex_wrap().children(
                     self.attachments.iter().enumerate().map(|(ix, path)| {
@@ -1678,7 +1701,12 @@ impl Render for TimelinePane {
         self.sync_answer_forms(window, cx);
         self.sync_plan_forms(window, cx);
         let composer = self.render_composer(window, cx);
-        let root = v_flex().flex_1().min_w_0().h_full();
+        let root = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .group(DROP_AREA)
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.handle_drop(files, window, cx)));
 
         // 新建任务页：没有对话内容，输入区连同标题整体垂直居中
         if self.session.is_none() {
@@ -1900,6 +1928,60 @@ mod tests {
             assert!(pane.attachments.is_empty());
             assert_eq!(pane.composer.read(cx).value(), "");
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn images_dropped_anywhere_on_the_conversation_are_attached(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = scratch_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, encode(image::ImageFormat::Png, 4, 4)).unwrap();
+            path
+        };
+        let (first, second, notes) = (file("一.png"), file("二.PNG"), file("notes.md"));
+        let stored = dir.join("stored");
+        let window = cx.add_window(move |window, cx| TimelinePane::new(stored, window, cx));
+        let pane = window.root(cx).unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let drop_at = |cx: &mut VisualTestContext, position: Point<Pixels>, files: &[&PathBuf]| {
+            let paths = ExternalPaths(files.iter().map(|path| path.to_path_buf()).collect());
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.simulate_event(FileDropEvent::Entered { position, paths });
+            cx.simulate_event(FileDropEvent::Pending { position });
+            cx.simulate_event(FileDropEvent::Submit { position });
+            cx.simulate_event(FileDropEvent::Exited);
+            pane.read_with(cx, |pane, cx| {
+                assert_eq!(pane.composer.read(cx).value(), "");
+                (pane.attachments.len(), pane.composer_error.is_some())
+            })
+        };
+        let composer = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.find("composer-card").bounds().center()
+            })
+        };
+
+        // 新建任务页：放在输入框上，放完就能接着写
+        let at = composer(visual);
+        assert_eq!(drop_at(visual, at, &[&first, &second]), (2, false));
+        visual.update(|window, cx| assert!(pane.read(cx).composer.read(cx).focus_handle(cx).is_focused(window)));
+
+        // 任务里：放在对话上也行；一起拖来的别的文件不管
+        pane.update(visual, |pane, cx| pane.set_session_snapshot(Some(session()), vec![], vec![], cx));
+        assert_eq!(drop_at(visual, point(px(40.), px(40.)), &[&first, &notes]), (1, false));
+        let at = composer(visual);
+        assert_eq!(drop_at(visual, at, &[&second]), (2, false));
+
+        // 没有图片：说明能放什么。再放图片就收掉
+        assert_eq!(drop_at(visual, at, &[&notes]), (2, true));
+        assert_eq!(drop_at(visual, at, &[&first]), (3, false));
+
+        // 原来的文件不动
+        assert!(first.exists() && second.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
