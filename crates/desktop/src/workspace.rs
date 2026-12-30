@@ -487,6 +487,7 @@ impl WorkspaceView {
         self.timeline.update(cx, |tl, cx| tl.focus_composer(window, cx));
     }
 
+    /// 连接状态平时不用看，只写在「设置 → 关于」里；连不上时另有 `render_connection_problem` 说明
     fn sync_connection_indicator(&self, cx: &mut Context<Self>) {
         let (color, text) = match &self.connection_state {
             // 旧版 daemon 手上有任务没法当场替换：照常能用，但新功能要等它重启后才生效
@@ -509,9 +510,7 @@ impl WorkspaceView {
         let text = SharedString::from(text);
         let problem = self.connection_problem();
         self.settings
-            .update(cx, |st, cx| st.set_connection(color, text.clone(), problem, cx));
-        self.sidebar
-            .update(cx, |sb, cx| sb.set_connection(color, text, cx));
+            .update(cx, |st, cx| st.set_connection(color, text, problem, cx));
     }
 
     /// 为什么连不上后台
@@ -522,7 +521,7 @@ impl WorkspaceView {
         }
     }
 
-    /// 连不上后台时，在对话上方说明原因。侧边栏可能收着，那里的状态也写不下
+    /// 连不上后台时，在对话上方说明原因
     fn render_connection_problem(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         self.offline_since.filter(|since| since.elapsed() >= OFFLINE_GRACE)?;
         let problem = self.connection_problem()?;
@@ -2718,11 +2717,8 @@ mod tests {
         retrying(cx, "正在启动后台服务");
         assert_eq!(shown(cx), None);
 
-        // 过了一会儿还是不行，侧边栏收着也看得到
-        workspace.update(cx, |ws, _| {
-            ws.offline_since = Instant::now().checked_sub(OFFLINE_GRACE);
-            ws.sidebar_open = false;
-        });
+        // 过了一会儿还是不行
+        workspace.update(cx, |ws, _| ws.offline_since = Instant::now().checked_sub(OFFLINE_GRACE));
         retrying(cx, "后台服务退出了（退出码 1）：打不开数据库");
         assert_eq!(shown(cx).unwrap(), "后台服务退出了（退出码 1）：打不开数据库");
 

@@ -56,7 +56,6 @@ pub struct SidebarPane {
     sessions: Vec<Session>,
     active_session_id: Option<SessionId>,
     search: Entity<InputState>,
-    connection: (Hsla, SharedString),
     /// 有消息还没看到的任务
     unseen: HashMap<SessionId, Alert>,
     renaming: Option<Renaming>,
@@ -82,7 +81,6 @@ impl SidebarPane {
             sessions: Vec::new(),
             active_session_id: None,
             search,
-            connection: (gpui_kit::transparent_black(), SharedString::default()),
             unseen: HashMap::new(),
             renaming: None,
             _subscriptions: vec![sub],
@@ -182,11 +180,6 @@ impl SidebarPane {
 
     pub fn set_active_session(&mut self, session_id: Option<SessionId>, cx: &mut Context<Self>) {
         self.active_session_id = session_id;
-        cx.notify();
-    }
-
-    pub fn set_connection(&mut self, color: Hsla, text: SharedString, cx: &mut Context<Self>) {
-        self.connection = (color, text);
         cx.notify();
     }
 
@@ -488,12 +481,10 @@ impl Render for SidebarPane {
                     .child(list),
             )
             .child(
-                // 底栏：左边设置入口，右边 daemon 连接状态
+                // 底栏：设置入口
                 h_flex()
-                    .pl_2()
-                    .pr_3()
+                    .px_2()
                     .py_2()
-                    .gap_2()
                     .items_center()
                     .child(
                         Button::new("open-settings")
@@ -504,22 +495,6 @@ impl Render for SidebarPane {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(SidebarEvent::OpenSettings);
                             })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(self.connection.0),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .truncate()
-                            .child(self.connection.1.clone()),
                     ),
             )
     }
