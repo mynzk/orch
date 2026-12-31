@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_client::{ClientError, ConnectionState, DaemonClient};
@@ -19,7 +18,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::bridge::{run_on_tokio, spawn_stream_pump, UiBatch};
+use crate::bridge::{spawn_stream_pump, UiBatch};
 use crate::panes::inspector::{InspectorEvent, InspectorPane};
 use crate::panes::project_picker::ProjectChoice;
 use crate::panes::sidebar::{display_title, SidebarEvent, SidebarPane, SIDEBAR_WIDTH};
@@ -131,7 +130,6 @@ impl RewindWarning {
 
 pub struct WorkspaceView {
     client: DaemonClient,
-    tokio_rt: Arc<tokio::runtime::Runtime>,
     focus_handle: FocusHandle,
     connection_state: ConnectionState,
     /// 从什么时候起没连着后台
@@ -177,7 +175,7 @@ pub struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(
         client: DaemonClient,
-        tokio_rt: Arc<tokio::runtime::Runtime>,
+        rt: &tokio::runtime::Handle,
         attachments_dir: PathBuf,
         clicked_alert: Option<SessionId>,
         window: &mut Window,
@@ -229,7 +227,6 @@ impl WorkspaceView {
                 mode,
             } => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let sid = session_id.clone();
                 let message = Message {
                     prompt: prompt.clone(),
@@ -240,11 +237,7 @@ impl WorkspaceView {
                 let mode = *mode;
                 cx.spawn_in(window, async move |this, cx| {
                     let target = sid.clone();
-                    let sent = run_on_tokio(&rt, async move {
-                        client.submit_turn(sid, prompt, attachments, mode).await
-                    })
-                    .await;
-                    if let Err(e) = sent {
+                    if let Err(e) = client.submit_turn(sid, prompt, attachments, mode).await {
                         let _ = this.update_in(cx, |ws, window, cx| {
                             ws.return_unsent(Some(target), message, unsent_reason(&e), window, cx)
                         });
@@ -278,15 +271,13 @@ impl WorkspaceView {
             ),
             TimelineEvent::ListCommands(target) => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let target = target.clone();
                 cx.spawn(async move |this, cx| {
                     let CommandTarget { provider_id, project_id, session_id } = target.clone();
-                    let result = run_on_tokio(&rt, async move {
-                        client.list_commands(provider_id, project_id, session_id).await
-                    })
-                    .await
-                    .map_err(|e| e.to_string());
+                    let result = client
+                        .list_commands(provider_id, project_id, session_id)
+                        .await
+                        .map_err(|e| e.to_string());
                     let _ = this.update(cx, |ws, cx| {
                         ws.timeline
                             .update(cx, |pane, cx| pane.set_commands(&target, result, cx))
@@ -320,17 +311,12 @@ impl WorkspaceView {
                 access_mode,
             } => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let sid = session_id.clone();
                 let m = model.clone();
                 let e = reasoning_effort.clone();
                 let a = access_mode.clone();
                 cx.spawn_in(window, async move |this, cx| {
-                    let updated = run_on_tokio(&rt, async move {
-                        client.update_session_config(sid, m, e, a).await
-                    })
-                    .await;
-                    let Err(e) = updated else {
+                    let Err(e) = client.update_session_config(sid, m, e, a).await else {
                         return;
                     };
                     // 菜单里不能还显示着没生效的：用户会以为 Agent 改文件前会来问
@@ -344,11 +330,9 @@ impl WorkspaceView {
             }
             TimelineEvent::StopBackground(session_id) => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let sid = session_id.clone();
                 cx.spawn_in(window, async move |this, cx| {
-                    let stopping = sid.clone();
-                    let stopped = run_on_tokio(&rt, async move { client.stop_background(stopping).await }).await;
+                    let stopped = client.stop_background(sid.clone()).await;
                     let _ = this.update_in(cx, |ws, window, cx| {
                         ws.timeline.update(cx, |tl, cx| tl.finish_stopping_background(&sid, cx));
                         if let Err(e) = stopped {
@@ -361,11 +345,9 @@ impl WorkspaceView {
             }
             TimelineEvent::ResumeQueue(session_id) => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let sid = session_id.clone();
                 cx.spawn_in(window, async move |this, cx| {
-                    let resumed = run_on_tokio(&rt, async move { client.resume_queue(sid).await }).await;
-                    let Err(e) = resumed else {
+                    let Err(e) = client.resume_queue(sid).await else {
                         return;
                     };
                     let _ = this.update_in(cx, |_, window, cx| {
@@ -377,13 +359,9 @@ impl WorkspaceView {
             }
             TimelineEvent::ResolveApproval { approval_id, reply } => {
                 let client = this.client.clone();
-                let rt = this.tokio_rt.clone();
                 let (aid, reply) = (approval_id.clone(), reply.clone());
                 cx.spawn_in(window, async move |this, cx| {
-                    let resolved = run_on_tokio(&rt, async move {
-                        client.resolve_approval(aid, reply).await
-                    })
-                    .await;
+                    let resolved = client.resolve_approval(aid, reply).await;
                     // 后台不认，说明已经处理过或者那一轮结束了，卡片自己会消失
                     if matches!(resolved, Ok(()) | Err(ClientError::Rpc(_))) {
                         return;
@@ -420,7 +398,7 @@ impl WorkspaceView {
             },
         );
 
-        let mut batch_rx = spawn_stream_pump(&tokio_rt, client.clone());
+        let mut batch_rx = spawn_stream_pump(rt, client.clone());
         cx.spawn(async move |this, cx| {
             while let Some(batch) = batch_rx.recv().await {
                 if this
@@ -486,7 +464,6 @@ impl WorkspaceView {
         let connected = matches!(connection_state, ConnectionState::Connected { .. });
         let ws = Self {
             client,
-            tokio_rt,
             focus_handle: cx.focus_handle(),
             connection_state,
             offline_since: (!connected).then(Instant::now),
@@ -793,10 +770,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
-        let (sid, tid) = (session_id.clone(), turn_id.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let removed = run_on_tokio(&rt, async move { client.remove_queued_turn(sid, tid).await }).await;
+            let removed = client.remove_queued_turn(session_id.clone(), turn_id.clone()).await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.taken_from_queue(session_id, turn_id, edit, removed, window, cx)
             });
@@ -837,23 +812,18 @@ impl WorkspaceView {
     /// daemon 要拉起 CLI 去问，首次可能要几秒，所以单独加载，不拖住项目和任务列表。
     fn load_providers(&self, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
             let ask = async || {
-                let client = client.clone();
                 // 第一次还要等用户的 shell 启动完，慢的话会超时；daemon 那边没有停，再问就是接着等。
                 // 断线不用管，重新连上之后会再来一遍
-                let answer = run_on_tokio(&rt, async move {
-                    let mut providers = client.discover_providers().await;
-                    for _ in 0..3 {
-                        if !matches!(providers, Err(ClientError::Timeout)) {
-                            break;
-                        }
-                        providers = client.discover_providers().await;
+                let mut providers = client.discover_providers().await;
+                for _ in 0..3 {
+                    if !matches!(providers, Err(ClientError::Timeout)) {
+                        break;
                     }
-                    providers
-                });
-                answer.await.inspect_err(|e| tracing::warn!("failed to load providers: {e}")).ok()
+                    providers = client.discover_providers().await;
+                }
+                providers.inspect_err(|e| tracing::warn!("failed to load providers: {e}")).ok()
             };
             let mut shown = None;
             // 有没找到的就再问一次：可能是刚装上的，这一次 daemon 会等到用户的 shell 重新答复
@@ -884,14 +854,9 @@ impl WorkspaceView {
     fn load_initial_data(&self, cx: &mut Context<Self>) {
         self.load_providers(cx);
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let (projects, sessions) = run_on_tokio(&rt, async move {
-                let projects = client.list_projects().await.unwrap_or_default();
-                let sessions = client.list_sessions(None).await.unwrap_or_default();
-                (projects, sessions)
-            })
-            .await;
+            let projects = client.list_projects().await.unwrap_or_default();
+            let sessions = client.list_sessions(None).await.unwrap_or_default();
 
             let _ = this.update(cx, |ws, cx| {
                 ws.timeline
@@ -974,7 +939,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         let Message { prompt, attachments, .. } = message.clone();
         // 建任务时还没有提问，返回的会话标题为空；这里按同一规则先填上，
         // 免得它晚于 daemon 推来的带标题会话写入缓存时把标题冲掉
@@ -987,7 +951,7 @@ impl WorkspaceView {
         let creating = use_worktree
             .then(|| self.timeline.update(cx, |tl, cx| tl.start_creating(prompt.clone(), cx)));
         cx.spawn_in(window, async move |this, cx| {
-            let created = run_on_tokio(&rt, async move {
+            let created = async {
                 let creating = client.create_session(
                     project_id,
                     None,
@@ -998,7 +962,7 @@ impl WorkspaceView {
                     use_worktree,
                 );
                 let mut sess = if doubtful {
-                    let answer = tokio::time::timeout(OUTDATED_PATIENCE, creating).await;
+                    let answer = creating.with_timeout(OUTDATED_PATIENCE, cx.background_executor()).await;
                     answer.map_err(|_| ClientError::Rpc(RpcError::invalid_params(TOO_OLD_FOR_NO_PROJECT)))??
                 } else {
                     creating.await?
@@ -1010,7 +974,7 @@ impl WorkspaceView {
                     sess.title = title;
                 }
                 Ok((sess, sent))
-            })
+            }
             .await;
 
             let _ = this.update_in(cx, |ws, window, cx| {
@@ -1110,31 +1074,26 @@ impl WorkspaceView {
             self.refresh_branch(sess, cx);
         }
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
-        let sid_diff = session_id.clone();
         self.loads += 1;
         let load = self.loads;
         self.loading = Some((load, Vec::new()));
         self.load_failed = false;
 
         cx.spawn(async move |this, cx| {
-            let loaded = run_on_tokio(&rt, async move {
-                client.get_session_timeline(session_id).await
-            })
-            .await;
+            let loaded = client.get_session_timeline(session_id.clone()).await;
 
             let _ = this.update(cx, |ws, cx| {
                 // 加载期间用户可能已切到别的任务
                 let Some((_, pending)) = ws.loading.take_if(|(current, _)| *current == load) else {
                     return;
                 };
-                if ws.active_session_id.as_ref() != Some(&sid_diff) {
+                if ws.active_session_id.as_ref() != Some(&session_id) {
                     return;
                 }
                 match loaded {
                     Ok((turns, items)) => {
                         // 加载期间任务的状态、标题可能变了
-                        let sess_meta = ws.sessions_cache.get(&sid_diff).cloned().or(sess_meta);
+                        let sess_meta = ws.sessions_cache.get(&session_id).cloned().or(sess_meta);
                         ws.timeline.update(cx, |tl, cx| {
                             tl.set_session_snapshot(sess_meta.clone(), turns.clone(), items, cx)
                         });
@@ -1154,7 +1113,7 @@ impl WorkspaceView {
                     }
                 }
                 // 对话没加载出来也要问：不然审阅面板会一直停在「正在读取改动…」
-                ws.refresh_diff(sid_diff, cx);
+                ws.refresh_diff(session_id, cx);
                 for batch in pending {
                     ws.apply_conversation(batch, cx);
                 }
@@ -1226,7 +1185,6 @@ impl WorkspaceView {
     /// 重新取改动：审阅面板里的那份，和右上角还没提交的增删行数
     fn refresh_diff(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         self.diff_loads += 1;
         let load = self.diff_loads;
         // 审阅面板里选的比较范围（未提交 / 分支改动 / 上一轮改动）
@@ -1236,10 +1194,7 @@ impl WorkspaceView {
             // 等结果的时候换了任务，或者又取了一次（比如换了范围），这份就过时了
             let current =
                 |ws: &Self| ws.diff_loads == load && ws.active_session_id.as_ref() == Some(&session_id);
-            let ask = |scope: DiffScope| {
-                let (client, sid) = (client.clone(), session_id.clone());
-                run_on_tokio(&rt, async move { client.get_session_diff(sid, scope).await })
-            };
+            let ask = |scope: DiffScope| client.get_session_diff(session_id.clone(), scope);
 
             // 要在取之前记：取的过程中又提交了，下次看的时候才会发现
             let head = cx.background_executor().spawn(async move { head_moved_at(&checkout?) }).await;
@@ -1318,11 +1273,9 @@ impl WorkspaceView {
 
     fn create_project(&self, name: String, root_path: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         let handle = self.window;
         cx.spawn(async move |this, cx| {
-            let created = run_on_tokio(&rt, async move { client.create_project(name, root_path).await }).await;
-            match created {
+            match client.create_project(name, root_path).await {
                 Ok(proj) => {
                     let _ = this.update(cx, |ws, cx| {
                         // 新项目加进来后直接停在新建任务页，并预选它
@@ -1361,11 +1314,8 @@ impl WorkspaceView {
 
     fn rename_session(&self, session_id: SessionId, title: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let renamed =
-                run_on_tokio(&rt, async move { client.rename_session(session_id, title).await })
-                    .await;
+            let renamed = client.rename_session(session_id, title).await;
             let _ = this.update(cx, |ws, cx| match renamed {
                 Ok(sess) => ws.apply_session_update(sess, cx),
                 Err(e) => {
@@ -1432,11 +1382,8 @@ impl WorkspaceView {
 
     fn delete_session(&mut self, session_id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
-        let sid = session_id.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let deleted =
-                run_on_tokio(&rt, async move { client.delete_session(sid).await }).await;
+            let deleted = client.delete_session(session_id.clone()).await;
             let _ = this.update_in(cx, |ws, window, cx| match deleted {
                 Ok(backup_refs) => {
                     notify_worktree_backups(&backup_refs, window, cx);
@@ -1499,11 +1446,9 @@ impl WorkspaceView {
 
     fn delete_project(&self, project_id: ProjectId, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         self.settings.update(cx, |st, cx| st.set_removing(&project_id, true, cx));
         cx.spawn_in(window, async move |this, cx| {
-            let pid = project_id.clone();
-            let deleted = run_on_tokio(&rt, async move { client.delete_project(pid).await }).await;
+            let deleted = client.delete_project(project_id.clone()).await;
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.settings.update(cx, |st, cx| st.set_removing(&project_id, false, cx));
                 match deleted {
@@ -1617,15 +1562,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         let sid = session_id.clone();
         self.timeline.update(cx, |tl, cx| tl.set_rewinding(&sid, true, cx));
 
         cx.spawn_in(window, async move |this, cx| {
-            let rewound = run_on_tokio(&rt, async move {
-                client.rewind_to_turn(session_id, turn_id, despite_others).await
-            })
-            .await;
+            let rewound = client.rewind_to_turn(session_id, turn_id, despite_others).await;
             let _ = this.update(cx, |ws, cx| ws.timeline.update(cx, |tl, cx| tl.set_rewinding(&sid, false, cx)));
             let _ = this.update_in(cx, |ws, window, cx| match rewound {
                 Ok(rewound) => {
@@ -1751,10 +1692,8 @@ impl WorkspaceView {
 
     fn stop_turn(&self, session_id: SessionId, turn_id: TurnId, window: &mut Window, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let stopped = run_on_tokio(&rt, async move { client.cancel_turn(session_id, turn_id).await }).await;
-            if let Err(e) = stopped {
+            if let Err(e) = client.cancel_turn(session_id, turn_id).await {
                 let _ = this.update_in(cx, |_, window, cx| {
                     let message = format!("没能停止：{}", failure_reason(e));
                     window.push_notification(Notification::error(message), cx);
@@ -1978,7 +1917,7 @@ mod tests {
     use std::path::Path;
 
     use agent_client::ClientConfig;
-    use agent_protocol::Turn;
+    use agent_protocol::{ClientMessage, RpcMethod, RpcResponseData, RpcResult, ServerMessage, Turn};
     use gpui_kit::component::Root;
     use gpui_kit::test::TestWindowExt as _;
 
@@ -1989,16 +1928,24 @@ mod tests {
     /// 一个连不上 daemon 的主界面。返回的 Runtime 要留着，客户端跑在它上面
     fn offline_workspace(
         cx: &mut TestAppContext,
-    ) -> (Arc<tokio::runtime::Runtime>, WindowHandle<Root>, Entity<WorkspaceView>) {
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    ) -> (tokio::runtime::Runtime, WindowHandle<Root>, Entity<WorkspaceView>) {
         // 占一个端口再放掉：没有 daemon 在那里
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        workspace_on(port, cx)
+    }
+
+    fn workspace_on(
+        port: u16,
+        cx: &mut TestAppContext,
+    ) -> (tokio::runtime::Runtime, WindowHandle<Root>, Entity<WorkspaceView>) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let client = {
             let _guard = rt.enter();
             DaemonClient::start(ClientConfig {
                 ws_url: format!("ws://127.0.0.1:{port}"),
+                token_override: Some("t".into()),
                 auto_spawn_daemon: false,
                 ..Default::default()
             })
@@ -2006,7 +1953,7 @@ mod tests {
         let mut workspace = None;
         let window = cx.add_window(|window, cx| {
             let dir = std::env::temp_dir();
-            let view = cx.new(|cx| WorkspaceView::new(client, rt.clone(), dir, None, window, cx));
+            let view = cx.new(|cx| WorkspaceView::new(client, rt.handle(), dir, None, window, cx));
             workspace = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -2345,6 +2292,117 @@ mod tests {
         assert!(project_removal_note("orch", 3, 2).contains("其中 2 个任务的独立 Worktree"));
         // 数不出来时不说「0 个」
         assert!(project_removal_note("orch", 0, 0).starts_with("「orch」的所有任务会一起移除"));
+    }
+
+    /// 一个假的 daemon：把收到的请求记下来，`answer` 说怎么答复，返回 `None` 就不答复
+    fn fake_daemon(
+        answer: impl Fn(&RpcMethod) -> Option<RpcResponseData> + Send + 'static,
+    ) -> (u16, std::sync::mpsc::Receiver<RpcMethod>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let send = |ws: &mut tungstenite::WebSocket<_>, message: ServerMessage| {
+                ws.send(serde_json::to_string(&message).unwrap().into())
+            };
+            while let Ok(message) = ws.read() {
+                let sent = match serde_json::from_slice(&message.into_data()) {
+                    Ok(ClientMessage::Hello { protocol_version, .. }) => {
+                        let (daemon_id, current_seq) = ("d".into(), 0);
+                        let ack = ServerMessage::HelloAck { protocol_version, daemon_id, current_seq, build: None, pid: None };
+                        send(&mut ws, ack)
+                    }
+                    Ok(ClientMessage::Request { id, method }) => {
+                        let data = answer(&method);
+                        let _ = asked.send(method);
+                        match data {
+                            Some(data) => send(&mut ws, ServerMessage::Response { id, result: RpcResult::Ok { data } }),
+                            None => Ok(()),
+                        }
+                    }
+                    _ => Ok(()),
+                };
+                if sent.is_err() {
+                    break;
+                }
+            }
+        });
+        (port, requests)
+    }
+
+    #[gpui_kit::test]
+    fn a_new_task_opens_once_the_daemon_answers(cx: &mut TestAppContext) {
+        let project = ProjectId::new();
+        let created = task("", &project);
+        let (port, requests) = fake_daemon({
+            let created = created.clone();
+            move |method| match method {
+                // 不使用项目的任务：旧版本的 daemon 不认识，不会答复
+                RpcMethod::CreateSession { project_id: None, .. } => None,
+                RpcMethod::CreateSession { .. } => Some(RpcResponseData::Session { session: created.clone() }),
+                RpcMethod::SubmitTurn { session_id, prompt, .. } => Some(RpcResponseData::TurnAccepted {
+                    turn: Turn {
+                        id: TurnId::new(),
+                        session_id: session_id.clone(),
+                        user_prompt: prompt.clone(),
+                        attachments: vec![],
+                        checkpoint_ref: None,
+                        provider_session_id: None,
+                        status: TurnStatus::Running,
+                        created_at_ms: 0,
+                        started_at_ms: None,
+                        finished_at_ms: None,
+                        changes: None,
+                    },
+                }),
+                _ => None,
+            }
+        });
+        let (_rt, window, workspace) = workspace_on(port, cx);
+        let timeline = workspace.read_with(cx, |ws, _| ws.timeline.clone());
+        let connected = |ws: &WorkspaceView| matches!(ws.connection_state, ConnectionState::Connected { .. });
+        wait_until(window, cx, &|_, cx| connected(workspace.read(cx)));
+        let start = |project_id: Option<ProjectId>, prompt: &str, cx: &mut TestAppContext| {
+            let event = TimelineEvent::StartTask {
+                project_id,
+                provider_id: ProviderId::ClaudeCode,
+                model: "opus".into(),
+                reasoning_effort: String::new(),
+                access_mode: "manual".into(),
+                use_worktree: false,
+                prompt: prompt.into(),
+                attachments: vec![],
+            };
+            timeline.update(cx, |_, cx| cx.emit(event));
+        };
+
+        // 旧版本一直不答复：等够了就说原因，消息放回来
+        workspace.update(cx, |ws, _| {
+            let ConnectionState::Connected { daemon_outdated, .. } = &mut ws.connection_state else { unreachable!() };
+            *daemon_outdated = true;
+        });
+        start(None, "不用项目", cx);
+        cx.run_until_parked();
+        let asked = |wanted: fn(&RpcMethod) -> bool| {
+            while !wanted(&requests.recv_timeout(Duration::from_secs(10)).expect("the daemon was not asked")) {}
+        };
+        asked(|method| matches!(method, RpcMethod::CreateSession { project_id: None, .. }));
+        cx.executor().advance_clock(OUTDATED_PATIENCE - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(timeline.read_with(cx, |tl, _| tl.unsent_state()).is_empty());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        let unsent = timeline.read_with(cx, |tl, _| tl.unsent_state());
+        assert_eq!(unsent.len(), 1);
+        assert!(unsent[0].0 == "不用项目" && unsent[0].1.contains(TOO_OLD_FOR_NO_PROJECT), "{unsent:?}");
+
+        // 答复了：先建任务，再把第一条消息发过去，然后打开它
+        start(Some(project), "看看", cx);
+        wait_until(window, cx, &|_, cx| workspace.read(cx).active_session_id.as_ref() == Some(&created.id));
+        asked(|method| matches!(method, RpcMethod::SubmitTurn { prompt, .. } if prompt == "看看"));
+        let title = workspace.read_with(cx, |ws, _| ws.sessions_cache[&created.id].title.clone());
+        assert_eq!(title, "看看");
     }
 
     #[gpui_kit::test]

@@ -637,9 +637,7 @@ impl TimelinePane {
             .child(one_line(subject).text_color(muted_fg))
             .when_some(diff.as_ref(), |el, diff| el.child(stat(diff.additions, diff.deletions, cx)))
             .map(|el| match activity.state {
-                ActivityState::Running => {
-                    el.child(Spinner::new().xsmall().color(muted_fg))
-                }
+                ActivityState::Running => el.child(motion::spinner(cx)),
                 ActivityState::Failed if activity.kind != ActivityKind::Approval => {
                     el.child(div().flex_shrink_0().text_color(danger).child("失败"))
                 }
@@ -875,7 +873,7 @@ impl TimelinePane {
             .into_any_element()
     }
 
-    /// 正在进行的一轮的最后一行：三个依次亮起的点，和已经用了多久
+    /// 正在进行的一轮的最后一行：三个轮流亮起的点，和已经用了多久
     fn render_working(&self, turn: &Turn, cx: &App) -> AnyElement {
         let muted_fg = cx.theme().muted_foreground;
         let elapsed = format_duration(now_ms() - self.started_at(turn), "分");
@@ -883,17 +881,6 @@ impl TimelinePane {
             TurnStatus::WaitingApproval => format!("{} · {elapsed}", self.waiting_for(turn)),
             _ => format!("工作中 · {elapsed}"),
         };
-        let dots = (0..3usize).map(|nth| {
-            let pulse = Animation::new(Duration::from_millis(1400)).repeat_synced().with_max_fps(20.);
-            div().size(px(4.5)).rounded_full().bg(muted_fg).with_animation(
-                ("working-dot", nth),
-                pulse,
-                move |dot, phase| {
-                    let phase = phase - nth as f32 * 0.16;
-                    dot.opacity(0.3 + 0.35 * (1. + (phase * std::f32::consts::TAU).sin()))
-                },
-            )
-        });
         h_flex()
             .id("working")
             .test_support()
@@ -903,7 +890,7 @@ impl TimelinePane {
             .items_center()
             .text_sm()
             .text_color(muted_fg)
-            .child(h_flex().gap(px(3.5)).children(dots))
+            .child(motion::working_dots(cx))
             .child(label)
             .into_any_element()
     }
@@ -1225,6 +1212,37 @@ mod tests {
                     .collect()
             })
         }
+    }
+
+    #[gpui_kit::test]
+    fn waiting_does_not_redraw_the_conversation(cx: &mut TestAppContext) {
+        let mut ui = Fixture::new(cx);
+        let redraws = Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let redraws = redraws.clone();
+            cx.observe(&ui.pane, move |_, _| redraws.set(redraws.get() + 1)).detach();
+        });
+        // 计时每秒走一次，只看它走之前的 0.9 秒
+        let redraws_while_waiting = |ui: &Fixture, cx: &mut TestAppContext| {
+            redraws.set(0);
+            for _ in 0..9 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                ui.run(cx, |window, cx| window.simulate_next_frame(cx));
+            }
+            redraws.get()
+        };
+
+        let creating = ui.pane.update(cx, |pane, cx| pane.start_creating("看看".into(), cx));
+        ui.run(cx, |_, _| {});
+        assert_eq!(redraws_while_waiting(&ui, cx), 0, "正在创建任务");
+        ui.pane.update(cx, |pane, cx| pane.finish_creating(creating, cx));
+
+        // 工具在跑、还没有输出：这一步、「工作中」和页脚都在动
+        ui.task.status = SessionStatus::Running;
+        let running = turn(&ui.task, "问题", TurnStatus::Running);
+        ui.load(cx, &[&running], vec![question(&running), bash(&running, "跑测试", ToolStatus::Running)]);
+        assert_eq!(ui.outline(cx), ["问 问题", "组进行中 1", "工作中"]);
+        assert_eq!(redraws_while_waiting(&ui, cx), 0, "任务在跑");
     }
 
     #[gpui_kit::test]

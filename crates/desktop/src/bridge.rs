@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::time::Duration;
 
 use agent_client::{ClientNotification, ConnectionState, DaemonClient};
 use agent_protocol::{
     DeltaField, ItemId, ServerEvent, Session, SessionId, TimelineItem, Turn, TurnId, PLAN_TOOL, QUESTION_TOOL,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::task_alerts::Alert;
 
@@ -51,23 +50,9 @@ impl UiBatch {
     }
 }
 
-/// 在 Tokio Runtime 上执行异步 Future，并通过纯 oneshot 将结果桥接回 GPUI 主线程
-pub async fn run_on_tokio<F, T>(rt: &tokio::runtime::Runtime, fut: F) -> T
-where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    let (tx, rx) = oneshot::channel();
-    rt.spawn(async move {
-        let out = fut.await;
-        let _ = tx.send(out);
-    });
-    rx.await.expect("tokio bridge task dropped")
-}
-
 /// 启动 16ms 合批 Stream Pump，避免每个 Token 都触发一次 GPUI 布局重绘
 pub fn spawn_stream_pump(
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::Handle,
     client: DaemonClient,
 ) -> mpsc::UnboundedReceiver<UiBatch> {
     let (tx, rx) = mpsc::unbounded_channel();

@@ -3,6 +3,7 @@ mod ask;
 mod command_menu;
 mod context_meter;
 mod drafts;
+mod motion;
 mod offscreen;
 mod plan;
 mod question_rail;
@@ -27,7 +28,6 @@ use gpui_kit::component::{
     input::{InputEvent, Textarea, TextareaState},
     searchable_list::{SearchableGroup, SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
-    spinner::Spinner,
     tooltip::Tooltip,
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
 };
@@ -1261,7 +1261,7 @@ impl TimelinePane {
                     .items_center()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(Spinner::new().xsmall())
+                    .child(motion::spinner(cx))
                     .child(div().flex_1().min_w_0().truncate().child(text))
             })
             .collect()
@@ -1537,7 +1537,7 @@ impl TimelinePane {
                     .gap_2()
                     .items_center()
                     .child(div().min_w_0().truncate().child(hint))
-                    .when(is_running, |el| el.child(Spinner::new().xsmall()))
+                    .when(is_running, |el| el.child(motion::spinner(cx)))
                     .child(self.render_context_meter(sess.context_usage, cx)),
             )
     }

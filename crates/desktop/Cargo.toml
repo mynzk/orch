@@ -25,3 +25,5 @@ driver = ["gpui-kit/driver"]
 
 [dev-dependencies]
 gpui-kit = { version = "1", features = ["test-support"] }
+# 测试里的假 daemon
+tungstenite = "0.28"

@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::io::IsTerminal as _;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use agent_client::{open_log, ClientConfig, DaemonClient, DESKTOP_LOG};
 use agent_protocol::SessionId;
@@ -81,11 +81,13 @@ fn init_logging(data_dir: &Path) {
 }
 
 fn main() -> anyhow::Result<()> {
-    let tokio_rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?,
-    );
+    // 只有连接后台服务和合并更新在上面跑，两个线程就够：收一段很长的对话时，另一个还能接着走。
+    // 界面上的请求直接在 GPUI 里 `await`，不用经过它。它要留到程序结束，放掉的话连接就断了
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let rt = tokio_rt.handle().clone();
 
     let config = ClientConfig {
         client_name: "gpui-desktop".into(),
@@ -145,7 +147,6 @@ fn main() -> anyhow::Result<()> {
             };
 
             let client_c = client.clone();
-            let rt_c = tokio_rt.clone();
             let attachments_dir = attachments_dir.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 // 点窗口左上角的关闭按钮同样只是藏起来，返回 false 表示不销毁窗口
@@ -162,7 +163,7 @@ fn main() -> anyhow::Result<()> {
                     .detach();
                 let clicked_alert = clicked_alert.take();
                 cx.new(|cx| {
-                    WorkspaceView::new(client_c, rt_c, attachments_dir, clicked_alert, window, cx)
+                    WorkspaceView::new(client_c, &rt, attachments_dir, clicked_alert, window, cx)
                 })
             })
             .detach();
